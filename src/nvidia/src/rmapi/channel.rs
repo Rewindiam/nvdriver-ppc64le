@@ -3270,7 +3270,7 @@ impl<A: RmAlloc> Table<A> {
         let roots = match built {
             Ok(roots) => roots,
             Err(error) => {
-                engine.instance_free(request.gpu, id, instance);
+                engine.instance_release(request.gpu, id, instance, true, instance_epoch);
                 cleanup_rm_group(self, engine);
                 return error;
             }
@@ -5119,6 +5119,16 @@ impl<A: RmAlloc> Table<A> {
                     && engine.preempt_group(gpu, group_id, true, None) == status::OK;
         }
         engine.bus_flush(gpu);
+        if !preempt_confirmed {
+            // Preemption was not proven, so every member of the faulting TSG must carry that
+            // gap into the later instance release (`Engine::instance_release`) even though the
+            // conditional unbind below leaves them bound until a subsequent stop re-proves it.
+            for ch in self.channels.iter_mut().flatten() {
+                if ch.client == client && ch.group == group_handle {
+                    ch.preempt_unconfirmed = true;
+                }
+            }
+        }
 
         // 3. Confirm runlist removal before unbinding any channel so hardware never parses
         //    a live runlist entry referencing an unbound channel. Preserve each member's
@@ -5557,36 +5567,41 @@ impl<A: RmAlloc> Table<A> {
                 let preempt_proven = !ch.preempt_unconfirmed || engine.uses_gp107_ramfc(ch.gpu);
                 let reusable = preempt_proven && !ch.flag_3b0;
                 self.free_channel_instance(engine, idx, &ch, reusable);
-                let gid = ch.group_id;
-                let group_still_owned = self
-                    .groups
-                    .iter()
-                    .flatten()
-                    .any(|g| g.gpu == ch.gpu && g.id == gid)
-                    || self
+                // The group may have been orphaned by `group_free` (handle cleared, hardware id
+                // kept) while this retired channel still owed it a method-buffer release. Release
+                // exactly once, when no other retired channel references the group and the
+                // orphaned record is still present; otherwise latch the unproven buffers.
+                if let Some(group_id) = ch.retire_group
+                    && !self
                         .channels
                         .iter()
                         .flatten()
-                        .any(|other| other.gpu == ch.gpu && other.group_id == gid);
-                if !group_still_owned {
-                    if let Some(group) = self
-                        .groups
-                        .iter_mut()
-                        .flatten()
-                        .find(|g| g.gpu == ch.gpu && g.id == gid)
-                    {
-                        let buffers = group.method_buffers;
-                        let buffers_epoch = group.buffers_epoch;
-                        let buffers_reusable = reusable && !group.buffers_unconfirmed;
-                        engine.method_buffers_release(
-                            ch.gpu,
-                            gid,
-                            buffers,
-                            buffers_reusable,
-                            buffers_epoch,
-                        );
-                    } else {
-                        engine.method_buffers_free(ch.gpu, gid);
+                        .any(|other| other.gpu == ch.gpu && other.retire_group == Some(group_id))
+                    && let Some(slot) = self.groups.iter_mut().find(|slot| {
+                        slot.is_some_and(|group| {
+                            group.gpu == ch.gpu && group.id == group_id && group.handle == 0
+                        })
+                    })
+                {
+                    let group = slot.take().expect("slot is live");
+                    let buffers_reusable = reusable && !group.buffers_unconfirmed;
+                    engine.method_buffers_release(
+                        ch.gpu,
+                        group_id,
+                        group.method_buffers,
+                        buffers_reusable,
+                        group.buffers_epoch,
+                    );
+                } else if !reusable {
+                    if let Some(group_id) = ch.retire_group {
+                        if let Some(group) = self
+                            .groups
+                            .iter_mut()
+                            .flatten()
+                            .find(|group| group.gpu == ch.gpu && group.id == group_id)
+                        {
+                            group.buffers_unconfirmed = true;
+                        }
                     }
                 }
                 if ch.userd_aperture == Aperture::Video
@@ -5724,7 +5739,6 @@ impl<A: RmAlloc> Table<A> {
             group_handle,
             runlist,
             on_runlist,
-            removal_unconfirmed,
             bound,
             flag_3b0,
         )) = self.channels[index].as_ref().map(|channel| {
@@ -5735,7 +5749,6 @@ impl<A: RmAlloc> Table<A> {
                 channel.group,
                 channel.runlist,
                 channel.on_runlist,
-                channel.runlist_removal_state != 0,
                 channel.bound,
                 channel.flag_3b0,
             )
@@ -5786,20 +5799,21 @@ impl<A: RmAlloc> Table<A> {
                 channel.enabled = false;
                 channel.enable_staged = false;
             }
-            let mut preempt_confirmed = true;
             if let Some(group_id) = group_id {
-                let group_ok = engine.preempt_group(gpu, group_id, true, None) == status::OK;
-                group_preempted = group_ok;
-                if !group_ok {
-                    preempt_confirmed =
-                        engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
-                            && engine.preempt_group(gpu, group_id, true, None) == status::OK;
+                group_preempted = engine.preempt_group(gpu, group_id, true, None) == status::OK;
+                if !group_preempted {
+                    // A timed-out group preempt can still be confirmed through RC recovery.
+                    // Fold the retry into the single proof with `|=` so a non-GP107 GPU — whose
+                    // `preempt_confirmed` is already true — is never blocked from its runlist
+                    // removal and unbind by a failed preempt.
+                    preempt_confirmed |= engine
+                        .rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
+                        && engine.preempt_group(gpu, group_id, true, None) == status::OK;
                 }
+                preempt_confirmed |= group_preempted;
                 engine.bus_flush(gpu);
             }
-            if !preempt_confirmed {
-                removal_confirmed = false;
-            } else if on_runlist || removal_unconfirmed {
+            if on_runlist {
                 if engine.runlist_wait(gpu, runlist) == status::OK {
                     if on_runlist {
                         if let Some(channel) = self.channels[index].as_mut() {
@@ -5851,7 +5865,6 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        preempt_confirmed |= group_preempted;
         engine.bus_flush(gpu);
         if hw_visible {
             if let Some(channel) = self.channels[index].as_mut() {
