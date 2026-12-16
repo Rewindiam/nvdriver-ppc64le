@@ -5732,27 +5732,19 @@ impl<A: RmAlloc> Table<A> {
     ) {
         // Only scalars are taken out: a copy of the whole record made this frame larger
         // than the kernel build allows.
-        let Some((
-            gpu,
-            id,
-            client,
-            group_handle,
-            runlist,
-            on_runlist,
-            bound,
-            flag_3b0,
-        )) = self.channels[index].as_ref().map(|channel| {
-            (
-                channel.gpu,
-                channel.id,
-                channel.client,
-                channel.group,
-                channel.runlist,
-                channel.on_runlist,
-                channel.bound,
-                channel.flag_3b0,
-            )
-        })
+        let Some((gpu, id, client, group_handle, runlist, on_runlist, bound, flag_3b0)) =
+            self.channels[index].as_ref().map(|channel| {
+                (
+                    channel.gpu,
+                    channel.id,
+                    channel.client,
+                    channel.group,
+                    channel.runlist,
+                    channel.on_runlist,
+                    channel.bound,
+                    channel.flag_3b0,
+                )
+            })
         else {
             return;
         };
@@ -5806,9 +5798,9 @@ impl<A: RmAlloc> Table<A> {
                     // Fold the retry into the single proof with `|=` so a non-GP107 GPU — whose
                     // `preempt_confirmed` is already true — is never blocked from its runlist
                     // removal and unbind by a failed preempt.
-                    preempt_confirmed |= engine
-                        .rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
-                        && engine.preempt_group(gpu, group_id, true, None) == status::OK;
+                    preempt_confirmed |=
+                        engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
+                            && engine.preempt_group(gpu, group_id, true, None) == status::OK;
                 }
                 preempt_confirmed |= group_preempted;
                 engine.bus_flush(gpu);

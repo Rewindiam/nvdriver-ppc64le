@@ -7358,7 +7358,13 @@ fn f17_world() -> World {
 #[test]
 fn group_free_hands_its_method_buffers_back_for_reuse() {
     let mut world = f17_world();
-    let group_id = world.node.classes.channels.group(world.client, TSG).unwrap().id;
+    let group_id = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap()
+        .id;
     assert_eq!(world.free(CH0), 0);
     assert_eq!(world.free(TSG), 0);
     // The group's method buffers are handed back marked reusable: the arena lists them for
@@ -7373,7 +7379,13 @@ fn group_free_hands_its_method_buffers_back_for_reuse() {
 #[test]
 fn group_free_keeps_method_buffers_while_a_retired_channel_may_reach_them() {
     let mut world = f17_world();
-    let group_id = world.node.classes.channels.group(world.client, TSG).unwrap().id;
+    let group_id = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap()
+        .id;
     world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
     assert_eq!(world.free(CH0), 0);
     assert!(world

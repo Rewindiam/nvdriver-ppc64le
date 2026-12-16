@@ -418,6 +418,9 @@ impl SysmemPageTree {
             children,
             pending_split,
             level,
+            vram: 0,
+            dirty_lo: 0,
+            dirty_hi: 0,
             coherent: false,
             vid_gen: 0,
         };
@@ -1310,21 +1313,19 @@ impl SysmemPageTree {
     /// the window is split first, so the page is unmapped once the caller flushes the TLB.
     fn unmap_page_4k(&mut self, va: u64) {
         if !self.active {
-            return false;
+            return;
         }
         let (_, _, _, i0, ip) = self.indices(va);
         if let Some(p0) = self.find_dir0(va) {
             let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
             pde0_split::unmap_4k_now(&mut entry, ip);
         }
-        false
     }
 
     fn unmap_range(&mut self, base: u64, length: u64) {
         if !self.active {
-            return false;
+            return;
         }
-        let mut had_cached_sysmem = false;
         let mut cur = 0u64;
         while cur < length {
             let va = base.wrapping_add(cur);
@@ -1628,7 +1629,6 @@ impl Pde0Entry for Pde0Slot<'_> {
             self.locked = false;
             unsafe { nv_rs_rmapi_node_unlock() };
         }
-        had_cached_sysmem
     }
 
     fn stores_ok(&self) -> bool {

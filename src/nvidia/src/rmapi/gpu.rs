@@ -4971,8 +4971,8 @@ fn gr_caps_v2_pre_gsp(table: &[u8; GR_CAPS_TBL_SIZE], params: &mut [u8]) -> NvSt
 }
 
 const GV100_GR_CAPS: [u8; GR_CAPS_TBL_SIZE] = [
-    0xb0, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x01, 0x08, 0x00,
-    0x10, 0x10, 0x00, 0x80, 0x00, 0x04, 0x80, 0x00,
+    0xb0, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x01, 0x08, 0x00, 0x10,
+    0x10, 0x00, 0x80, 0x00, 0x04, 0x80, 0x00,
 ];
 
 /// 0x20801227 for the chip of `arch` (`GpuFacts::arch`): `capsTbl` (23 bytes,
@@ -13531,7 +13531,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_CE_ALL_CAPS
-                if gpu.swept && gpu.is_quadro_p2000_mobile() && gpu.ce != CeState::NotLoaded =>
+                if gpu.swept
+                    && gpu.is_quadro_p2000_mobile()
+                    && !matches!(gpu.ce, CeState::NotLoaded) =>
             {
                 clear(params);
                 // NVIDIA reports two shared graphics CEs and two bidirectional async CEs.
@@ -13563,7 +13565,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 reply[0x80] = topology.present;
                 status::OK
             }
-            ctrl_ext3::CMD_CE_2A02 if gpu.ce == CeState::Invalidated => status::INVALID_STATE,
+            ctrl_ext3::CMD_CE_2A02 if matches!(gpu.ce, CeState::Invalidated) => {
+                status::INVALID_STATE
+            }
             ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
                 if params.len() < 8 {
                     return status::INVALID_ARGUMENT;
