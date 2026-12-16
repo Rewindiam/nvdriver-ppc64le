@@ -2551,7 +2551,7 @@ pub(crate) unsafe fn stop_channel_context(
 /// the GPU id in `GP100_INFOROM_OWNER` (0 = free). Keyed by GPU id because the GPU instance
 /// is not assigned yet when the runtime is activated.
 #[cfg(not(nv_rs_edu_guest))]
-const GP100_INFOROM_SLOTS: usize = 8;
+const GP100_INFOROM_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_INFOROM_SLOTS] =
     [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY; GP100_INFOROM_SLOTS];
@@ -2639,44 +2639,6 @@ pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn pci_dma_retained_on_exit(gpu_id: u32) -> bool {
     unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).has_removed_pci(gpu_id) }
-}
-
-/// Activates the live GV100 engine and exposes the usable VRAM heap (`usable - 512 MiB`) when
-/// `runtime_engines=1` reaches Level 9 + BAR1 ready.
-/// Shared scratch buffer for BAR0 PROM InfoROM scans during GPU activation (protected by
-/// the RM API lock, keeping the scan buffers and `LiveInfoRom` completely off the kernel stack).
-#[cfg(not(nv_rs_edu_guest))]
-static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratch =
-    nv_rs_core::gpu::inforom_spi::InfoRomScanScratch::new();
-
-/// GP100 InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
-/// the GPU id in `GP100_INFOROM_OWNER` (0 = free). Keyed by GPU id because the GPU instance
-/// is not assigned yet when the runtime is activated. Kept out of `GpuFacts` itself, which
-/// only holds a reference, so the 300-byte object is not copied with the facts.
-/// One slot per GPU the node can hold (`MAX_GPUS`), not per runtime engine: a slot is never
-/// freed (a `GpuFacts` may still refer to it), and the GPU id is the PCI domain, bus and
-/// slot, so a GPU that comes back gets its own slot again.
-#[cfg(not(nv_rs_edu_guest))]
-const GP100_INFOROM_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
-#[cfg(not(nv_rs_edu_guest))]
-static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_INFOROM_SLOTS] =
-    [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY; GP100_INFOROM_SLOTS];
-#[cfg(not(nv_rs_edu_guest))]
-static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
-
-/// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
-#[cfg(not(nv_rs_edu_guest))]
-unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
-    if gpu_id == 0 {
-        return None;
-    }
-    let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
-    let slot = owners
-        .iter()
-        .position(|&o| o == gpu_id)
-        .or_else(|| owners.iter().position(|&o| o == 0))?;
-    owners[slot] = gpu_id;
-    Some(slot)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
