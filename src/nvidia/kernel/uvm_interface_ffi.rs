@@ -873,6 +873,21 @@ mod test_locks {
     extern "C" fn nv_rs_rm_api_unlock() {}
 }
 
+/// Evicts GPU-cacheable system memory lines from `gpu_id`'s L2 cache under
+/// `nv_rs_rmapi_node_lock`. Caller must NOT hold `nv_rs_rm_api_lock`.
+unsafe fn flush_gpu_l2_sysmem_unlocked(gpu_id: u32) -> NvStatus {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_node_lock();
+        fn nv_rs_rmapi_node_unlock();
+    }
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        let st = crate::rmapi_node::flush_gpu_l2_sysmem(gpu_id);
+        nv_rs_rmapi_node_unlock();
+        st
+    }
+}
+
 /// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
 ///
 /// The platform info's `dma_addressable_limit` follows the GPU's recorded DMA width
@@ -2619,10 +2634,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     }
                 }
                 #[cfg(nv_rs_edu_guest)]
-                let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
-                let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
-                    ch_lookup.unwrap_or((0, 0, 0, 0, 0, 0));
-                let engine_type = if runlist_id == 0 { 1u32 } else { 2u32 };
+                let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64)> = None;
+                let (runlist_id, group_id, chid, inst_addr, graphics, ctx_vram, ctx_size) =
+                    ch_lookup.unwrap_or((0, 0, 0, 0, true, 0, 0));
+                let engine_type = if graphics { 1u32 } else { 2u32 };
                 if !inst_base_out.is_null() {
                     *inst_base_out = inst_addr;
                 }
@@ -2639,10 +2654,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     *engine_type_out = engine_type;
                 }
                 if !ctx_vram_out.is_null() {
-                    *ctx_vram_out = if runlist_id == 0 { ctx_vram } else { 0 };
+                    *ctx_vram_out = ctx_vram;
                 }
                 if !ctx_size_out.is_null() {
-                    *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
+                    *ctx_size_out = ctx_size;
                 }
                 if !uuid_out.is_null() {
                     let uuid = iface
@@ -3090,6 +3105,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
         let (page_size, total_ptes, to_write) =
             page_counts(mapping_page_size, size, pte_buf.is_null(), pte_buf_bytes);
         #[cfg(not(nv_rs_edu_guest))]
+        let mut evict_gpu: Option<u32> = None;
+        #[cfg(not(nv_rs_edu_guest))]
         if to_write > 0 {
             use nv_rs_core::uvm::mmu_v2;
             let Some(_node) = NodeTryGuard::acquire() else {
@@ -3174,6 +3191,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
         }
         *num_written_out = to_write;
         *num_remaining_out = total_ptes.saturating_sub(to_write);
+        drop(_guard);
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(gpu_id) = evict_gpu {
+            let st = flush_gpu_l2_sysmem_unlocked(gpu_id);
+            if st != NvStatus::OK {
+                *num_written_out = 0;
+                *num_remaining_out = total_ptes;
+                return st.0;
+            }
+        }
         NvStatus::OK.0
     }
 }
