@@ -2326,59 +2326,6 @@ static bool nv_rs_pat_pool_can_reuse(u64 count, u64 claimed)
         count < (1ULL << NV_RS_PAT_MIN_ORDER) ||
         (count & ((1ULL << NV_RS_PAT_MIN_ORDER) - 1)) != 0)
         return false;
-u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token);
-void nv_rs_rmapi_os_free_pages(u64 token);
-void nv_rs_rmapi_os_retain_unevicted_pages(u64 token);
-u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 count, u64 *token_out, u64 *dma_out);
-u32 nv_rs_rmapi_os_retain_pages(u64 token);
-void nv_rs_rmapi_os_release_retained(u64 token);
-void nv_rs_rmapi_os_abandon_pages(u64 token);
-u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *token);
-void nv_rs_rmapi_os_unlock_user_pages(u64 token);
-u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size);
-void nv_rs_rmapi_os_kernel_unmap(u64 token);
-u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *address);
-u32 nv_rs_rmapi_os_match_offset(u64 token, u64 address, u64 *page_index);
-u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                                   u64 owner, u32 block, u64 *address, u64 *cookie);
-void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie);
-bool nv_rs_rmapi_userd_block_available(u32 gpu_id, u32 block, u64 owner);
-u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 page_index,
-                               u32 caching);
-u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
-                                s32 descriptor, u64 *address);
-u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
-u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                             u64 *address);
-u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
-                                     const struct nv_rs_extent *extents, size_t count,
-                                     s32 descriptor, u64 *address);
-u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address);
-u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *address);
-u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address);
-u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *phys_out);
-u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out);
-u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu_id, u64 token, u64 offset, u64 *val_out);
-u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu_id, u64 token, u64 offset, u32 *val_out);
-void nv_rs_rmapi_os_kernel_unmap_io(u64 address);
-void nv_rs_rmapi_os_kernel_unmap_video(u64 address);
-void *nv_rs_rmapi_os_kernel_address(u64 token);
-u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *bytes, size_t length);
-void nv_rs_rmapi_os_sleep_us(u32 us);
-u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, size_t length);
-u32 nv_rs_rmapi_os_kernel_cmpxchg_u64(u32 gpu_id, u64 token, u64 offset,
-                                      u64 expected, u64 desired, u64 *prev_out);
-u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu_id, u64 token, u64 offset,
-                                      u32 expected, u32 desired, u32 *prev_out);
-u32 nv_rs_rmapi_os_mem_check_atomic(u32 gpu_id, u64 token, u64 offset, u64 length);
-u32 nv_rs_rmapi_os_mem_pin_atomic(u32 gpu_id, u64 token, u64 offset, u64 length);
-void nv_rs_rmapi_os_mem_unpin_atomic(u64 token);
-u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
-u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
-u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out);
-u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
-int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask);
-
     spin_lock(&nv_rs_pat_pool_lock);
     total_avail = nv_rs_pat_pool.pages > nv_rs_pat_pool.in_scrub_pages
                       ? nv_rs_pat_pool.pages - nv_rs_pat_pool.in_scrub_pages
@@ -2409,7 +2356,6 @@ int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask);
  * background mode (`check_stop == true`), yields every 64 KiB and aborts promptly
  * when the pool is stopping. */
 static bool nv_rs_pat_scrub_chunk(struct nv_rs_pat_chunk *chunk, bool check_stop)
-bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
 {
     u8 *base = (u8 *)page_address(chunk->head);
     u32 off = 0;
@@ -3263,6 +3209,7 @@ void nv_rs_rmapi_kvfree(void *ptr)
 
 u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token);
 void nv_rs_rmapi_os_free_pages(u64 token);
+void nv_rs_rmapi_os_retain_unevicted_pages(u64 token);
 u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 count, u64 *token_out, u64 *dma_out);
 u32 nv_rs_rmapi_os_retain_pages(u64 token);
 void nv_rs_rmapi_os_release_retained(u64 token);
@@ -3322,7 +3269,7 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
 u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out);
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
-void nv_rs_rmapi_os_flush_gpu_cache(void);
+int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask);
 
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
 {
@@ -3343,7 +3290,7 @@ struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
     return dev;
 }
 
-static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
+bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
 {
     unsigned long flags;
     bool live = false;

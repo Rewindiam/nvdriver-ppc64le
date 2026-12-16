@@ -3809,7 +3809,6 @@ pub(crate) unsafe fn deactivate_runtime_checked(
         }
         Ok(())
     }
-    Err(-19)
 }
 
 /// Issues an exact GV100 GPU MMU TLB invalidate (`0x100cb8/0x100cec/0x100cbc`) + FB flush
@@ -4453,6 +4452,7 @@ pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(
     pde3: u64,
 ) -> Result<(), nv_rs_abi::NvStatus> {
     unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             Some(eng) => eng.uvm_map_global_ctx_in_pde3(pde3),
             None => Ok(()),
@@ -8273,6 +8273,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_route::unpublish_fast_semsurf_client(client);
             });
+            let mut clock = || crate::clock::LinuxClock.monotonic_ns();
+            let start = clock();
             crate::gsp_route::close(&mut (*node).gpu_nice, owner);
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
@@ -8288,6 +8290,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             let freed_done = split.stamp();
             // the RUSD objects of the closed clients drop out of what GSP-RM polls
             crate::gsp_route::rusd_reconcile(&mut *node);
+            let done = split.stamp();
+            let steps = [
+                gsp_done.saturating_sub(start),
+                split.purge_ns,
+                split.walk_ns,
+                split.destroy_ns,
+                done.saturating_sub(freed_done),
+            ];
+            if done.saturating_sub(start) >= CLOSE_NOTE_MIN_NS {
+                close_split_notes(&*node, &split, &steps);
+            }
             drop(fast_sync_guard);
             #[cfg(not(feature = "host"))]
             crate::uvm_interface_ffi::notify_backing_retirement();

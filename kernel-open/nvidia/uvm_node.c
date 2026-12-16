@@ -440,6 +440,13 @@ void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
     mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
 }
 
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+{
+    if (!dev)
+        return;
+    nv_rs_uvm_retire_gpu_dma(dev, true);
+}
+
 void nv_rs_uvm_retire_pci_dma(struct device *dev)
 {
     mutex_lock(&nv_rs_uvm_lock);
@@ -574,7 +581,10 @@ void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
 {
     nv_rs_uvm_store64_batch_for_dev(dev_ptr, cpu_ptr, dma_addr, coherent,
                                     first_offset, NULL, count);
+}
+
 u64 nv_rs_uvm_read64(void *cpu_ptr, u32 offset)
+{
     if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u64))
         return READ_ONCE(*(u64 *)((u8 *)cpu_ptr + offset));
     return 0;
