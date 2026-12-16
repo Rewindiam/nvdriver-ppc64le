@@ -283,7 +283,12 @@ mod tests {
 
     /// The records every chip got before GP100 had a list of its own: GV100's, mapped.
     fn mapped_gv100_records(arch: [u32; 3], stage: Stage) -> Vec<(u32, u32)> {
+        // GM107 has a single NVENC; the GV100 list has three. The baseline must drop the same
+        // two encoders `stage_records` drops for GM107, or the "other chips keep the GV100
+        // records" comparison would flag master's stock-GTX-850M media fix as a regression.
+        let gm107 = matches!(arch, [0x110, 7, _]);
         let mut out: Vec<(u32, u32)> = records(stage)
+            .filter(|(_, engine)| !(gm107 && matches!(engine, 0xe97b_6c01 | 0xe97b_6c02)))
             .filter_map(|(class, engine)| {
                 map_class_for_arch(arch, class).map(|mapped| (mapped, engine))
             })
