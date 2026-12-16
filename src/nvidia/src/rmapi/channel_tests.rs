@@ -7321,6 +7321,10 @@ fn f17_base() -> World {
         status::OK
     );
     assert_eq!(world.notifier(client, USERD, 0x4000), 0);
+    // Route instance blocks and method buffers through an arena from the start so the
+    // group's and channel's recorded epochs match this activation and a proven teardown is
+    // listed for reuse instead of dropped.
+    world.engine.arena = Some(ArenaModel::boxed());
     world.compute_group(TSG, SHARE);
     let p0 = ChannelParams {
         error: 0,
@@ -7349,25 +7353,19 @@ fn f17_world() -> World {
     world
 }
 
-fn f17_group_buffers(world: &World) -> Vec<u64> {
-    let group = world
-        .node
-        .classes
-        .channels
-        .group(world.client, TSG)
-        .unwrap();
-    group.method_buffers.to_vec()
-}
-
 // A freed group's method buffers go back to the engine, so an alloc/free loop
 // cannot drain the internal VRAM arena.
 #[test]
 fn group_free_hands_its_method_buffers_back_for_reuse() {
     let mut world = f17_world();
-    let buffers = f17_group_buffers(&world);
+    let group_id = world.node.classes.channels.group(world.client, TSG).unwrap().id;
     assert_eq!(world.free(CH0), 0);
     assert_eq!(world.free(TSG), 0);
-    assert_eq!(world.engine.reused, buffers);
+    // The group's method buffers are handed back marked reusable: the arena lists them for
+    // the next allocation instead of leaking them.
+    assert_eq!(world.engine.buffer_releases, [(group_id, true)]);
+    let arena = world.engine.arena.as_ref().unwrap();
+    assert!(arena.list.counts().freed >= 2);
 }
 
 // While a retired channel may still be on an in-flight runlist, its RAMFC still
@@ -7375,6 +7373,7 @@ fn group_free_hands_its_method_buffers_back_for_reuse() {
 #[test]
 fn group_free_keeps_method_buffers_while_a_retired_channel_may_reach_them() {
     let mut world = f17_world();
+    let group_id = world.node.classes.channels.group(world.client, TSG).unwrap().id;
     world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
     assert_eq!(world.free(CH0), 0);
     assert!(world
@@ -7386,7 +7385,11 @@ fn group_free_keeps_method_buffers_while_a_retired_channel_may_reach_them() {
         .flatten()
         .any(|c| c.retire_pending));
     assert_eq!(world.free(TSG), 0);
-    assert!(world.engine.reused.is_empty());
+    // The retired channel may still reach the buffers, so they are released but held out
+    // of reuse: the arena leaks them instead of listing them.
+    assert_eq!(world.engine.buffer_releases, [(group_id, false)]);
+    let arena = world.engine.arena.as_ref().unwrap();
+    assert!(arena.list.counts().leaked >= 2);
 }
 
 // The engine takes a freed block back only if the arena handed it out and it is
