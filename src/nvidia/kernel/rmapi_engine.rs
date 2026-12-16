@@ -6083,6 +6083,7 @@ impl LiveEngine {
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
         self.vram_cursor = vram_cursor;
         self.vram_floor = vram_floor;
+        self.vram_end = vram_floor.saturating_add(512 * 1024 * 1024);
         self.free_blocks.clear_and_free();
         self.disarm_pgraph_irq();
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
