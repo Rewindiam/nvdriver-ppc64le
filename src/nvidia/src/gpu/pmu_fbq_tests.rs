@@ -807,13 +807,16 @@ fn a_failed_wait_leaves_no_pending_request() {
         Err(NvStatus(0x999))
     );
     assert_eq!(transport.pending, None);
-    assert!(transport.has_failed());
+    // A failed wait is a transient bus fault: it cancels the published
+    // sequence but leaves the transport usable, so the next call re-posts
+    // instead of being refused with INVALID_STATE.
+    assert!(!transport.has_failed());
     assert!(transport.last_execute_published());
     assert_eq!(
         transport.execute(&mut broken, &mut request),
-        Err(INVALID_STATE)
+        Err(NvStatus(0x999))
     );
-    assert!(!transport.last_execute_published());
+    assert!(transport.last_execute_published());
 }
 
 /// Fails one step of the post before any queue-head store occurs: the
