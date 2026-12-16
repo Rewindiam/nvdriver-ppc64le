@@ -96,6 +96,8 @@ LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
     "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
+    # ACR load, SEC2 boot loader, ACR unload image and signatures, PMU boot loader.
+    "gp104-runtime": (0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0),
 }
 
 # Direct records the stock GP100 WPR builder selects in addition to the tagged bundles (the list
@@ -156,6 +158,16 @@ GP107_HS_ACR_RECORDS = (
     (0x3a, 0x114fd28, 0x4, 0x4, 0xa),
 )
 PACK_DIRECTORY = Path("nvidia-rs/580.178.04")
+
+# Direct descriptors used by the GP104 protected-region image writer.
+GP104_WPR_DESCRIPTORS = (
+    0x11484f8,  # Graphics netlist
+    0x11492f0, 0x11493f8, 0x1148cc0,  # FECS boot loader, metadata, signature
+    0x114a478, 0x114a568, 0x1149e60,  # GPCCS
+    0x1147148, 0x1147118, 0x1147160, 0x1147130, 0x11475e0,  # Both NVDEC images and shared signature
+    0x114f698, 0x114f680, 0x114b120,  # PMU image, layout, signature
+    0x1153af0, 0x1153b08, 0x1153b20,  # SEC2
+)
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -255,7 +267,7 @@ def parse_args(argv=None):
                                      formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--family", choices=("gv100", "gm20x", "gp100", "gp10x", "all"),
+    selection.add_argument("--family", choices=("gv100", *LEGACY_FAMILY_BUNDLES, "all"),
                            default="gv100",
                            help="target firmware family (default: gv100; all includes GP107 packs)")
     selection.add_argument("--gp107-pmu", dest="family", action="store_const", const="gp107-pmu",
@@ -280,24 +292,44 @@ def main(argv=None) -> int:
             ROOT / "target/firmware" / PACK_DIRECTORY / f"{default_name}.json"
             if gp107_only else ROOT / "reports/gv100-firmware-pack.json"
         )
-    destinations = [arguments.out, arguments.manifest]
-    if arguments.family == "all":
-        destinations.extend(arguments.out.parent / f"{family}.fw"
-                            for family in (*LEGACY_FAMILY_BUNDLES, "gp107-acr", "gp107-pmu"))
-        destinations.extend(arguments.out.parent / f"{family}.json"
-                            for family in ("gp107-acr", "gp107-pmu"))
-    elif arguments.family in LEGACY_FAMILY_BUNDLES:
-        destinations = [arguments.out.parent / f"{arguments.family}.fw"]
-    resolved_destinations = {path.resolve() for path in destinations}
-    if len(resolved_destinations) != len(destinations):
-        raise SystemExit("firmware container and manifest output paths must be distinct")
-    if arguments.rm_object.resolve() in resolved_destinations:
-        raise SystemExit("firmware outputs must not replace the source object")
+    legacy_outputs = {
+        family: arguments.out.parent / f"{family}.fw"
+        for family in LEGACY_FAMILY_BUNDLES
+        if arguments.family in (family, "all")
+    }
+    outputs = dict(legacy_outputs)
+    if arguments.family in ("gv100", "all"):
+        outputs.update(gv100=arguments.out, manifest=arguments.manifest)
+    if gp107_only:
+        outputs[arguments.family] = arguments.out
+        outputs[f"{arguments.family}-manifest"] = arguments.manifest
+    elif arguments.family == "all":
+        for name in ("gp107-acr", "gp107-pmu"):
+            outputs[name] = arguments.out.parent / f"{name}.fw"
+            outputs[f"{name}-manifest"] = arguments.out.parent / f"{name}.json"
+    destinations = {}
+    for name, path in outputs.items():
+        # os.replace replaces the final symlink itself. A directory link
+        # may be needed to reach the RM object even if its final component
+        # resolves outside that directory.
+        if not arguments.check and path.is_dir():
+            raise SystemExit(f"output path conflict: {name} ({path}) is a directory")
+        destination = path.resolve()
+        for previous, other in destinations.items():
+            if destination == other or destination in other.parents or other in destination.parents:
+                raise SystemExit(f"output path conflict: {name} ({path}) and {previous} ({other})")
+        destinations[name] = destination
     if not arguments.rm_object.is_file():
         raise SystemExit(
             f"kernel object not found: {arguments.rm_object}\n"
             "Pass --rm-object /path/to/580.178.04/nvidia/nv-kernel.o_binary"
         )
+    if not arguments.check:
+        source_path = arguments.rm_object.resolve()
+        for name, destination in destinations.items():
+            if (source_path in destination.parents or destination in source_path.parents
+                    or (destination.exists() and destination.samefile(source_path))):
+                raise SystemExit(f"output path conflict: {name} ({destination}) and RM source ({source_path})")
     source = arguments.rm_object.read_bytes()
     if hashlib.sha256(source).hexdigest() != DIGEST:
         raise SystemExit("the kernel object is not the 580.178.04 build this list was recovered from")
@@ -475,7 +507,7 @@ def main(argv=None) -> int:
     }
     manifest_text = json.dumps(manifest, indent=1) + "\n"
 
-    def build_legacy_pack(family_name):
+    def build_legacy_pack(family_name, out_path):
         fam_records = []
         fam_seen = {}
         for bundle in LEGACY_FAMILY_BUNDLES[family_name]:
@@ -490,8 +522,9 @@ def main(argv=None) -> int:
         for offset in LEGACY_FAMILY_DIRECT.get(family_name, ()):
             if offset not in fam_seen:
                 fam_records.append(descriptor(offset))
+        if family_name == "gp104-runtime":
+            fam_records.extend(descriptor(address) for address in GP104_WPR_DESCRIPTORS)
         blob = pack_container(fam_records)
-        out_path = arguments.out.parent / f"{family_name}.fw"
         if arguments.check:
             if not out_path.exists() or out_path.read_bytes() != blob:
                 raise SystemExit(f"the {family_name}.fw firmware container is missing or stale: {out_path}")
@@ -511,14 +544,12 @@ def main(argv=None) -> int:
             _atomic_write_bytes(arguments.manifest, manifest_text.encode("utf-8"))
         print(f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}")
 
+    for family, path in legacy_outputs.items():
+        build_legacy_pack(family, path)
     if arguments.family == "all":
-        for fam in ("gm20x", "gp100", "gp10x"):
-            build_legacy_pack(fam)
         for name, load_records in gp107_records.items():
             build_gp107_pack(name, load_records(), arguments.out.parent / f"{name}.fw",
                              arguments.out.parent / f"{name}.json")
-    elif arguments.family in LEGACY_FAMILY_BUNDLES:
-        build_legacy_pack(arguments.family)
     return 0
 
 
