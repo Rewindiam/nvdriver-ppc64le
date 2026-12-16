@@ -46,8 +46,8 @@ const EMPTY: Table = Table {
     imex: 0,
 };
 
-fn client<const C: usize, const R: usize>(
-    server: &mut Server<C, R>,
+fn client<const C: usize, const R: usize, A: RmAlloc>(
+    server: &mut Server<C, R, A>,
     objects: &mut impl Objects,
 ) -> u32 {
     let mut request = Alloc {
@@ -64,8 +64,8 @@ fn client<const C: usize, const R: usize>(
     request.new
 }
 
-fn child<const C: usize, const R: usize>(
-    server: &mut Server<C, R>,
+fn child<const C: usize, const R: usize, A: RmAlloc>(
+    server: &mut Server<C, R, A>,
     objects: &mut impl Objects,
     root: u32,
     parent: u32,
@@ -589,6 +589,15 @@ impl<T> VecStorage<T> for CountedVec<T> {
         PUSHES.with(|pushes| pushes.set(pushes.get() + 1));
         self.0.push(value);
         true
+    }
+    fn pop(&mut self) -> Option<T> {
+        self.0.pop()
+    }
+    fn reserve_total(&mut self, min_cap: usize) -> bool {
+        if self.0.capacity() >= min_cap {
+            return true;
+        }
+        self.0.try_reserve(min_cap - self.0.len()).is_ok()
     }
 }
 impl RmAlloc for Counted {

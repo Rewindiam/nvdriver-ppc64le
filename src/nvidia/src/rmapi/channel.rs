@@ -5554,7 +5554,9 @@ impl<A: RmAlloc> Table<A> {
                         slot.bound = false;
                     }
                 }
-                self.free_channel_instance(engine, idx, &ch);
+                let preempt_proven = !ch.preempt_unconfirmed || engine.uses_gp107_ramfc(ch.gpu);
+                let reusable = preempt_proven && !ch.flag_3b0;
+                self.free_channel_instance(engine, idx, &ch, reusable);
                 let gid = ch.group_id;
                 let group_still_owned = self
                     .groups
@@ -5567,7 +5569,25 @@ impl<A: RmAlloc> Table<A> {
                         .flatten()
                         .any(|other| other.gpu == ch.gpu && other.group_id == gid);
                 if !group_still_owned {
-                    engine.method_buffers_free(ch.gpu, gid);
+                    if let Some(group) = self
+                        .groups
+                        .iter_mut()
+                        .flatten()
+                        .find(|g| g.gpu == ch.gpu && g.id == gid)
+                    {
+                        let buffers = group.method_buffers;
+                        let buffers_epoch = group.buffers_epoch;
+                        let buffers_reusable = reusable && !group.buffers_unconfirmed;
+                        engine.method_buffers_release(
+                            ch.gpu,
+                            gid,
+                            buffers,
+                            buffers_reusable,
+                            buffers_epoch,
+                        );
+                    } else {
+                        engine.method_buffers_free(ch.gpu, gid);
+                    }
                 }
                 if ch.userd_aperture == Aperture::Video
                     || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
@@ -5944,7 +5964,13 @@ impl<A: RmAlloc> Table<A> {
     // Inlined so the callers keep reading `channel` field by field: an out-of-line call takes
     // the whole copied `Channel`, which the kernel object may only move as a `memcpy` call.
     #[inline(always)]
-    fn free_channel_instance(&mut self, engine: &mut dyn Engine, index: usize, channel: &Channel) {
+    fn free_channel_instance(
+        &mut self,
+        engine: &mut dyn Engine,
+        index: usize,
+        channel: &Channel,
+        reusable: bool,
+    ) {
         if let Some(slot) = channel.roots {
             self.roots.clear_slot(slot);
         }
@@ -5966,7 +5992,13 @@ impl<A: RmAlloc> Table<A> {
             }
             debug_assert!(marked, "uvm_pin must pre-reserve deferred_instances slot");
         } else {
-            engine.instance_free(channel.gpu, channel.id, channel.instance);
+            engine.instance_release(
+                channel.gpu,
+                channel.id,
+                channel.instance,
+                reusable,
+                channel.instance_epoch,
+            );
         }
         engine.channel_retired(channel.gpu);
     }
@@ -6047,7 +6079,15 @@ impl<A: RmAlloc> Table<A> {
                 ch.userd_memory = 0;
             }
         } else {
-            self.free_channel_instance(engine, index, &channel);
+            // Not bound: never scheduled, or a stop confirmed the removal and unbound it. A stop
+            // that could not prove the preempt or the removal keeps the block out of reuse.
+            let reusable = !channel.preempt_unconfirmed && !channel.removal_unconfirmed;
+            if !reusable {
+                if let Some(group) = self.group_mut(client, group_handle) {
+                    group.buffers_unconfirmed = true;
+                }
+            }
+            self.free_channel_instance(engine, index, &channel, reusable);
         }
         // kchangrpRemoveChannel: an empty group has no runlist.
         if self.member_count(client, group_handle) == 0 {
@@ -8548,6 +8588,11 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: false,
+                compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_unverified: false,
+                compute_preemption_restore_pending: false,
+                buffers_unconfirmed: false,
+                buffers_epoch: 0,
             });
             for (handle, id) in [(0xc56f_0001u32, 7u32), (0xc56f_0002, 8)] {
                 let slot = table.channels.alloc_slot().unwrap();
@@ -8593,6 +8638,10 @@ mod unit_tests {
                     rm_group: 0,
                     retire_pending: false,
                     roots: None,
+                    retire_group: None,
+                    preempt_unconfirmed: false,
+                    removal_unconfirmed: false,
+                    instance_epoch: 0,
                 });
             }
             (table, client, 0xc56f_0001, 0xc56f_0002)

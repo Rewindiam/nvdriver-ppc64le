@@ -4909,6 +4909,8 @@ mod tests {
         assert_eq!(out.backoff_reason_mask, HbmBackoffReason::EccSbe.bit());
         assert_eq!(def.pending_backoff_ticks, 0);
     }
+
+    #[test]
     fn gp100_live_mclk_rejects_an_mdiv_the_profile_does_not_accept() {
         // The NDIV 54 tune reads 729 MHz.
         assert_eq!(gp100_live_mclk_khz(0x0001_3601), Some(729_000));

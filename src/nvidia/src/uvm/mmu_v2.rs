@@ -332,6 +332,31 @@ pub const fn external_mapping_attributes(
     Ok((prot, cached))
 }
 
+/// Maps `UvmGpuMappingAttributes` (`mapping_type`, `caching_type`) to `(Protection, cached)`
+/// matching `uvm_mem_translate_gpu_attributes` / `uvm_map_external_allocation_on_gpu`.
+/// When `caching_type == 0` (`Default`), honors the RM memory object's `default_cached`
+/// (`NVOS32_ATTR2_GPU_CACHEABLE` / `NVOS02_FLAGS_GPU_CACHEABLE`): vidmem defaults to cached,
+/// sysmem defaults to uncached unless allocated with `GPU_CACHEABLE_YES`.
+#[inline]
+pub const fn decode_external_attrs(
+    mapping_type: u32,
+    caching_type: u32,
+    default_cached: bool,
+) -> (Protection, bool) {
+    let prot = match mapping_type {
+        3 => Protection::ReadOnly,
+        2 => Protection::ReadWrite,
+        // 0 = Default, 1 = ReadWriteAtomic
+        _ => Protection::ReadWriteAtomic,
+    };
+    let cached = match caching_type {
+        1 => false, // ForceUncached
+        2 => true,  // ForceCached
+        _ => default_cached,
+    };
+    (prot, cached)
+}
+
 /// Upper bound of the page-table pages (4 KiB each; a PDE0 table counted as one page) that
 /// mapping `bytes` at any 4 KiB-aligned VA can add below an existing PDE3: per level, the
 /// aligned regions a range of `bytes` can touch, `ceil(bytes / span) + 1`: PTE tables (2 MiB

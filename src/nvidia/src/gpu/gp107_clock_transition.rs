@@ -356,9 +356,17 @@ mod tests {
         let token = rom_bit::find_bit_token(&rom, bit.offset, rom_bit::BitTokenId::Clock)
             .unwrap()
             .unwrap();
-        let tables = rom_bit::parse_bit_clock_ptrs(&rom, &token).unwrap();
+        let (clocks_table_ptr, clock_programming_ptr) =
+            match rom_bit::parse_bit_clock_ptrs(&rom, &token).unwrap() {
+                rom_bit::BitClockPtrs::V2 {
+                    clocks_table_ptr,
+                    clock_programming_ptr,
+                    ..
+                } => (clocks_table_ptr, clock_programming_ptr),
+                rom_bit::BitClockPtrs::V1 { .. } => panic!("expected V2 clock pointers"),
+            };
         // VBIOS clock table v0x10 has 7 header bytes and 9 bytes per domain.
-        let xbar_master = tables.clocks_table_ptr as usize + 7 + usize::from(XBAR_DOMAIN) * 9 + 3;
+        let xbar_master = clocks_table_ptr as usize + 7 + usize::from(XBAR_DOMAIN) * 9 + 3;
         rom[xbar_master] = MEMORY_DOMAIN;
         assert_eq!(
             boost_operating_point(&rom, &fll, &status),
@@ -367,7 +375,7 @@ mod tests {
 
         let memory = active_memory_point(&rom, &status);
         // The clock-program table has an 8-byte header and 27-byte entries.
-        let program = tables.clock_programming_ptr as usize + 8 + usize::from(memory.0) * 27;
+        let program = clock_programming_ptr as usize + 8 + usize::from(memory.0) * 27;
         rom[program] &= 0xf0; // VBIOS usage 0 is a ratio master.
         let ratio = program + 13;
         let memory_ratio = 60;

@@ -3844,7 +3844,7 @@ fn nvml_complete_parity_controls() {
     nested[16..20].copy_from_slice(&0x7u32.to_le_bytes());
     nested[24..28].copy_from_slice(&0x2du32.to_le_bytes());
     assert_eq!(
-        bus_info_v1(0x0000_0100, None, &bus_params, &mut nested),
+        bus_info_v1(0x0000_0100, &bus_params, &mut nested),
         status::OK
     );
     assert_eq!(u32::from_le_bytes(nested[4..8].try_into().unwrap()), 3);
@@ -3865,7 +3865,7 @@ fn nvml_complete_parity_controls() {
     bad_nested[0..4].copy_from_slice(&0x1cu32.to_le_bytes());
     bus_params[0..4].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(
-        bus_info_v1(0x0000_0100, None, &bus_params, &mut bad_nested),
+        bus_info_v1(0x0000_0100, &bus_params, &mut bad_nested),
         status::NOT_SUPPORTED
     );
 
@@ -12858,7 +12858,7 @@ fn gp100_fb_info_l2_size_and_lts_count_match_stock() {
 /// log); GV100 keeps its table.
 #[test]
 fn gp100_gr_caps_v2_match_stock() {
-    use crate::rmapi::gpu::{gr_caps_v2, gr_caps_v2_for_arch};
+    use crate::rmapi::gpu::gr_caps_v2_for_arch;
 
     let mut p100 = [0u8; 48];
     assert_eq!(gr_caps_v2_for_arch([0x130, 0, 0xa1], &mut p100), status::OK);
@@ -12871,7 +12871,7 @@ fn gp100_gr_caps_v2_match_stock() {
     );
     assert_eq!(p100[0x28], 1);
     let mut gv100 = [0u8; 48];
-    assert_eq!(gr_caps_v2(&mut gv100), status::OK);
+    assert_eq!(gr_caps_v2_for_arch([0x140, 0, 0], &mut gv100), status::OK);
     assert_eq!((gv100[1], gv100[20], gv100[0x28]), (0x2e, 0x04, 1));
     let mut gp104 = [0u8; 48];
     assert_eq!(
@@ -12882,7 +12882,7 @@ fn gp100_gr_caps_v2_match_stock() {
 }
 
 /// A GP100 InfoROM as `gp100_inforom::read_into` leaves it (synthetic values).
-fn gp100_test_inforom() -> crate::gpu::gp100_inforom::Gp100InfoRom {
+fn gp100_test_inforom_owned() -> crate::gpu::gp100_inforom::Gp100InfoRom {
     use crate::gpu::gp100_inforom::{Gp100InfoRom, ObjectVersion};
     let mut ir = Gp100InfoRom::EMPTY;
     ir.found = true;
@@ -12939,7 +12939,7 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_gv100_unchanged() {
     assert_eq!(object(&mut p100, b"ECC").0, status::OBJECT_NOT_FOUND.0);
     assert_eq!(object(&mut p100, b"OBD").0, status::OBJECT_NOT_FOUND.0);
 
-    p100.facts().gp100_inforom = Some(Box::leak(Box::new(gp100_test_inforom())));
+    p100.facts().gp100_inforom = Some(Box::leak(Box::new(gp100_test_inforom_owned())));
     let (rc, params) = board(&mut p100);
     assert_eq!(rc, status::OK.0);
     assert_eq!(word(&params, 0), 0x2016_0903);
@@ -12959,7 +12959,7 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_gv100_unchanged() {
 
     // GV100 keeps its answers, even with a GP100 InfoROM in its facts.
     let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
-    v100.facts().gp100_inforom = Some(Box::leak(Box::new(gp100_test_inforom())));
+    v100.facts().gp100_inforom = Some(Box::leak(Box::new(gp100_test_inforom_owned())));
     assert_eq!(board(&mut v100).0, status::NOT_SUPPORTED.0);
     assert_eq!(image(&mut v100).0, status::NOT_SUPPORTED.0);
     assert_eq!(object(&mut v100, b"ECC"), (status::OK.0, 5, 0));
@@ -13939,6 +13939,7 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
         gpu: 0xb300,
         size: 0x2000,
         p2p: 0,
+        device_read_only: false,
         duped: false,
         backing: memory::Backing::System {
             pages: 0x999,
@@ -13947,6 +13948,7 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
             gpu_cacheable: true,
             kernel_mapped: false,
             shared: false,
+            pte_kind: 0,
         },
     };
     memory::release(&obj, &mut os);
@@ -23068,7 +23070,9 @@ mod pr10_tests {
                 Ok(0x1000)
             }
             fn unmap_register(&mut self, _: u32, _: u64) {}
-            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn flush_gpu_cache(&mut self, _: u32) -> NvStatus {
+                status::OK
+            }
         }
 
         let gpu_id = 0x0000_0400;
