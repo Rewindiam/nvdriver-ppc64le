@@ -15150,10 +15150,12 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
     let before = answers(&mut unread);
     assert_eq!(before.0, status::NOT_SUPPORTED.0);
     assert_eq!(before.2, status::NOT_SUPPORTED.0);
+    // A Tesla P100 reads its object versions from the InfoROM flash file system, so an
+    // unread InfoROM answers N/A rather than falling back to another chip's flat-object table.
     assert_eq!(
         object(&mut with(None), b"ECC"),
-        (status::OK.0, 5, 0),
-        "master's table"
+        (status::OBJECT_NOT_FOUND.0, 0, 0),
+        "GP100 object versions come from its own flash file system"
     );
 
     let mut p100 = with(Some(gp100_test_inforom()));
