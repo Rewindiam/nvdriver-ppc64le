@@ -86,6 +86,7 @@ bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev);
 int nv_rs_rmapi_test_retained_dma(struct device *dev, u32 gpu_id);
 #endif
 void nv_rs_rmapi_file_post(u64 owner);
+bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16);
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
 bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id);
