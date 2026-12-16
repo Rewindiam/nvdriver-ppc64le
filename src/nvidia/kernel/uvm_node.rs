@@ -298,6 +298,9 @@ struct SysmemPageTree {
     v3: bool,
     gsp_backed: bool,
     globals_mapped: bool,
+    /// True once system-memory pages have been cached into this tree's page tables, so a
+    /// later eviction or teardown knows there is cached sysmem state to invalidate.
+    has_cached_sysmem: bool,
     hold: TreeHold,
     token: u64,
     rm_space_id: u64,
@@ -600,17 +603,14 @@ impl SysmemPageTree {
         flushed
     }
 
-    fn init(&mut self, token: u64, gpu_id: u32) -> bool {
-        if self.active && self.token == token {
-            return true;
-        }
-    }
-
     fn root_vid(&self) -> bool {
         self.pages.as_slice().first().is_some_and(PtPage::vid)
     }
 
     fn init(&mut self, token: u64, gpu_id: u32, rm_space_id: u64) -> bool {
+        if self.active && self.token == token {
+            return true;
+        }
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         self.v3 = v3_tables(gpu_id);
         self.gpu_id = gpu_id;
@@ -2137,14 +2137,19 @@ impl SemaphorePoolTable {
     }
 
     fn destroy_all(&mut self, free_pages: bool) {
+        // Pages live in each pool (`SemPool::pages`), not in a central table: free every
+        // pool's CPU pages when the L2 eviction succeeded, otherwise retain (leak) them so a
+        // failed eviction never returns a page the GPU may still be walking.
         if free_pages {
-            for slot in self.pages.iter() {
-                if !slot.cpu.is_null() {
-                    unsafe { nv_rs_uvm_free_pt_page(slot.cpu) };
+            for pool in self.pools.iter_mut() {
+                for &cpu in pool.pages.iter() {
+                    if !cpu.is_null() {
+                        unsafe { nv_rs_uvm_free_pt_page(cpu) };
+                    }
                 }
+                pool.pages.clear_and_free();
             }
         }
-        self.pages.clear_and_free();
         self.pools.clear_and_free();
     }
 }
