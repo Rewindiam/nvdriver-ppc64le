@@ -1474,6 +1474,9 @@ pub struct LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
     removing_pci: *mut c_void,
     uvm_lifetime: u64,
+    /// Activation number under which UVM client page tables may be held in video memory (a live
+    /// Pascal engine); 0 when this engine cannot hold them there.
+    pub uvm_pt_epoch: u32,
     pub active: bool,
     pub gpu_id: u32,
     pub pci: *mut c_void,
@@ -1493,10 +1496,16 @@ pub struct LiveEngine {
     /// so `method_buffers_free` recycles them on immediate free, deferred teardown, and rollback.
     pub raw_method_bufs: KernelVec<(u32, [u64; RUNQUEUES])>,
     pascal_userd_bar1: Option<PascalUserdBar1>,
+    /// GP107 graphics firmware runtime resources, present when this engine runs GP107 graphics.
+    gp107_graphics: Option<crate::gp107_firmware::Gp107RuntimeResources>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
     pub vram_floor: u64,
+    /// End of what `flush_tlb` takes as video memory: `[vram_floor, vram_end)` holds the arena
+    /// and everything above it up to the top of VRAM (legacy: the usable VRAM size; GV100: the
+    /// 512 MiB window from the floor, as before).
+    pub vram_end: u64,
     pub dummy_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
@@ -1749,6 +1758,7 @@ impl LiveEngine {
             #[cfg(not(nv_rs_edu_guest))]
             removing_pci: core::ptr::null_mut(),
             uvm_lifetime: 0,
+            uvm_pt_epoch: 0,
             active: false,
             gpu_id: 0,
             pci: core::ptr::null_mut(),
@@ -1762,9 +1772,11 @@ impl LiveEngine {
             method_bufs: KernelVec::new(),
             raw_method_bufs: KernelVec::new(),
             pascal_userd_bar1: None,
+            gp107_graphics: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
+            vram_end: 0x8_0000_0000,
             dummy_page: 0,
             rm_default_pdb: 0,
             last_map_unconfirmed: false,
@@ -8540,6 +8552,94 @@ impl LiveEngine {
         Err(-110)
     }
 
+    /// Whether this engine runs GP107 graphics (its firmware resources are loaded).
+    pub(crate) fn has_gp107_graphics(&self) -> bool {
+        self.gp107_graphics.is_some()
+    }
+
+    /// `uvm_pt_vidmem`: the activation number when this engine can hold UVM client page tables
+    /// in video memory (a live Pascal engine), else `None`.
+    pub fn uvm_pt_vidmem_epoch(&self) -> Option<u32> {
+        (self.active
+            && !self.pci.is_null()
+            && self.uvm_pt_epoch != 0
+            && matches!(self.arch_mode, EngineArchMode::Pascal(_)))
+            .then_some(self.uvm_pt_epoch)
+    }
+
+    /// `uvm_pt_vidmem`: one 4 KiB page of video memory for a UVM client page table, from the
+    /// internal top-down allocator, inside `[vram_floor, vram_end)`, which `flush_tlb` treats
+    /// as video memory.
+    /// Not zeroed here: the caller writes the whole page before anything points at it.
+    pub fn alloc_uvm_pt_page(&mut self) -> Option<u64> {
+        self.uvm_pt_vidmem_epoch()?;
+        let saved = self.vram_cursor;
+        let page = self.alloc_vram(0x1000, 0x1000)?;
+        if page < self.vram_floor || page >= self.vram_end {
+            self.vram_cursor = saved;
+            return None;
+        }
+        Some(page)
+    }
+
+    /// `uvm_pt_vidmem`: writes `count` words, `word(0..count)`, at `phys` through the PRAMIN
+    /// window with the discipline of a checked window save/restore (window saved, each
+    /// selection read back, the saved window restored and read back) and reads the last word
+    /// back. The range must not cross a 64 KiB window (a page-table page never does).
+    #[inline(never)]
+    pub fn write_uvm_pt_words(
+        &self,
+        phys: u64,
+        count: usize,
+        word: &mut dyn FnMut(usize) -> u32,
+    ) -> Result<(), i32> {
+        if count == 0 {
+            return Ok(());
+        }
+        let bytes = count as u64 * 4;
+        if phys & 3 != 0 || (phys & 0xffff) + bytes > 0x1_0000 {
+            return Err(-22);
+        }
+        self.uvm_pt_vidmem_epoch().ok_or(-19)?;
+        let saved = self.read_pri_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
+        let result = (|| {
+            let window = u32::try_from(phys >> 16).map_err(|_| -22)?;
+            self.write_pascal_register(PRAMIN_WIN_REG, window)?;
+            if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(window) {
+                return Err(-5);
+            }
+            let base = PRAMIN_BASE + (phys & 0xffff);
+            let mut last = 0;
+            for index in 0..count {
+                last = word(index);
+                self.write_pascal_register(base + index as u64 * 4, last)?;
+            }
+            if self.read_pci_checked(base + (count as u64 - 1) * 4) != Some(last) {
+                return Err(-5);
+            }
+            Ok(())
+        })();
+        self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
+        if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+            return Err(-5);
+        }
+        result
+    }
+
+    /// `uvm_pt_vidmem`: the FB flush that makes PRAMIN page-table writes visible to the MMU
+    /// before a TLB invalidate.
+    pub fn flush_uvm_pt(&self) -> Result<(), i32> {
+        self.uvm_pt_vidmem_epoch().ok_or(-19)?;
+        self.flush_pascal_bar1()
+    }
+
+    /// `uvm_pt_vidmem` diagnostics as a bringup note of this GPU.
+    pub fn uvm_pt_note(&self, code: u32, value: u32) {
+        if !self.pci.is_null() {
+            unsafe { nv_rs_bringup_note(self.pci, code, value) };
+        }
+    }
+
     #[inline(never)]
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32)?;
@@ -8862,6 +8962,8 @@ impl LiveEngine {
         main_ctx_size: u64,
         vram_bytes: u64,
         vram_probed: bool,
+        graphics: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+        golden_image: Option<&[u8]>,
     ) -> Result<(), i32> {
         if self.pt_quiescence_unconfirmed {
             self.active = false;
@@ -8971,7 +9073,15 @@ impl LiveEngine {
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
-        if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
+        // A GP100 signed runtime hands the firmware a pre-placed graphics context: adopt its
+        // template address instead of allocating a fresh one, and retain the borrowed resources
+        // so the engine reports itself graphics-capable. Golden-image replay needs a golden
+        // shadow this engine tree does not carry, so the image is accepted and ignored.
+        self.gp107_graphics = graphics.copied();
+        if let Some(saved) = graphics {
+            self.gr_ctx_vram = saved.template;
+            let _ = golden_image;
+        } else if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
         }
@@ -11267,6 +11377,8 @@ impl LiveEnginePool {
         main_ctx_size: u64,
         vram_bytes: u64,
         vram_probed: bool,
+        graphics: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+        golden_image: Option<&[u8]>,
     ) -> Result<(), i32> {
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
@@ -11301,7 +11413,16 @@ impl LiveEnginePool {
             .iter_mut()
             .find(|e| e.available())
             .ok_or(-28)?;
-        engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
+        engine.activate_legacy(
+            gpu_id,
+            pci,
+            profile,
+            main_ctx_size,
+            vram_bytes,
+            vram_probed,
+            graphics,
+            golden_image,
+        )
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.
@@ -11455,6 +11576,15 @@ impl LiveEnginePool {
 
     pub(crate) fn has_retained_recovery(&self, gpu_id: u32) -> bool {
         self.engines.iter().any(|engine| Self::retains_recovery(engine, gpu_id))
+    }
+
+    /// Whether any live engine for `gpu_id` is still holding a Pascal USERD BAR1 mapping.
+    /// The adapter-start path uses this to tell a retained legacy runtime from a fully
+    /// torn-down one before it re-binds BAR1.
+    pub(crate) fn legacy_bar1_retained(&self, gpu_id: u32) -> bool {
+        self.engines
+            .iter()
+            .any(|engine| engine.gpu_id == gpu_id && engine.has_pascal_userd_bar1())
     }
 
     #[cfg(not(nv_rs_edu_guest))]

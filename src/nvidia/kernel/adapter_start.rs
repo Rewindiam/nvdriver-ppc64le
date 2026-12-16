@@ -3462,6 +3462,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            unsafe extern "C" {
+                fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
+                fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
+                fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
+            }
             let mut park_err: Option<i32> = None;
             loop {
                 match nv_rs_runtime_park_wait(pci) {

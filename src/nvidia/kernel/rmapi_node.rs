@@ -3109,6 +3109,24 @@ pub(crate) unsafe fn update_live_telemetry(
         } else {
             None
         };
+        // These are GV100 NAFLL registers. GP100's GPC clock source is not known, so its
+        // clocks are not decoded from them (they stay N/A).
+        let gp100 = {
+            let id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
+            id.boot0_arch == 0x130 && id.boot0_impl == 0x0
+        };
+        let read_nafll_khz = |reg: u64| -> Option<u32> {
+            let v = rd(reg);
+            if (v >> 20) == 0xbad || v == u32::MAX {
+                return None;
+            }
+            let ndiv = (v >> 4) & 0x1ff;
+            if (40..=300).contains(&ndiv) {
+                Some(ndiv * 7_500)
+            } else {
+                None
+            }
+        };
         if matches!(f.arch()[0], 0x110 | 0x120) {
             let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|off| {
                 let mut v = 0;
@@ -3126,39 +3144,7 @@ pub(crate) unsafe fn update_live_telemetry(
             if let Some(khz) = clocks.nvd_khz {
                 f.live_nvd_khz = khz;
             }
-        } else {
-            let read_nafll_khz = |reg: u64| -> Option<u32> {
-                let v = rd(reg);
-                if (v >> 20) == 0xbad || v == u32::MAX {
-                    return None;
-                }
-                let ndiv = (v >> 4) & 0x1ff;
-                if (40..=300).contains(&ndiv) {
-                    Some(ndiv * 7_500)
-                } else {
-                    None
-                }
-            };
-            if let Some(khz) = read_nafll_khz(0x13_2a58) {
-                f.live_gpc_khz = khz;
-            }
-            if let Some(khz) = read_nafll_khz(0x13_6458) {
-                f.live_xbar_khz = khz;
-            }
-            if let Some(khz) = read_nafll_khz(0x13_6e58) {
-                f.live_sys_khz = khz;
-            }
-            if let Some(khz) = read_nafll_khz(0x13_6658) {
-                f.live_nvd_khz = khz;
-            }
-        };
-        // These are GV100 NAFLL registers. GP100's GPC clock source is not known, so its
-        // clocks are not decoded from them (they stay N/A).
-        let gp100 = {
-            let id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
-            id.boot0_arch == 0x130 && id.boot0_impl == 0x0
-        };
-        if !gp100 {
+        } else if !gp100 {
             if let Some(khz) = read_nafll_khz(0x13_2a58) {
                 f.live_gpc_khz = khz;
             }
@@ -3694,6 +3680,29 @@ pub(crate) unsafe fn confirm_runtime_bar2_disabled(slot: usize) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
+    unsafe {
+        if let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            engine.service_interrupts();
+        }
+    }
+}
+
+/// Whether the legacy (pre-GSP) BAR1 of `pci`'s GPU is still retained by a live engine: a
+/// Pascal engine that has not yet restored and released its USERD BAR1. The adapter-start
+/// path uses this to tell a retained runtime from a fully torn-down one.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_bar1_retained(pci: *mut core::ffi::c_void) -> bool {
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    }
+    unsafe {
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        gpu_id != u32::MAX && (&*ptr::addr_of!(LIVE_ENGINES)).legacy_bar1_retained(gpu_id)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn deactivate_runtime_gpu(gpu_id: u32, engines: &mut LiveEnginePool) -> bool {
     let gsp_retired = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
@@ -3710,6 +3719,23 @@ fn deactivate_runtime_gpu(gpu_id: u32, engines: &mut LiveEnginePool) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+    unsafe { deactivate_runtime_checked(pci, false) }
+}
+
+/// Deactivates the live GV100/legacy/GSP-RM engine before teardown. With `lost` set the GPU is
+/// gone (removed or fatally errored): the runtime userd is revoked as lost so a later re-attach
+/// does not inherit its stale USERD, and the engine slot is torn down as usual.
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock` (e.g. `ApiGuard`). Releases `nv_rs_rm_api_lock` before
+/// acquiring `nv_rs_rmapi_lock` to preserve lock ordering with `ga10x::open`, then re-acquires
+/// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn deactivate_runtime_checked(
+    pci: *mut core::ffi::c_void,
+    lost: bool,
+) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -3742,6 +3768,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     .memory
                     .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
             }
+            let gp107 = (&*ptr::addr_of!(LIVE_ENGINES))
+                .by_gpu(gpu_id)
+                .is_some_and(|engine| engine.has_gp107_graphics());
             let retired = deactivate_runtime_gpu(gpu_id, &mut *ptr::addr_of_mut!(LIVE_ENGINES));
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host"), not(test)))]
         {
