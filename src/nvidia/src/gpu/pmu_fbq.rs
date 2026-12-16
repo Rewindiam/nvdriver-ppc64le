@@ -756,6 +756,7 @@ impl Transport {
         if heap_bytes >= COMMAND_ELEMENT as usize {
             return Ok(NO_MEMORY);
         }
+        let head = self.command_head(queue);
         let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
         let reserved = match memory.allocate(heap_bytes as u16) {
             Allocation::Allocated { offset } => offset,
@@ -768,7 +769,7 @@ impl Transport {
         // means the store was not issued. After the store the PMU may own
         // the memory and only its reply releases it.
         let (index, heap_offset) =
-            match Self::publish(io, queue, reserved, sequence, request, scratch_bytes) {
+            match Self::publish(io, queue, head, reserved, sequence, request, scratch_bytes) {
                 Ok(published) => published,
                 Err(status) => {
                     // `reserved` is the start `allocate` just returned.
@@ -820,15 +821,16 @@ impl Transport {
     fn publish<S: Io>(
         io: &mut S,
         queue: Queue,
+        head: u32,
         reserved: u32,
         sequence: u8,
         request: &[u8],
         scratch_bytes: usize,
     ) -> Result<(u32, u16), NvStatus> {
         let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
-        let index = io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        io.read32(queue.head())?;
+        let index = io.read32(head)?;
+        io.read32(head)?;
+        io.read32(head)?;
         if index >= ELEMENTS {
             return Err(INVALID_STATE);
         }
@@ -837,7 +839,7 @@ impl Transport {
                 .ok_or(INVALID_STATE)?;
         io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
         io.bus_flush()?;
-        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+        io.write32(head, (index + 1) % ELEMENTS)?;
         Ok((index, heap_offset))
     }
 

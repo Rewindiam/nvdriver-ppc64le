@@ -4961,6 +4961,32 @@ fn gr_caps_v2_pre_gsp(table: &[u8; GR_CAPS_TBL_SIZE], params: &mut [u8]) -> NvSt
     status::OK
 }
 
+const GV100_GR_CAPS: [u8; GR_CAPS_TBL_SIZE] = [
+    0xb0, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x01, 0x08, 0x00,
+    0x10, 0x10, 0x00, 0x80, 0x00, 0x04, 0x80, 0x00,
+];
+
+/// 0x20801227 for the chip of `arch` (`GpuFacts::arch`): `capsTbl` (23 bytes,
+/// `NV0080_CTRL_GR_CAPS_TBL_SIZE`) and `bCapsPopulated` (+0x28).
+///
+/// GP100: the table NVIDIA's 580.178.04 returns on both Tesla P100s (stage3h control log).
+/// It differs from GV100's in byte 1 (0x62, not 0x2e) and byte 20 (0xe4, not 0x04). Every
+/// other chip keeps GV100's table.
+pub fn gr_caps_v2_for_arch(arch: [u32; 3], params: &mut [u8]) -> NvStatus {
+    const GP100_GR_CAPS: [u8; GR_CAPS_TBL_SIZE] = [
+        0xb0, 0x62, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x01, 0x08, 0x00,
+        0x10, 0x10, 0x00, 0x80, 0x00, 0xe4, 0x80, 0x00,
+    ];
+    let caps = if (arch[0], arch[1]) == (0x130, 0) {
+        &GP100_GR_CAPS
+    } else {
+        &GV100_GR_CAPS
+    };
+    params[..caps.len()].copy_from_slice(caps);
+    params[0x28] = 1;
+    status::OK
+}
+
 /// 0x2080121b `NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER` (`_nv058169rm` [D], 9240 bytes):
 /// round-robin across active GPCs and their active TPCs, `sms_per_tpc` SMs per TPC, 9 x u16 per SM.
 pub fn gr_global_sm_order(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {

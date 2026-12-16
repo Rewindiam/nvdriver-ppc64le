@@ -23,6 +23,11 @@ struct Model {
     /// Unread elements an injected reply leaves behind it in the message
     /// queue (zeroed, so unit 0).
     trailing: u32,
+    /// The queue and head register an injected reply consumes from (the Low
+    /// queue by default; the GP107 test retargets it to the Pascal heads).
+    reply_queue: (Queue, u32),
+    /// When set, the next read of a settled MSGQ_HEAD fails once.
+    fail_head_after_reply: bool,
 }
 
 impl Model {
@@ -36,6 +41,8 @@ impl Model {
             passes: 0,
             reply_sequence: None,
             trailing: 0,
+            reply_queue: (Queue::Low, LPQ_HEAD),
+            fail_head_after_reply: false,
         }
     }
 
@@ -160,8 +167,9 @@ impl Io for Model {
         else {
             return Ok(false);
         };
-        let index = (self.registers[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
-        let start = (LPQ_OFFSET + index * COMMAND_ELEMENT) as usize;
+        let (queue, head) = self.reply_queue;
+        let index = (self.registers[&head] + ELEMENTS - 1) % ELEMENTS;
+        let start = (queue.offset() + index * COMMAND_ELEMENT) as usize;
         let sequence = self
             .reply_sequence
             .take()
@@ -1111,7 +1119,7 @@ fn all_sixty_four_sequences_can_be_cancelled_and_released() {
 fn a_failed_wait_cancels_the_published_sequence() {
     let (model, mut transport) = ready();
     let before = command_free(&transport);
-    let mut broken = Broken(model);
+    let mut broken = Broken(model, false);
     let mut request = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
         transport.execute(&mut broken, &mut request),
@@ -1289,7 +1297,7 @@ fn a_successor_that_fails_before_the_doorbell_returns_its_command_memory() {
 fn a_failure_after_the_doorbell_keeps_the_command_memory() {
     let (model, mut transport) = ready();
     let before = command_free(&transport);
-    let mut broken = Broken(model);
+    let mut broken = Broken(model, false);
     let mut rpc = hshub_update();
     assert_eq!(
         transport.execute(&mut broken, &mut rpc),

@@ -6603,7 +6603,9 @@ mod tests {
         let (vas_b, _) = reg
             .address_space_create(dev_b, 0x1000_0000, 0x1000_0000, false)
             .unwrap();
-        let dup_b = reg.dup_memory(dev_b, 0xc1d0_0001, 0x4001).unwrap();
+        let dup_b = reg
+            .dup_memory(dev_b, 0xc1d0_0001, 0x4001, BridgeOwner::default(), 0)
+            .unwrap();
 
         assert_eq!(reg.duped_handle_cached_sysmem_gpu(dev_b, dup_b), None);
         assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), None);
@@ -6617,7 +6619,7 @@ mod tests {
         assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), Some(0x2200));
         assert_eq!(reg.vas_cached_sysmem_gpu(vas_a), None);
 
-        assert_eq!(reg.free_duped_handle(dev_b, dup_b), NvStatus::OK);
+        assert_eq!(reg.free_duped_handle(dev_b, dup_b).0, NvStatus::OK);
         assert_eq!(reg.duped_handle_cached_sysmem_gpu(dev_b, dup_b), None);
 
         reg.clear_vas_cached_sysmem(vas_b);
