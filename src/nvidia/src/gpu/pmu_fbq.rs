@@ -762,12 +762,13 @@ impl Transport {
             Allocation::Allocated { offset } => offset,
             _ => return Err(NOT_SUPPORTED),
         };
-        self.last_sequence = sequence;
         // Until the queue-head store the PMU cannot see the command, and no
         // pending or cancelled record holds its memory: an exit before the
         // store gives the reservation back. `Io::write32` returning `Err`
         // means the store was not issued. After the store the PMU may own
-        // the memory and only its reply releases it.
+        // the memory and only its reply releases it. The sequence is committed
+        // only once the publish succeeds, so a failed post leaves the
+        // transport's sequence counter untouched.
         let (index, heap_offset) =
             match Self::publish(io, queue, head, reserved, sequence, request, scratch_bytes) {
                 Ok(published) => published,
@@ -777,6 +778,7 @@ impl Transport {
                     return Err(status);
                 }
             };
+        self.last_sequence = sequence;
         self.last_execute_published = true;
         self.pending = Some(Pending {
             queue,
@@ -794,7 +796,9 @@ impl Transport {
         // (0xa07258) returns 0x65 without a transport-wide failed flag.
         // An `Err` exit with the reply still outstanding is cancelled the
         // same way: the PMU may still own the command, so its sequence and
-        // memory stay reserved until the late reply retires them.
+        // memory stay reserved until the late reply retires them. A failed wait
+        // is a transient bus fault, not a dead transport, so it cancels the
+        // published sequence without latching the failed flag.
         if let Some(pending) = self.pending.take().filter(|pending| !pending.done) {
             self.cancel_published(pending);
         }
