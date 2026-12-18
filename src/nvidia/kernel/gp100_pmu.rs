@@ -2003,14 +2003,14 @@ impl Rtos {
             return Err(self.fail(11, -5));
         }
         let pci = self.pci;
-        let mut local;
+        let mut local = core::mem::MaybeUninit::<pmu_fbq::Transport>::uninit();
         let transport: &mut pmu_fbq::Transport = if self.mode >= 3 {
             let pointer = self.allocate_transport().map_err(|error| self.fail(11, error))?;
             // The heap transport lives as long as the storage; nothing else refers to it.
             unsafe { &mut *pointer }
         } else {
-            local = pmu_fbq::Transport::for_gp107();
-            &mut local
+            // In-place write: avoids a compiler-generated memcpy of cancelled_off.
+            local.write(pmu_fbq::Transport::for_gp107())
         };
         // The pace is fast this early (no idle arrival yet); proven anyway before the requests.
         if let Err(error) = self.pace_fast() {
