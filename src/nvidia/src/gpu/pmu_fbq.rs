@@ -344,6 +344,69 @@ struct Pending {
     done: bool,
 }
 
+/// The 64 command-heap offsets of cancelled sequences, split into eight
+/// 16-byte parts so moving the transport never becomes a compiler-generated
+/// `memcpy` call (check_kernel_module.py refuses those).
+struct CancelledOffsets {
+    part0: [u16; 8],
+    part1: [u16; 8],
+    part2: [u16; 8],
+    part3: [u16; 8],
+    part4: [u16; 8],
+    part5: [u16; 8],
+    part6: [u16; 8],
+    part7: [u16; 8],
+}
+
+impl CancelledOffsets {
+    fn new() -> Self {
+        Self {
+            part0: [core::hint::black_box(0); 8],
+            part1: [core::hint::black_box(0); 8],
+            part2: [core::hint::black_box(0); 8],
+            part3: [core::hint::black_box(0); 8],
+            part4: [core::hint::black_box(0); 8],
+            part5: [core::hint::black_box(0); 8],
+            part6: [core::hint::black_box(0); 8],
+            part7: [core::hint::black_box(0); 8],
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&u16> {
+        if index >= SEQUENCES as usize {
+            return None;
+        }
+        let part = match index / 8 {
+            0 => &self.part0,
+            1 => &self.part1,
+            2 => &self.part2,
+            3 => &self.part3,
+            4 => &self.part4,
+            5 => &self.part5,
+            6 => &self.part6,
+            _ => &self.part7,
+        };
+        part.get(index % 8)
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut u16> {
+        if index >= SEQUENCES as usize {
+            return None;
+        }
+        let part = match index / 8 {
+            0 => &mut self.part0,
+            1 => &mut self.part1,
+            2 => &mut self.part2,
+            3 => &mut self.part3,
+            4 => &mut self.part4,
+            5 => &mut self.part5,
+            6 => &mut self.part6,
+            _ => &mut self.part7,
+        };
+        part.get_mut(index % 8)
+    }
+}
+
 pub struct Transport {
     command_heads: [u32; 2],
     memory: Option<CommandMemory>,
@@ -363,7 +426,7 @@ pub struct Transport {
     /// id like stock's 64 slots: every id that can be cancelled has a place
     /// for its offset, so a late reply always returns the memory. An entry
     /// means something only while its bit in `cancelled_mask` is set.
-    cancelled_off: [u16; SEQUENCES as usize],
+    cancelled_off: CancelledOffsets,
     /// The region command was accepted (OBJACR+37d).
     region_sent: bool,
     pub build: [[u8; BUILD_FIELD_BYTES]; 2],
@@ -418,7 +481,7 @@ impl Transport {
             // An opaque zero: a constant fill this long sits next to the
             // other zeroed fields and the in-place initialiser would become
             // a memset call, which check_kernel_module.py refuses.
-            cancelled_off: [core::hint::black_box(0); SEQUENCES as usize],
+            cancelled_off: CancelledOffsets::new(),
             region_sent: false,
             build: [[0; BUILD_FIELD_BYTES]; 2],
             message: [0; MESSAGE_ELEMENT as usize],
