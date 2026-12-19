@@ -298,8 +298,11 @@ pub(crate) unsafe fn register_live_gpu(gpu_id: u32) {
             needs_numa_setup: 0,
             os_device_ptr: 0,
         };
-        if reg_mut().register_gpu(info) {
-            let _ = track_modeset_ensure_registered(gpu_id, false);
+        let existed = reg_mut().gpu_info(gpu_id).is_some();
+        if reg_mut().register_gpu(info) && !track_modeset_ensure_registered(gpu_id, !existed) {
+            if !existed {
+                let _ = reg_mut().unregister_gpu(gpu_id);
+            }
         }
     }
 }
