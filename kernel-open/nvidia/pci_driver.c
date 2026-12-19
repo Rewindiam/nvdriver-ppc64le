@@ -3,6 +3,7 @@
 #include <linux/pci.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
+#include <linux/limits.h>
 #include <linux/list.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
@@ -64,6 +65,11 @@ MODULE_PARM_DESC(rtd3_enable, "Opt-in runtime PM (RTD3 / D3cold) autosuspend for
 static unsigned int rtd3_delay_ms = 500;
 module_param(rtd3_delay_ms, uint, 0444);
 MODULE_PARM_DESC(rtd3_delay_ms, "RTD3 autosuspend idle delay in ms when rtd3_enable=1 (default: 500)");
+
+static inline bool nv_rs_rtd3_active(void)
+{
+    return rtd3_enable && rtd3_delay_ms <= (unsigned int)INT_MAX;
+}
 MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
@@ -242,7 +248,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  ? "Rust PCI/DMA preparation complete; runtime engines armed for first open\n"
                  : "Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)\n");
 #ifdef CONFIG_PM
-    if (rtd3_enable) {
+    if (nv_rs_rtd3_active()) {
         u32 rtd3_gpu_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
                           (((u32)pdev->bus->number & 0xffu) << 8) |
                           ((u32)PCI_SLOT(pdev->devfn) & 0xffu);
@@ -254,6 +260,10 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         nv_rs_rmapi_set_rtd3_enabled(rtd3_gpu_id, true);
         dev_info(&pdev->dev, "RTD3 runtime PM armed (autosuspend=%u ms, d3cold_allowed=%u)\n",
                  rtd3_delay_ms, pdev->d3cold_allowed ? 1u : 0u);
+    } else if (rtd3_enable) {
+        dev_warn(&pdev->dev,
+                 "invalid rtd3_delay_ms=%u (> INT_MAX); leaving RTD3 runtime PM disabled\n",
+                 rtd3_delay_ms);
     }
 #endif
     return 0;
@@ -319,7 +329,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (!owner) return;
 #ifdef CONFIG_PM
-    if (rtd3_enable) {
+    if (nv_rs_rtd3_active()) {
         pm_runtime_get_sync(&pdev->dev);
         pm_runtime_forbid(&pdev->dev);
         pm_runtime_dont_use_autosuspend(&pdev->dev);
@@ -565,7 +575,7 @@ static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev, bool allow_d3cold)
         pci_disable_device(pdev);
     if (error)
         return error;
-    error = pci_set_power_state(pdev, (allow_d3cold && rtd3_enable && pdev->d3cold_allowed) ? PCI_D3cold : PCI_D3hot);
+    error = pci_set_power_state(pdev, (allow_d3cold && nv_rs_rtd3_active() && pdev->d3cold_allowed) ? PCI_D3cold : PCI_D3hot);
     if (error)
         return error;
 

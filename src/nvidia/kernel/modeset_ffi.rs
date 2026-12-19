@@ -815,8 +815,28 @@ unsafe fn track_modeset_close_locked(gpu_id: u32) -> Option<u64> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi::c_void) -> i32 {
+pub unsafe extern "C" fn nv_rs_modeset_gpu_reg_epoch(gpu_id: u32) -> u32 {
     unsafe {
+        let _guard = LockGuard::acquire();
+        let slots = &*ptr::addr_of!(MODESET_GPU_TRACK);
+        for slot in slots.iter() {
+            if slot.in_use && slot.gpu_id == gpu_id && slot.registered {
+                return slot.reg_epoch;
+            }
+        }
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_open_gpu_epoch(
+    gpu_id: u32,
+    out_epoch: *mut u32,
+) -> i32 {
+    unsafe {
+        if !out_epoch.is_null() {
+            *out_epoch = 0;
+        }
         let expected_epoch = {
             let _guard = LockGuard::acquire();
             match track_modeset_open_preflight(gpu_id) {
@@ -847,13 +867,23 @@ pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi
             }
         };
         match open_res {
-            Ok(()) => 0,
+            Ok(()) => {
+                if !out_epoch.is_null() {
+                    *out_epoch = expected_epoch;
+                }
+                0
+            }
             Err(errno) => {
                 let _ = nv_rs_rmapi_kernel_close_gpu_instance(token);
                 errno
             }
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi::c_void) -> i32 {
+    unsafe { nv_rs_modeset_open_gpu_epoch(gpu_id, ptr::null_mut()) }
 }
 
 #[unsafe(no_mangle)]
