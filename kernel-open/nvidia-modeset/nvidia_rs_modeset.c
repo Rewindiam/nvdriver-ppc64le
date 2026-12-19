@@ -912,6 +912,7 @@ struct nv_rs_kms_device {
 	u32 reg_epoch;
 	u32 h_client;
 	bool rm_open;
+	bool gpu_removed;
 	bool is_placeholder;
 	bool rm_disp_ready;
 	bool hw_channels_ready;
@@ -1281,6 +1282,18 @@ static void kms_revoke_bar1(u32 gpu_id, bool include_static);
 
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
+	struct nv_rs_kms_device *dev;
+
+	/* Mark any live RM-backed KMS device for this gpu_id as removed under
+	 * nv_rs_kms_lock before DRM/RMAPI teardown so kms_open_device() never
+	 * reuses a device belonging to a departing PCI binding. */
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+		if (dev->gpu_id == gpu_id && dev->rm_open)
+			dev->gpu_removed = true;
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
 		nv_rs_drm_cbs.gpu_remove(gpu_id);
@@ -2247,6 +2260,8 @@ static bool kms_has_closing_device(u32 gpu_id)
 	return found;
 }
 
+static void kms_close_device(struct nv_rs_kms_device *dev);
+
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 {
 	struct nv_rs_kms_device *dev, *existing;
@@ -2265,6 +2280,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	 * sessions outside nv_rs_kms_open_lock and refuses to publish a new device
 	 * while an unretired session still holds unquiesced DSC/power-off work. */
 	for (;;) {
+retry_open:
 		/* Probe outside nv_rs_kms_lock (queries nvidia_rs under nv_rs_rm_api_lock)
 		 * so a GPU bound after a placeholder was opened never reuses the placeholder
 		 * (#1674) and a reprobed PCI binding never reuses a stale KMS object from an
@@ -2277,10 +2293,24 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
 			    !(gpu_bound && existing->is_placeholder) &&
-			    !(existing->rm_open && existing->reg_epoch != live_reg_epoch)) {
+			    !(existing->rm_open &&
+			      (existing->gpu_removed || existing->reg_epoch != live_reg_epoch))) {
+				bool taken_rm_open = existing->rm_open;
+				u32 taken_epoch = existing->reg_epoch;
+
+				existing->refcount++;
+				mutex_unlock(&nv_rs_kms_lock);
+				/* Re-validate outside nv_rs_kms_lock (respecting lock order with
+				 * nv_rs_rm_api_lock) so removal/reprobe between the pre-lock
+				 * sample and taking the ref cannot return a retired device. */
+				if (taken_rm_open &&
+				    nv_rs_modeset_gpu_reg_epoch(gpu_id) != taken_epoch) {
+					kms_close_device(existing);
+					goto retry_open;
+				}
+				mutex_lock(&nv_rs_kms_lock);
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
-				existing->refcount++;
 				mutex_unlock(&nv_rs_kms_lock);
 				*out_dev = existing;
 				return 0;
@@ -2305,12 +2335,23 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
 			    !(gpu_bound && existing->is_placeholder) &&
-			    !(existing->rm_open && existing->reg_epoch != live_reg_epoch)) {
-				if (existing->h_client != 0U)
-					kms_dp_adopt_retained_cleanups_locked(existing);
+			    !(existing->rm_open &&
+			      (existing->gpu_removed || existing->reg_epoch != live_reg_epoch))) {
+				bool taken_rm_open = existing->rm_open;
+				u32 taken_epoch = existing->reg_epoch;
+
 				existing->refcount++;
 				mutex_unlock(&nv_rs_kms_lock);
 				mutex_unlock(&nv_rs_kms_open_lock);
+				if (taken_rm_open &&
+				    nv_rs_modeset_gpu_reg_epoch(gpu_id) != taken_epoch) {
+					kms_close_device(existing);
+					goto retry_open;
+				}
+				mutex_lock(&nv_rs_kms_lock);
+				if (existing->h_client != 0U)
+					kms_dp_adopt_retained_cleanups_locked(existing);
+				mutex_unlock(&nv_rs_kms_lock);
 				*out_dev = existing;
 				return 0;
 			}
