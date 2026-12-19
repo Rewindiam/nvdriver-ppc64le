@@ -53,6 +53,8 @@ extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
 extern int nv_rs_modeset_alloc_stack(void **sp);
 extern void nv_rs_modeset_free_stack(void *sp);
 extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
+extern u32 nv_rs_modeset_gpu_reg_epoch(u32 gpu_id);
+extern int nv_rs_modeset_open_gpu_epoch(u32 gpu_id, u32 *out_epoch);
 extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
@@ -907,6 +909,7 @@ struct nv_rs_kms_device {
 	struct list_head closing_link;
 	u32 refcount;
 	u32 gpu_id;
+	u32 reg_epoch;
 	u32 h_client;
 	bool rm_open;
 	bool is_placeholder;
@@ -2249,17 +2252,12 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	struct nv_rs_kms_device *dev, *existing;
 	struct nv_rs_kms_gpu_caps probe_caps;
 	bool gpu_bound;
+	u32 live_reg_epoch;
 	bool settled;
 	int i, rc;
 
 	if (!out_dev)
 		return -EINVAL;
-
-	/* Probe outside nv_rs_kms_lock (queries nvidia_rs under nv_rs_rmapi_lock)
-	 * so a GPU bound after a placeholder was opened never reuses the placeholder
-	 * (#1674). */
-	gpu_bound = (gpu_id != 0 &&
-		     nv_rs_modeset_query_gpu_caps(gpu_id, &probe_caps) == 0);
 
 	/* Fast path for an already-live device runs without nv_rs_kms_open_lock
 	 * so opens on an active GPU never block behind another GPU's RM init or
@@ -2267,10 +2265,19 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	 * sessions outside nv_rs_kms_open_lock and refuses to publish a new device
 	 * while an unretired session still holds unquiesced DSC/power-off work. */
 	for (;;) {
+		/* Probe outside nv_rs_kms_lock (queries nvidia_rs under nv_rs_rm_api_lock)
+		 * so a GPU bound after a placeholder was opened never reuses the placeholder
+		 * (#1674) and a reprobed PCI binding never reuses a stale KMS object from an
+		 * earlier registration epoch without acquiring a fresh RM/PM hold. */
+		gpu_bound = (gpu_id != 0 &&
+			     nv_rs_modeset_query_gpu_caps(gpu_id, &probe_caps) == 0);
+		live_reg_epoch = (gpu_id != 0) ? nv_rs_modeset_gpu_reg_epoch(gpu_id) : 0;
+
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
-			    !(gpu_bound && existing->is_placeholder)) {
+			    !(gpu_bound && existing->is_placeholder) &&
+			    !(existing->rm_open && existing->reg_epoch != live_reg_epoch)) {
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
 				existing->refcount++;
@@ -2291,10 +2298,14 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 
 		mutex_lock(&nv_rs_kms_open_lock);
 		settled = kms_release_stopped_retained_sessions(gpu_id);
+		gpu_bound = (gpu_id != 0 &&
+			     nv_rs_modeset_query_gpu_caps(gpu_id, &probe_caps) == 0);
+		live_reg_epoch = (gpu_id != 0) ? nv_rs_modeset_gpu_reg_epoch(gpu_id) : 0;
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
-			    !(gpu_bound && existing->is_placeholder)) {
+			    !(gpu_bound && existing->is_placeholder) &&
+			    !(existing->rm_open && existing->reg_epoch != live_reg_epoch)) {
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
 				existing->refcount++;
@@ -2388,7 +2399,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				mutex_unlock(&nv_rs_kms_open_lock);
 				return -ENODEV;
 			}
-			rc = nv_rs_modeset_open_gpu(gpu_id, NULL);
+			rc = nv_rs_modeset_open_gpu_epoch(gpu_id, &dev->reg_epoch);
 			if (rc != 0) {
 				pr_warn("nvidia_rs_modeset: failed to open gpu_id=%u (rc=%d), refusing to publish device\n",
 					gpu_id, rc);
