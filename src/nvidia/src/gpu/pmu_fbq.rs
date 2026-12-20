@@ -545,10 +545,12 @@ impl Transport {
     }
 
     /// Pascal (GP10x) framebuffer queues use `0x10_a4a0` / `0x10_a4a4` command heads.
+    #[inline(always)]
     pub fn for_pascal() -> Self {
         Self::with_command_heads([GP10X_HPQ_HEAD, GP10X_LPQ_HEAD])
     }
 
+    #[inline(always)]
     fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
             command_heads,

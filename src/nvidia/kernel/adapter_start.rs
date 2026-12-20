@@ -3700,6 +3700,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
+        unsafe extern "C" {
+            fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
+            fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
+            fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
+        }
         unsafe {
             // Register and publish a storm-guarded cold PCI IRQ owner for Pascal
             // (`GP100`..`GP108` share `NV_PMC_INTR_EN_{SET,CLEAR}_0` `0x160`/`0x180`
