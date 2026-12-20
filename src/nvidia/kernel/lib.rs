@@ -25,6 +25,8 @@ mod gp100_gate;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp100_power;
 #[cfg(not(nv_rs_edu_guest))]
+mod gp100_pmu_i2c;
+#[cfg(not(nv_rs_edu_guest))]
 mod gp104_pmu_i2c;
 #[allow(dead_code)]
 mod dma;

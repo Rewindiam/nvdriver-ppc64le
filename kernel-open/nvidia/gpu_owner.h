@@ -208,6 +208,7 @@ void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_nd
 void nv_rs_gp100_power_limit_log(u32 gpu_id, u32 limit_mw);
 void nv_rs_gp100_pwr_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c, u32 d, u32 e, u32 f);
 void nv_rs_gp100_pmgr_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c);
+void nv_rs_gp100_pmu_i2c_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c);
 void nv_rs_gp100_cap_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c);
 void nv_rs_xid_like_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c, u32 d, u32 e, u32 f);
 u32 nv_rs_force_pcie_gen(void);

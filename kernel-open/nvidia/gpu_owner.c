@@ -2957,6 +2957,30 @@ void nv_rs_gp100_pmgr_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
     }
 }
 
+/* GP100 board power over the LS PMU I2C RPC path (gp100_pmu_i2c.rs). kind 1: P100 VBIOS power
+ * sensor tables refused (a = refusal code); 2: layout parsed, the GP100 session is not enabled
+ * (a = port, b = sensor addresses << 8 | sensor 1, c = 400 mA offset << 16 | board input 1 << 8
+ * | board input 2); 3: session start refused (a = errno). Reads only; nothing is sent. */
+void nv_rs_gp100_pmu_i2c_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!device)
+        return;
+    switch (kind) {
+    case 1:
+        dev_warn(device, "GP100 PMU I2C: P100 VBIOS power sensor tables refused (code %u); no PMU I2C session, board power stays N/A through this path\n", a);
+        break;
+    case 2:
+        dev_info(device, "GP100 PMU I2C: P100 VBIOS layout port %u INA3221 0x%02x/0x%02x board inputs %u/%u offset %u mA; LS PMU I2C RPC session is not enabled on GP100 yet, board power stays N/A\n",
+                 a, (b >> 8) & 0xff, b & 0xff, (c >> 8) & 0xff, c & 0xff, c >> 16);
+        break;
+    default:
+        dev_warn(device, "GP100 PMU I2C: session start refused (errno %d); board power stays N/A\n", (int)a);
+        break;
+    }
+}
+
 /* GP100 power cap (gp100_pwr_cap, gp100_power_cap.rs). kind: 1 engaged (a = cap mW, b = mean mW,
  * c = MHz now the highest), 3 released (a = cap mW or 0 when cleared, b = mean mW), 4 at the floor
  * (a = cap mW, b = mean mW, c = MHz), 5 reading lost (a = cap mW, c = MHz held at most, 0: none). */

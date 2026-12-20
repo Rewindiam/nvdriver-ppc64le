@@ -2773,6 +2773,9 @@ fn serve_gp107_runtime(
         let gp100 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;
         if gp100 {
             crate::gp100_events::start(pci);
+            // P13 on GP100: parse the P100 INA3221 configuration from the VBIOS (read only) and
+            // log the explicit refusal; the GP104 LS PMU I2C session is not used on GP100.
+            crate::gp100_pmu_i2c::report_preflight(pci);
         }
         // GP100 with the clock plan held: answer the vpstate controls and show the held rung
         // from the first client on (the park loop's ticks keep both current).
@@ -3402,6 +3405,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
     // sleepable context before locking BAR0 register I/O.
     let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
+    // GP104 only: its LS PMU I2C container (`gp104-runtime.fw`). GP100 has no such container;
+    // its PMU RTOS uses `gp100.fw` (`gp100_pmu.rs`), and `gp100_pmu_i2c` reports the refusal.
     #[cfg(not(nv_rs_edu_guest))]
     let gp104_runtime_fw = if runtime && profile.id == ChipId::Gp104 {
         Some(unsafe { LoadedPack::request_gp104_runtime(pci) })

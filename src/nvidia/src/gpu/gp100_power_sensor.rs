@@ -320,6 +320,27 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
     })
 }
 
+/// Reads the P100 layout through a 32-bit PROM-window reader: `read32(offset & !3)` returns the
+/// little-endian BAR0 word at `0x30_0000 + (offset & !3)` (what NVIDIA's driver and
+/// `gp100_power` read). Reads only; a dead word (`0xbad.....`) or an offset past the 1 MiB PROM
+/// window is unreadable.
+#[inline(never)]
+pub fn parse_layout_from_prom(
+    mut read32: impl FnMut(u32) -> Option<u32>,
+) -> Result<Layout, Refusal> {
+    let mut rom = |off: u32| -> Option<u8> {
+        if off >= 0x10_0000 {
+            return None;
+        }
+        let word = read32(off & !3)?;
+        if word == u32::MAX || word >> 20 == 0xbad {
+            return None;
+        }
+        Some((word >> ((off & 3) * 8)) as u8)
+    };
+    parse_layout(&mut rom)
+}
+
 // ----------------------------------------------------------------------------- INA3221
 
 pub const REG_CONFIG: u8 = 0x00;
