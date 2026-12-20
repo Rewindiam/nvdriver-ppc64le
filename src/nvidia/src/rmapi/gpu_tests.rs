@@ -27420,7 +27420,10 @@ fn clk_get_info_v2_preserves_unread_default_and_rejects_failed_mclk() {
     params[12..16].copy_from_slice(&0x10u32.to_le_bytes());
 
     // GP100: the HBM2 clock is N/A until the telemetry tick reads the PLL.
-    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut params), status::NOT_SUPPORTED.0);
+    assert_eq!(
+        sub.control(CMD_CLK_GET_INFO_V2, &mut params),
+        status::NOT_SUPPORTED.0
+    );
     assert_eq!(word(&params, 8 + 0x08), 0xaaaa_aaaa);
 
     sub.facts().live_mclk_khz = 715_000;
