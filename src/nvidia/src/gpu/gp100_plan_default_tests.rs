@@ -177,10 +177,21 @@ fn auto_without_valid_file_is_no_plan() {
 fn ladder_parameter_withholds_recorded_tables() {
     let bytes = image();
     const CARD_02: Option<(u16, u8, u8, u8)> = Some((0, 0x02, 0, 0));
-    // Recorded tables allowed: bus 02 gets a plan at its recorded address (existing behaviour).
-    assert_eq!(check_card(CARD_02, P100_16GB, 0), Ok(()));
+    const CARD_03: Option<(u16, u8, u8, u8)> = Some((0, 0x03, 0, 0));
+    // Recorded tables allowed: bus 02 has no 2657000 stock point (Stock refuses, StageOne builds);
+    // bus 03 has one and builds Stock.
     assert_eq!(
-        choose(ALL_AUTO, || check(CARD_02, 0, Ok(bytes.as_slice()))),
+        check_card(CARD_02, P100_16GB, 0),
+        Err(Refusal::new(Why::Card, 0x0200))
+    );
+    assert_eq!(check_card(CARD_02, P100_16GB, 1), Ok(()));
+    assert_eq!(check_card(CARD_03, P100_16GB, 0), Ok(()));
+    assert_eq!(
+        choose(ALL_AUTO, || check(CARD_03, 0, Ok(bytes.as_slice()))),
+        Choice::Plan
+    );
+    assert_eq!(
+        choose(ALL_AUTO, || check(CARD_02, 1, Ok(bytes.as_slice()))),
         Choice::Plan
     );
     // Withheld: no plan at any recorded address, and no file is requested.
@@ -206,8 +217,8 @@ fn ladder_parameter_withholds_recorded_tables() {
         Err(Refusal::new(Why::LadderValue, 2))
     );
     assert_eq!(
-        check_card_with_ladder(Some((0, 0x03, 0, 0)), P100_16GB, 0, 0),
-        Err(Refusal::new(Why::Card, 0x0300))
+        check_card_with_ladder(Some((0, 0x04, 0, 0)), P100_16GB, 0, 0),
+        Err(Refusal::new(Why::Card, 0x0400))
     );
     // Another board is still refused as a board, before the ladder value.
     assert_eq!(
