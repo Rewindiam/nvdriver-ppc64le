@@ -3406,7 +3406,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // sleepable context before locking BAR0 register I/O.
     let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
     // GP104 only: its LS PMU I2C container (`gp104-runtime.fw`). GP100 has no such container;
-    // its PMU RTOS uses `gp100.fw` (`gp100_pmu.rs`), and `gp100_pmu_i2c` reports the refusal.
+    // its PMU RTOS uses `gp100.fw` (`gp100_pmu.rs`), and the P13 I2C RPC runs inside that
+    // session (`Rtos::i2c_power`, parameter `gp100_pmu_i2c`); here only the VBIOS preflight runs.
     #[cfg(not(nv_rs_edu_guest))]
     let gp104_runtime_fw = if runtime && profile.id == ChipId::Gp104 {
         Some(unsafe { LoadedPack::request_gp104_runtime(pci) })

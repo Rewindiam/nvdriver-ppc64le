@@ -133,14 +133,23 @@ pub fn p100_read_board_power<S: pmu_fbq::Io>(
     let mut inputs = [Reading::default(); 2];
     for (k, input) in layout.board.iter().enumerate() {
         let sensor = layout.sensors[usize::from(input.sensor)];
-        let shunt_raw =
-            pmu_i2c_read_reg16_be(io, transport, port, sensor.addr, shunt_reg(input.input), speed_khz)?;
-        let bus_raw =
-            pmu_i2c_read_reg16_be(io, transport, port, sensor.addr, bus_reg(input.input), speed_khz)?;
-        inputs[k] = Reading {
-            shunt_raw,
-            bus_raw,
-        };
+        let shunt_raw = pmu_i2c_read_reg16_be(
+            io,
+            transport,
+            port,
+            sensor.addr,
+            shunt_reg(input.input),
+            speed_khz,
+        )?;
+        let bus_raw = pmu_i2c_read_reg16_be(
+            io,
+            transport,
+            port,
+            sensor.addr,
+            bus_reg(input.input),
+            speed_khz,
+        )?;
+        inputs[k] = Reading { shunt_raw, bus_raw };
     }
     let total_mw = board_mw(layout, inputs);
     Ok(P100BoardPower {
@@ -149,6 +158,161 @@ pub fn p100_read_board_power<S: pmu_fbq::Io>(
         inputs,
         total_mw,
     })
+}
+
+/// Consecutive sensor-level failures (NACK, bad IDs, implausible reading) before polling stops.
+pub const P100_MAX_SENSOR_FAILURES: u32 = 3;
+
+/// Why [`P100PowerPoller`] stopped (`stop_reason`, `P100Poll::Stopped`).
+pub const P100_STOP_TRANSPORT: u8 = 1;
+pub const P100_STOP_TIMEOUT: u8 = 2;
+pub const P100_STOP_BUS_ERROR: u8 = 3;
+pub const P100_STOP_NO_ACK: u8 = 4;
+pub const P100_STOP_IDENTITY: u8 = 5;
+pub const P100_STOP_IMPLAUSIBLE: u8 = 6;
+
+/// One poll's outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum P100Poll {
+    /// A believable board power reading, mW.
+    Reading(u32),
+    /// A sensor-level failure; the next call may try again.
+    Retry,
+    /// This call stopped polling (`P100_STOP_*`).
+    Stopped(u8),
+    /// Polling had already stopped; nothing was sent.
+    AlreadyStopped,
+}
+
+/// A compact code for logs: 1 invalid port, 2 bus error, 3 no ACK, 4 timeout, 5 bus busy.
+pub const fn i2c_error_code(error: I2cError) -> u32 {
+    match error {
+        I2cError::InvalidPort => 1,
+        I2cError::BusError => 2,
+        I2cError::NoAck => 3,
+        I2cError::Timeout => 4,
+        I2cError::BusBusy => 5,
+    }
+}
+
+/// Stateful P100 board power reader over an active LS PMU `RM_PMU_UNIT_I2C` session.
+///
+/// One call reads the two INA3221 IDs and the four board-input registers (six RPCs). A NACK, a
+/// wrong identity or an implausible reading is retried up to [`P100_MAX_SENSOR_FAILURES`] times in
+/// a row; a timeout, a firmware bus error or a failed transport stops polling at once, so an
+/// unsupported I2C unit or a wedged PMU never keeps a slow request in the once-a-second wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P100PowerPoller {
+    good: u32,
+    failed: u32,
+    consecutive: u32,
+    last_mw: Option<u32>,
+    last_error: Option<I2cError>,
+    stopped: Option<u8>,
+}
+
+impl P100PowerPoller {
+    pub const NEW: Self = Self {
+        good: 0,
+        failed: 0,
+        consecutive: 0,
+        last_mw: None,
+        last_error: None,
+        stopped: None,
+    };
+
+    pub const fn new() -> Self {
+        Self::NEW
+    }
+
+    /// Last good reading (mW), kept across transient failures and while not stopped.
+    pub const fn last_mw(&self) -> Option<u32> {
+        self.last_mw
+    }
+
+    /// The I2C error of the last call, if that call got an error from the RPC.
+    pub const fn last_error(&self) -> Option<I2cError> {
+        self.last_error
+    }
+
+    /// `P100_STOP_*` once polling stopped.
+    pub const fn stop_reason(&self) -> Option<u8> {
+        self.stopped
+    }
+
+    pub const fn good(&self) -> u32 {
+        self.good
+    }
+
+    pub const fn failed(&self) -> u32 {
+        self.failed
+    }
+
+    pub const fn consecutive(&self) -> u32 {
+        self.consecutive
+    }
+
+    fn sensor_failure(&mut self, reason: u8) -> P100Poll {
+        self.failed = self.failed.saturating_add(1);
+        self.consecutive = self.consecutive.saturating_add(1);
+        if self.consecutive >= P100_MAX_SENSOR_FAILURES {
+            self.stopped = Some(reason);
+            P100Poll::Stopped(reason)
+        } else {
+            P100Poll::Retry
+        }
+    }
+
+    fn stop_now(&mut self, reason: u8) -> P100Poll {
+        self.failed = self.failed.saturating_add(1);
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.stopped = Some(reason);
+        P100Poll::Stopped(reason)
+    }
+
+    /// Reads the board power once. Does nothing after a stop.
+    pub fn poll<S: pmu_fbq::Io>(
+        &mut self,
+        io: &mut S,
+        transport: &mut Transport,
+        layout: &super::gp100_power_sensor::Layout,
+        speed_khz: u16,
+    ) -> P100Poll {
+        use super::gp100_power_sensor::{DIE_ID_INA3221, MFG_ID_TI};
+        if self.stopped.is_some() {
+            return P100Poll::AlreadyStopped;
+        }
+        self.last_error = None;
+        if transport.has_failed() {
+            return self.stop_now(P100_STOP_TRANSPORT);
+        }
+        match p100_read_board_power(io, transport, layout, speed_khz) {
+            Ok(reading) => {
+                if reading.mfg_id != MFG_ID_TI || reading.die_id != DIE_ID_INA3221 {
+                    return self.sensor_failure(P100_STOP_IDENTITY);
+                }
+                match reading.total_mw {
+                    Some(mw) => {
+                        self.good = self.good.saturating_add(1);
+                        self.consecutive = 0;
+                        self.last_mw = Some(mw);
+                        P100Poll::Reading(mw)
+                    }
+                    None => self.sensor_failure(P100_STOP_IMPLAUSIBLE),
+                }
+            }
+            Err(error) => {
+                self.last_error = Some(error);
+                match error {
+                    I2cError::NoAck => self.sensor_failure(P100_STOP_NO_ACK),
+                    I2cError::Timeout => self.stop_now(P100_STOP_TIMEOUT),
+                    I2cError::BusError | I2cError::InvalidPort | I2cError::BusBusy => {
+                        self.stop_now(P100_STOP_BUS_ERROR)
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +330,8 @@ mod tests {
         msgq_tail: u32,
         intr: u32,
         reply: fn(u8) -> u16,
+        /// Firmware status byte written into the reply (`request[5]`): 0 OK, 0x30/0x31/0x33 errors.
+        fw_status: u8,
         reads: vec::Vec<u8>,
     }
 
@@ -178,6 +344,7 @@ mod tests {
                 msgq_tail: 0,
                 intr: 0,
                 reply: |_| 0,
+                fw_status: 0,
                 reads: vec::Vec::new(),
             }
         }
@@ -192,7 +359,7 @@ mod tests {
             msg[6] = 0x04;
             msg[0x0a..0x0c].copy_from_slice(&0x14u16.to_le_bytes());
             msg[0x14] = seq;
-            msg[0x15] = 2;
+            msg[0x15] = 0;
             let off = pmu_fbq::MSGQ_OFFSET as usize
                 + (self.msgq_head as usize) * (pmu_fbq::MESSAGE_ELEMENT as usize);
             self.surface[off..off + msg.len()].copy_from_slice(&msg);
@@ -225,7 +392,7 @@ mod tests {
                     self.reads.push(reg);
                     self.hpq_head = value;
                     let req_off = cmd_off + pmu_fbq::REQUEST_OFFSET as usize;
-                    self.surface[req_off + 5] = 0;
+                    self.surface[req_off + 5] = self.fw_status;
                     self.queue_reply(seq, ret_val);
                 }
                 pmu_fbq::MSGQ_TAIL => self.msgq_tail = value,
@@ -297,7 +464,6 @@ mod tests {
             Ok(NvStatus::OK)
         }
     }
-
 
     #[test]
     fn encodes_pmu_i2c_rx_reg16_matching_580_layout() {
@@ -575,5 +741,206 @@ mod tests {
             Err(I2cError::BusError)
         );
         assert!(io.read_calls > 0);
+    }
+
+    fn ready_p100_mock() -> (MockPmuI2c, Transport) {
+        use super::super::gp100_power_sensor::{DIE_ID_INA3221, MFG_ID_TI};
+        let mut io = MockPmuI2c::new();
+        io.reply = |reg| match reg {
+            0xfe => MFG_ID_TI,
+            0xff => DIE_ID_INA3221,
+            0x01 => 10 << 3,
+            0x02 => 1542 << 3,
+            0x05 => 108 << 3,
+            0x06 => 1541 << 3,
+            _ => 0,
+        };
+        feed_init(&mut io);
+        let mut transport = Transport::for_pascal();
+        assert_eq!(transport.receive_init(&mut io), Ok(NvStatus::OK));
+        (io, transport)
+    }
+
+    #[test]
+    fn p100_poller_reads_and_keeps_the_last_reading_across_a_nack() {
+        let layout = p100_layout();
+        let (mut io, mut transport) = ready_p100_mock();
+        let mut poller = P100PowerPoller::new();
+        let first = poller.poll(&mut io, &mut transport, &layout, 100);
+        let mw = match first {
+            P100Poll::Reading(mw) => mw,
+            other => panic!("{other:?}"),
+        };
+        assert!(mw.abs_diff(34_025) <= 2, "{mw}");
+        assert_eq!(
+            (poller.good(), poller.failed(), poller.consecutive()),
+            (1, 0, 0)
+        );
+        assert_eq!(poller.last_mw(), Some(mw));
+
+        io.fw_status = 0x30;
+        assert_eq!(
+            poller.poll(&mut io, &mut transport, &layout, 100),
+            P100Poll::Retry
+        );
+        assert_eq!(poller.last_error(), Some(I2cError::NoAck));
+        assert_eq!(
+            (poller.good(), poller.failed(), poller.consecutive()),
+            (1, 1, 1)
+        );
+        assert_eq!(poller.last_mw(), Some(mw));
+        assert_eq!(poller.stop_reason(), None);
+
+        io.fw_status = 0;
+        assert_eq!(
+            poller.poll(&mut io, &mut transport, &layout, 100),
+            P100Poll::Reading(mw)
+        );
+        assert_eq!(
+            (poller.good(), poller.failed(), poller.consecutive()),
+            (2, 1, 0)
+        );
+        assert_eq!(poller.last_error(), None);
+    }
+
+    #[test]
+    fn p100_poller_stops_after_three_consecutive_nacks_and_stays_stopped() {
+        let layout = p100_layout();
+        let (mut io, mut transport) = ready_p100_mock();
+        io.fw_status = 0x30;
+        let mut poller = P100PowerPoller::new();
+        assert_eq!(
+            poller.poll(&mut io, &mut transport, &layout, 100),
+            P100Poll::Retry
+        );
+        assert_eq!(
+            poller.poll(&mut io, &mut transport, &layout, 100),
+            P100Poll::Retry
+        );
+        assert_eq!(
+            poller.poll(&mut io, &mut transport, &layout, 100),
+            P100Poll::Stopped(P100_STOP_NO_ACK)
+        );
+        assert_eq!(poller.stop_reason(), Some(P100_STOP_NO_ACK));
+        assert_eq!(
+            (poller.good(), poller.failed(), poller.consecutive()),
+            (0, 3, 3)
+        );
+        assert_eq!(poller.last_mw(), None);
+        let reads = io.reads.len();
+        assert_eq!(
+            poller.poll(&mut io, &mut transport, &layout, 100),
+            P100Poll::AlreadyStopped
+        );
+        assert_eq!(io.reads.len(), reads);
+    }
+
+    #[test]
+    fn p100_poller_stops_at_once_on_firmware_error_or_timeout() {
+        let layout = p100_layout();
+        for (fw_status, stop, error) in [
+            (0x33, P100_STOP_TIMEOUT, I2cError::Timeout),
+            (0x15, P100_STOP_BUS_ERROR, I2cError::BusError),
+            (0x34, P100_STOP_BUS_ERROR, I2cError::BusError),
+        ] {
+            let (mut io, mut transport) = ready_p100_mock();
+            io.fw_status = fw_status;
+            let mut poller = P100PowerPoller::new();
+            assert_eq!(
+                poller.poll(&mut io, &mut transport, &layout, 100),
+                P100Poll::Stopped(stop),
+                "fw_status {fw_status:#x}"
+            );
+            assert_eq!(poller.last_error(), Some(error));
+            assert_eq!((poller.good(), poller.failed()), (0, 1));
+        }
+    }
+
+    #[test]
+    fn p100_poller_rejects_a_wrong_sensor_identity_and_an_implausible_bus() {
+        use super::super::gp100_power_sensor::{DIE_ID_INA3221, MFG_ID_TI};
+        let layout = p100_layout();
+        // Wrong manufacturer ID.
+        let (mut io, mut transport) = ready_p100_mock();
+        io.reply = |reg| match reg {
+            0xfe => 0x1234,
+            0xff => DIE_ID_INA3221,
+            _ => 0,
+        };
+        let mut poller = P100PowerPoller::new();
+        assert_eq!(
+            poller.poll(&mut io, &mut transport, &layout, 100),
+            P100Poll::Retry
+        );
+        assert_eq!(
+            poller.poll(&mut io, &mut transport, &layout, 100),
+            P100Poll::Retry
+        );
+        assert_eq!(
+            poller.poll(&mut io, &mut transport, &layout, 100),
+            P100Poll::Stopped(P100_STOP_IDENTITY)
+        );
+        assert_eq!(poller.last_error(), None);
+        assert_eq!(poller.last_mw(), None);
+
+        // Correct IDs, but a 3.3 V bus reading (not 12 V).
+        let (mut io, mut transport) = ready_p100_mock();
+        io.reply = |reg| match reg {
+            0xfe => MFG_ID_TI,
+            0xff => DIE_ID_INA3221,
+            0x01 | 0x05 => 10 << 3,
+            0x02 => 3300 / 8 << 3,
+            0x06 => 1541 << 3,
+            _ => 0,
+        };
+        let mut poller = P100PowerPoller::new();
+        assert_eq!(
+            poller.poll(&mut io, &mut transport, &layout, 100),
+            P100Poll::Retry
+        );
+        assert_eq!(
+            poller.poll(&mut io, &mut transport, &layout, 100),
+            P100Poll::Retry
+        );
+        assert_eq!(
+            poller.poll(&mut io, &mut transport, &layout, 100),
+            P100Poll::Stopped(P100_STOP_IMPLAUSIBLE)
+        );
+        assert_eq!(poller.last_mw(), None);
+    }
+
+    #[test]
+    fn p100_poller_stops_without_sending_when_the_transport_failed() {
+        let layout = p100_layout();
+        let mut io = MockPmuI2c::new();
+        let mut init_msg = [0u8; pmu_fbq::INIT_MESSAGE_BYTES];
+        init_msg[0] = pmu_fbq::UNIT_INIT;
+        init_msg[0x26] = 1;
+        io.surface[pmu_fbq::MSGQ_OFFSET as usize
+            ..pmu_fbq::MSGQ_OFFSET as usize + pmu_fbq::INIT_MESSAGE_BYTES]
+            .copy_from_slice(&init_msg);
+        io.msgq_head = 1;
+        let mut transport = Transport::for_pascal();
+        assert_ne!(transport.receive_init(&mut io), Ok(NvStatus::OK));
+        assert!(transport.has_failed());
+        let mut poller = P100PowerPoller::new();
+        assert_eq!(
+            poller.poll(&mut io, &mut transport, &layout, 100),
+            P100Poll::Stopped(P100_STOP_TRANSPORT)
+        );
+        assert!(io.reads.is_empty());
+        assert_eq!(poller.last_error(), None);
+    }
+
+    #[test]
+    fn i2c_error_codes_are_distinct() {
+        let codes = [
+            i2c_error_code(I2cError::InvalidPort),
+            i2c_error_code(I2cError::BusError),
+            i2c_error_code(I2cError::NoAck),
+            i2c_error_code(I2cError::Timeout),
+            i2c_error_code(I2cError::BusBusy),
+        ];
+        assert_eq!(codes, [1, 2, 3, 4, 5]);
     }
 }

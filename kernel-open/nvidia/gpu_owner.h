@@ -158,6 +158,7 @@ unsigned int nv_rs_gp100_pmu_idle_s(void);
 unsigned int nv_rs_gp100_idle_wake_alloc(void);
 unsigned int nv_rs_gp100_pwr_sensor(void);
 unsigned int nv_rs_gp100_pmgr(void);
+unsigned int nv_rs_gp100_pmu_i2c(void);
 unsigned int nv_rs_gp100_pwr_cap(void);
 unsigned int nv_rs_gp100_util(void);
 unsigned int nv_rs_gp100_thermal_c(void);

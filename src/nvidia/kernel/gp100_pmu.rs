@@ -82,6 +82,9 @@ use crate::{
 #[path = "gp100_pmgr.rs"]
 mod pmgr;
 
+#[path = "gp100_pmu_power_i2c.rs"]
+mod power_i2c;
+
 unsafe extern "C" {
     fn nv_rs_gp100_pmu_rtos() -> u32;
     fn nv_rs_gp100_limit_log(pci: *mut c_void, event: u32, a: u32, b: u32, c: u32);
@@ -1305,6 +1308,9 @@ pub(crate) struct Rtos {
     /// Status GETs answered 0 so far (`pmgr::GETS_NOTED`: only the first are noted).
     pmgr_gets: u32,
     pmgr_last_mw: Option<u32>,
+    /// `gp100_pmu_i2c`: P100 board power session over the LS PMU I2C RPC (null when off or
+    /// not a P100 with the VBIOS layout); owned allocation, freed in `RtosStorage::drop`.
+    i2c: *mut crate::gp100_pmu_i2c::Session,
 }
 
 /// `Rtos::idle_engines` before the device info was read.
@@ -1339,6 +1345,7 @@ impl Drop for RtosStorage {
             if !replay.is_null() {
                 nv_rs_rom_buffer_free(replay.cast());
             }
+            crate::gp100_pmu_i2c::free((*self.0.as_ptr()).i2c);
             nv_rs_rom_buffer_free(self.0.as_ptr().cast());
         }
     }
@@ -1492,6 +1499,13 @@ impl RtosStorage {
             (&raw mut (*rtos).pmgr_noted).write(0);
             (&raw mut (*rtos).pmgr_gets).write(0);
             (&raw mut (*rtos).pmgr_last_mw).write(None);
+            (&raw mut (*rtos).i2c).write(core::ptr::null_mut());
+            let i2c = if mode == 4 {
+                crate::gp100_pmu_i2c::Session::open(pci)
+            } else {
+                core::ptr::null_mut()
+            };
+            (&raw mut (*rtos).i2c).write(i2c);
         }
         Ok(Self(storage))
     }
@@ -3402,6 +3416,7 @@ impl Rtos {
             // `gp100_pmgr`: the first board power reading now, not at the park loop's first
             // once-a-second wake, which comes after the first client was let in.
             self.pmgr_first_read(aperture, transport, buffer);
+            self.i2c_first_read(aperture, transport);
             return Ok(true);
         }
         if let Some(rung) = from {
