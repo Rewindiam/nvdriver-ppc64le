@@ -1,34 +1,40 @@
-//! GP100 (Tesla P100) board power over the LS PMU I2C RPC path — preflight and explicit refusal.
+//! GP100 (Tesla P100) board power over NVIDIA's LS PMU `RM_PMU_UNIT_I2C` (`0x01`, `RX_QUEUE`)
+//! FBQ RPC, driven from the 580 PMU RTOS session (`gp100_pmu.rs`, `Rtos::i2c_power`).
 //!
 //! PR #2034's GP104 session (`gp104_pmu_i2c.rs`) cannot run on GP100: it boots a GP106 SEC2/ACR
 //! from `gp104-runtime.fw` and a GP104 PMU loader; GP100 has no SEC2 and its PMU RTOS lives in
-//! `gp100.fw` (`gp100_pmu.rs`). The P100 VBIOS parse and the I2C RPC client (core
-//! `gp100_power_sensor::parse_layout_from_prom` and `pmu_i2c::p100_read_board_power`) are ready
-//! and unit tested, but no GP100 runtime session is started here: a serving-safe GP100 PMU RTOS
-//! mode, the firmware's I2C surface offset and the RTOS bootstrap of FECS/GPCCS must be
-//! confirmed on the card first. `report_preflight` only reads the VBIOS PROM and logs the parsed
-//! layout (or the refusal); `Session::start` always refuses without touching the GPU.
+//! `gp100.fw` (`gp100_pmu.rs`). Here the RPC runs over the GP100 PMU RTOS's own Pascal FBQ
+//! transport and surface (`Transport::execute_with_scratch` + `surface_read` at
+//! `pmu_i2c::SURFACE_I2C_OFFSET = 0x1_b8f0`), once the card's built-in clock plan holds. The P100
+//! VBIOS topology (`gp100_power_sensor::parse_layout_from_prom`) names the port, the two INA3221
+//! addresses, the two board inputs and the 400 mA offset; `pmu_i2c::p100_read_board_power` reads
+//! the IDs and four registers and computes NVIDIA channel 0.
+//!
+//! Opt-in (`gp100_pmu_i2c=1`, default 0): whether the GP100 580 PMU firmware implements unit 0x01
+//! has not been confirmed on hardware yet. A timeout, firmware bus error or failed transport stops
+//! polling at once (`P100PowerPoller`), so an unsupported unit never keeps slow requests in the
+//! once-a-second wake; the plan itself is not touched. Nothing here writes to the GPU bus: the
+//! only I2C operations are read-register RX requests.
 
 use core::ffi::c_void;
 use nv_rs_core::gpu::gp100_power_sensor::{self, Layout};
+use nv_rs_core::gpu::pmu_fbq;
+use nv_rs_core::gpu::pmu_i2c::{i2c_error_code, P100Poll, P100PowerPoller};
 
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_ids(pci: *mut c_void) -> u32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    fn nv_rs_gp100_pmu_i2c() -> u32;
     fn nv_rs_gp100_pmu_i2c_log(pci: *mut c_void, kind: u32, a: u32, b: u32, c: u32);
+    fn nv_rs_rom_buffer_alloc(bytes: usize) -> *mut c_void;
+    fn nv_rs_rom_buffer_free(pointer: *mut c_void);
 }
 
 const NOTE_GP100_PMU_I2C: u32 = 0x5049_1001;
 const NOTE_GP100_PMU_I2C_DETAIL: u32 = 0x5049_1002;
-
-/// Same shape as `gp104_pmu_i2c::StartError`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StartError {
-    /// No hardware state was left owned.
-    Clean(i32),
-    /// Startup or rollback left unresolved hardware state.
-    Unresolved(i32),
-}
+const PMU_I2C_SPEED_KHZ: u16 = 100;
+const P100_PCIE_IDS: u32 = 0x10de_15f8;
 
 /// Reads the P100 Power Sensors v2.0 / topology tables through the BAR0 PROM window
 /// (`0x30_0000 + (offset & !3)`), the same reader `gp100_power::prepare` uses. Reads only.
@@ -41,77 +47,170 @@ pub(crate) fn vbios_layout(pci: *mut c_void) -> Result<Layout, gp100_power_senso
     gp100_power_sensor::parse_layout_from_prom(&mut read32)
 }
 
+fn layout_words(layout: &Layout) -> (u32, u32) {
+    let [s0, s1] = layout.sensors;
+    let sensors = u32::from(s0.addr) << 8 | u32::from(s1.addr);
+    let board = u32::from(layout.board[0].input) << 8 | u32::from(layout.board[1].input);
+    let detail = u32::from(layout.board_offset_ma) << 16 | board;
+    (sensors, detail)
+}
+
+fn note_layout(pci: *mut c_void, layout: &Layout) {
+    let (sensors, detail) = layout_words(layout);
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            NOTE_GP100_PMU_I2C,
+            u32::from(layout.port) << 16 | sensors,
+        );
+        nv_rs_bringup_note(pci, NOTE_GP100_PMU_I2C_DETAIL, detail);
+        nv_rs_gp100_pmu_i2c_log(pci, 2, u32::from(layout.port), sensors, detail);
+    }
+}
+
+fn note_refusal(pci: *mut c_void, refusal: gp100_power_sensor::Refusal) {
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GP100_PMU_I2C, 0x8000_0000 | refusal.code());
+        nv_rs_gp100_pmu_i2c_log(pci, 1, refusal.code(), 0, 0);
+    }
+}
+
 /// Preflight at GP100 runtime start: parse the P100 INA3221 configuration from the VBIOS and
-/// log it with the explicit refusal (no session is started, nothing is written to the GPU).
+/// log it with the explicit refusal (no session is started here, nothing is written to the GPU).
 /// Safe to call on every GP100 runtime start: VBIOS PROM reads only.
 #[inline(never)]
 pub(crate) fn report_preflight(pci: *mut c_void) {
     match vbios_layout(pci) {
-        Ok(layout) => {
-            let [s0, s1] = layout.sensors;
-            let sensors = u32::from(s0.addr) << 8 | u32::from(s1.addr);
-            let board = u32::from(layout.board[0].input) << 8 | u32::from(layout.board[1].input);
-            let detail = u32::from(layout.board_offset_ma) << 16 | board;
-            unsafe {
-                nv_rs_bringup_note(
-                    pci,
-                    NOTE_GP100_PMU_I2C,
-                    u32::from(layout.port) << 16 | sensors,
-                );
-                nv_rs_bringup_note(pci, NOTE_GP100_PMU_I2C_DETAIL, detail);
-                nv_rs_gp100_pmu_i2c_log(pci, 2, u32::from(layout.port), sensors, detail);
-            }
-        }
-        Err(refusal) => unsafe {
-            nv_rs_bringup_note(pci, NOTE_GP100_PMU_I2C, 0x8000_0000 | refusal.code());
-            nv_rs_gp100_pmu_i2c_log(pci, 1, refusal.code(), 0, 0);
-        },
+        Ok(layout) => note_layout(pci, &layout),
+        Err(refusal) => note_refusal(pci, refusal),
     }
 }
 
-/// Placeholder for the GP100 LS PMU I2C session: the interface shape of
-/// `gp104_pmu_i2c::Session` (`start` / `poll_power_mw` / `stop`), refused on GP100 until the
-/// RTOS serving mode and the firmware I2C surface offset are verified on hardware.
+/// A real P100 board power session over the active GP100 PMU FBQ transport. Created by
+/// `RtosStorage::allocate` when `gp100_pmu_i2c=1` and the board's VBIOS layout fits; heap
+/// allocated so the Rtos storage stays pointer-sized field by field.
 pub(crate) struct Session {
+    pci: *mut c_void,
     layout: Layout,
+    poller: P100PowerPoller,
+    noted_reading: bool,
+    noted_failure: bool,
 }
 
 impl Session {
-    /// Always refuses on GP100 today: parses the VBIOS layout (read only), logs the refusal and
-    /// returns `Clean(-95)` without touching the GPU.
+    /// Opens the session (`null` when the parameter is off, the board is not a P100 PCIe 16 GB,
+    /// or the VBIOS layout is refused). Reads the VBIOS PROM only; no GPU register or PMU
+    /// traffic. The caller owns the allocation (`nv_rs_rom_buffer_free`).
     #[inline(never)]
-    pub(crate) fn start(pci: *mut c_void) -> Result<Self, StartError> {
-        match vbios_layout(pci) {
-            Ok(layout) => {
-                unsafe {
-                    nv_rs_bringup_note(
-                        pci,
-                        NOTE_GP100_PMU_I2C,
-                        0x4000_0000 | u32::from(layout.port),
-                    );
-                    nv_rs_gp100_pmu_i2c_log(pci, 3, 95, u32::from(layout.port), 0);
-                }
-                Err(StartError::Clean(-95))
-            }
+    pub(crate) fn open(pci: *mut c_void) -> *mut Session {
+        let parameter = unsafe { nv_rs_gp100_pmu_i2c() };
+        if parameter == 0 {
+            return core::ptr::null_mut();
+        }
+        if parameter != 1 {
+            unsafe { nv_rs_gp100_pmu_i2c_log(pci, 3, 1, parameter, 0) };
+            return core::ptr::null_mut();
+        }
+        let ids = unsafe { nv_rs_pci_ids(pci) };
+        if ids != P100_PCIE_IDS {
+            unsafe { nv_rs_gp100_pmu_i2c_log(pci, 3, 2, ids, 0) };
+            return core::ptr::null_mut();
+        }
+        let layout = match vbios_layout(pci) {
+            Ok(layout) => layout,
             Err(refusal) => {
-                unsafe {
-                    nv_rs_bringup_note(pci, NOTE_GP100_PMU_I2C, 0x8000_0000 | refusal.code());
-                    nv_rs_gp100_pmu_i2c_log(pci, 1, refusal.code(), 0, 0);
-                }
-                Err(StartError::Clean(-95))
+                note_refusal(pci, refusal);
+                return core::ptr::null_mut();
             }
+        };
+        let raw = unsafe { nv_rs_rom_buffer_alloc(core::mem::size_of::<Session>()) };
+        let session = raw.cast::<Session>();
+        if session.is_null() {
+            unsafe { nv_rs_gp100_pmu_i2c_log(pci, 3, 3, 0, 0) };
+            return core::ptr::null_mut();
+        }
+        unsafe {
+            let s = session;
+            (&raw mut (*s).pci).write(pci);
+            (&raw mut (*s).layout).write(layout);
+            (&raw mut (*s).poller).write(P100PowerPoller::new());
+            (&raw mut (*s).noted_reading).write(false);
+            (&raw mut (*s).noted_failure).write(false);
+        }
+        note_layout(pci, &layout);
+        session
+    }
+
+    /// One poll over the active PMU FBQ transport (`io` supplies the surface and registers).
+    /// Returns the board power (mW) when a fresh or retained good reading exists; `None` once
+    /// polling stopped or before the first reading.
+    #[inline(never)]
+    pub(crate) fn poll<S: pmu_fbq::Io>(
+        &mut self,
+        io: &mut S,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Option<u32> {
+        let outcome = self
+            .poller
+            .poll(io, transport, &self.layout, PMU_I2C_SPEED_KHZ);
+        match outcome {
+            P100Poll::Reading(mw) => {
+                if !self.noted_reading {
+                    self.noted_reading = true;
+                    unsafe { nv_rs_gp100_pmu_i2c_log(self.pci, 6, mw, self.poller.good(), 0) };
+                }
+                Some(mw)
+            }
+            P100Poll::Retry => {
+                self.note_failure();
+                self.poller.last_mw()
+            }
+            P100Poll::Stopped(reason) => {
+                self.note_failure();
+                unsafe {
+                    nv_rs_gp100_pmu_i2c_log(
+                        self.pci,
+                        5,
+                        u32::from(reason),
+                        self.poller.good(),
+                        self.poller.failed(),
+                    )
+                };
+                None
+            }
+            P100Poll::AlreadyStopped => None,
         }
     }
 
-    /// No GP100 LS PMU session runs in this slice.
-    pub(crate) fn poll_power_mw(&mut self, _layout: &Layout) -> Option<u32> {
-        let _ = self.layout;
-        None
+    fn note_failure(&mut self) {
+        if self.noted_failure {
+            return;
+        }
+        if let Some(error) = self.poller.last_error() {
+            self.noted_failure = true;
+            unsafe {
+                nv_rs_gp100_pmu_i2c_log(
+                    self.pci,
+                    4,
+                    i2c_error_code(error),
+                    u32::from(self.layout.port),
+                    self.poller.consecutive(),
+                )
+            };
+        }
     }
 
-    /// Nothing was started, so nothing is stopped.
-    pub(crate) fn stop(self) -> Result<(), i32> {
-        let _ = self.layout;
-        Ok(())
+    /// Last good reading, nothing sent (for the first telemetry sample and a limit move watch).
+    pub(crate) fn last_mw(&self) -> Option<u32> {
+        self.poller
+            .last_mw()
+            .filter(|_| self.poller.stop_reason().is_none())
+    }
+}
+
+/// Frees a session allocation from [`Session::open`].
+pub(crate) fn free(session: *mut Session) {
+    if !session.is_null() {
+        unsafe { nv_rs_rom_buffer_free(session.cast()) };
     }
 }

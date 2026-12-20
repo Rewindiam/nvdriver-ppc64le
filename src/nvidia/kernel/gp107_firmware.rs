@@ -2330,7 +2330,7 @@ impl Gp100Hold<'_, '_> {
     /// With `gp100_pwr_cap`, the reading then goes to the power cap governor with `cap_mw`
     /// (`Rtos::cap_tick`; the limit `nvidia-smi -pl` set, None at the default).
     pub(crate) fn power(&mut self, cap_mw: Option<u32>) -> Option<u32> {
-        let power = self.pmgr_power();
+        let power = self.board_power();
         if self.holding() {
             self.rtos.cap_tick(cap_mw, power);
         }
@@ -2352,7 +2352,9 @@ impl Gp100Hold<'_, '_> {
         if !self.holding() {
             return None;
         }
-        self.rtos.pmgr_reading()
+        self.rtos
+            .pmgr_reading()
+            .or_else(|| self.rtos.i2c_reading())
     }
 
     /// utilization.gpu and utilization.memory (percent) from the PMU idle counters
@@ -2366,7 +2368,7 @@ impl Gp100Hold<'_, '_> {
         self.rtos.util_tick(&mut guard)
     }
 
-    fn pmgr_power(&mut self) -> Option<u32> {
+    fn board_power(&mut self) -> Option<u32> {
         if !self.holding() {
             return None;
         }
@@ -2379,7 +2381,12 @@ impl Gp100Hold<'_, '_> {
                 return None;
             }
         };
-        let power = self.rtos.pmgr_power(&mut aperture);
+        let pmgr = self.rtos.pmgr_power(&mut aperture);
+        let power = if pmgr.is_some() {
+            pmgr
+        } else {
+            self.rtos.i2c_power(&mut aperture)
+        };
         if let Err(error) = aperture.close() {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
             self.aperture_lost = true;
