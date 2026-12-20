@@ -1515,13 +1515,14 @@ fn a_failure_after_the_doorbell_keeps_the_command_memory() {
 }
 
 #[test]
-fn a_failed_stage_preserves_the_sequence_and_command_heap() {
+fn a_failed_stage_keeps_the_command_heap_and_advances_sequence() {
     let (model, mut transport) = ready();
     let mut broken = Broken(model, true);
-    let sequence = transport.last_sequence;
+    let mut expected = transport.last_sequence;
     let head = transport.command_head(Queue::Low);
     let index = broken.0.registers[&head];
     for _ in 0..128 {
+        expected = (expected + 1) % SEQUENCES;
         let mut request = bootstrap_request(FALCON_FECS, true);
         assert_eq!(
             transport.execute(&mut broken, &mut request),
@@ -1529,7 +1530,7 @@ fn a_failed_stage_preserves_the_sequence_and_command_heap() {
         );
         assert_eq!(transport.pending, None);
         assert!(!transport.has_failed());
-        assert_eq!(transport.last_sequence, sequence);
+        assert_eq!(transport.last_sequence, expected);
         assert_eq!(broken.0.registers[&head], index);
     }
 }

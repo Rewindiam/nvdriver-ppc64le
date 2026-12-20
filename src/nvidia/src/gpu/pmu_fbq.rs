@@ -963,13 +963,12 @@ impl Transport {
         let Allocation::Allocated { offset: reserved } = allocation else {
             return Err(NOT_SUPPORTED);
         };
+        self.last_sequence = sequence;
         // Until the queue-head store the PMU cannot see the command, and no
         // pending or cancelled record holds its memory: an exit before the
         // store gives the reservation back. `Io::write32` returning `Err`
         // means the store was not issued. After the store the PMU may own
-        // the memory and only its reply releases it. The sequence is committed
-        // only once the publish succeeds, so a failed post leaves the
-        // transport's sequence counter untouched.
+        // the memory and only its reply releases it.
         let published = self.publish(
             io,
             queue,
@@ -992,7 +991,6 @@ impl Transport {
                 return unpublished.map(|_| TIMEOUT);
             }
         };
-        self.last_sequence = sequence;
         self.last_execute_published = true;
         self.elements[queue as usize].in_use |= Elements::bit(slot.index);
         self.pending = Some(Pending {
