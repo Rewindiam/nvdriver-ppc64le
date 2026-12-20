@@ -89,6 +89,34 @@ impl Rung {
     }
 }
 
+/// Whether the recorded per-card tables (ladders, plans, outer limits, first and second point
+/// voltages, evaluated rail-limit ranges) may be used at all (`gp100_pmu_ladder`).
+///
+/// The PCI address is not a card identity. The two cards of the first recording have the same
+/// board and VBIOS 86.00.41.00.06 and differ per card: LADDER_01 and LADDER_02 start at
+/// 712.5/718.75 and 725/731.25 mV and their evaluated rail differences are 4924 and 4732 uV.
+/// Another P100-PCIE-16GB on the same address is not the recorded card, so `Off` withholds
+/// every recorded table; the runtime `ladder_fits` check against the card's own #41 answer is
+/// still the final gate before any voltage or clock request when they are allowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// 0: the recorded tables apply at the addresses they were recorded at (default).
+    Recorded = 0,
+    /// 1: no recorded table is used; point steps and the automatic plan refuse.
+    Off = 1,
+}
+
+impl Source {
+    /// None for any other value (refused, nothing sent).
+    pub const fn from_parameter(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Recorded),
+            1 => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 /// The ladder of the card at this PCI address; None (nothing sent) for any other card.
 pub fn ladder(domain: u16, bus: u8, device: u8, function: u8) -> Option<&'static [Rung]> {
     match (domain, bus, device, function) {
@@ -433,6 +461,8 @@ pub enum NotThisCard {
     },
     /// The difference between the two rails' own words is not the ladder card's.
     Difference { uv: u32, ladder_uv: u32 },
+    /// The recorded per-card tables are withheld (`gp100_pmu_ladder` not 0).
+    Disabled,
 }
 
 /// Whether the ladder at `address` was made for this card: the board, a ladder at the
@@ -1568,6 +1598,29 @@ mod tests {
         }
         assert!(ladder_board(0x10de, 0x15f8));
         assert!(!ladder_board(0x10df, 0x15f8));
+    }
+
+    /// The source parameter selects the recorded tables or withholds them; other values are
+    /// refused. The recorded cards are per-card even on the same board, so the address alone
+    /// cannot make another card the recorded one.
+    #[test]
+    fn recorded_tables_are_per_card_and_can_be_withheld() {
+        assert_eq!(Source::from_parameter(0), Some(Source::Recorded));
+        assert_eq!(Source::from_parameter(1), Some(Source::Off));
+        assert_eq!(Source::from_parameter(2), None);
+        assert_eq!(Source::from_parameter(u32::MAX), None);
+        assert_eq!(
+            ladder(0, 0x02, 0, 0).map(|r| r[0].target_uv),
+            Some([725_000, 731_250])
+        );
+        assert_eq!(
+            ladder(0, 0x01, 0, 0).map(|r| r[0].target_uv),
+            Some([712_500, 718_750])
+        );
+        let difference = |bus| evaluated_difference(&evaluated_range(0, bus, 0, 0).unwrap());
+        assert_eq!(difference(0x01), 4924);
+        assert_eq!(difference(0x02), 4732);
+        assert_eq!(difference(0x0a), 5533);
     }
 
     /// The state step 9 left on a card: the read-backs, the boot clocks.
