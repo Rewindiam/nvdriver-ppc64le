@@ -205,7 +205,7 @@ impl LoadedPack {
 
     fn bytes(&self) -> &[u8] {
         // The loader keeps the buffer alive and unchanged until release.
-        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
+        unsafe { core::slice::from_raw_parts(self.0.data.as_ptr(), self.0.size) }
     }
 
     pub fn size(&self) -> usize {

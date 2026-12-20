@@ -1043,15 +1043,14 @@ impl Session {
             },
         )?;
         unsafe {
-            inner_ptr.cast::<SessionInner>().write(SessionInner {
-                layout,
-                transport: pmu_fbq::Transport::for_pascal(),
-                pramin: pramin::Window::new(),
-                cmd_buf,
-                sec2_state: None,
-                pmu_started: false,
-                wpr_loaded: false,
-            });
+            let inner = inner_ptr.cast::<SessionInner>().as_ptr();
+            core::ptr::addr_of_mut!((*inner).layout).write(layout);
+            core::ptr::addr_of_mut!((*inner).transport).write(pmu_fbq::Transport::for_pascal());
+            core::ptr::addr_of_mut!((*inner).pramin).write(pramin::Window::new());
+            core::ptr::addr_of_mut!((*inner).cmd_buf).write(cmd_buf);
+            core::ptr::addr_of_mut!((*inner).sec2_state).write(None);
+            core::ptr::addr_of_mut!((*inner).pmu_started).write(false);
+            core::ptr::addr_of_mut!((*inner).wpr_loaded).write(false);
         }
         let mut session = Self { storage };
         if let Err(start_err) = session.start_locked(lease, pack, prior_unresolved) {
