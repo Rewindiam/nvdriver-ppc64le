@@ -87,10 +87,9 @@ class InstallPreGspFirmware(unittest.TestCase):
             for name in staged:
                 (work / STAGED / name).write_bytes(b"staged")
             (work / "tools").mkdir()
-            # install.sh sources tools/stage_ad102_firmware.sh under EXTRACT_FIRMWARE=1;
-            # provide the real script (it is a no-op when no Ada GPU is present).
-            shutil.copyfile(ROOT / "tools" / "stage_ad102_firmware.sh",
-                            work / "tools" / "stage_ad102_firmware.sh")
+            # install.sh sources the AD102 boot-firmware stager (#502); it has its own test (test_stage_ad102.py) and
+            # stages nothing for the pre-GSP packs checked here
+            (work / "tools/stage_ad102_firmware.sh").write_text("stage_ad102_firmware() { :; }\n")
             (work / "tools/extract_gv100_firmware.py").write_text(f"""
 from pathlib import Path
 import sys

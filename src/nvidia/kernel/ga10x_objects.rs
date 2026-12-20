@@ -41,7 +41,10 @@ const _: () = assert!(MAX_CHAN <= nv_rs_core::gpu_nice::MAX_TRACKED_CHANNELS);
 const MAX_SHARE: usize = 1024;
 const MAX_VAS: usize = 256;
 const CHID_MIN: usize = 8;
-const TSG_IDS: usize = 512;
+/// `sizeof(NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS)` in R620+ (`nvos.h:2912-2923`):
+/// `internalFlags` sits at byte offset 28 (`+0x1c`), absent in 20-byte R580 / 28-byte R615 params.
+const TSG_ALLOC_PARAMS_620: usize = 32;
+const TSG_INTERNAL_FLAGS_OFFSET: usize = 28;
 /// Counting hash buckets tracking channel-referenced memory handles (`userd_mem` / `err_mem`)
 /// so `channel_using_memory` rejects the 99.9% unattached allocations in O(1).
 const CHAN_MEM_BUCKETS: usize = 1024;
@@ -186,6 +189,16 @@ struct Vas {
 }
 
 impl Vas {
+    const EMPTY: Self = Self {
+        client: 0,
+        parent: 0,
+        handle: 0,
+        gsp_handle: 0,
+        retained: false,
+        root: 0,
+        space_id: 0,
+    };
+
     #[inline]
     fn is_live(&self) -> bool {
         self.handle != 0 && self.root != 0 && !self.retained
@@ -224,7 +237,6 @@ pub(crate) struct Objects {
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
     chids: [u64; CHIDS / 64],
-    tsg_ids: [u64; TSG_IDS / 64],
     next_chan_seq: u64,
     /// Cached `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO` (`engDesc`, `ctxBufferSize`).
     flcn_loaded: bool,
@@ -412,31 +424,6 @@ impl Objects {
         }
     }
 
-    fn tsg_id_used(&self, i: u32) -> bool {
-        let i = i as usize;
-        i < TSG_IDS && self.tsg_ids[i / 64] >> (i % 64) & 1 != 0
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn tsg_id_set(&mut self, i: u32, on: bool) {
-        let i = i as usize;
-        if i == 0 || i >= TSG_IDS {
-            return;
-        }
-        if on {
-            self.tsg_ids[i / 64] |= 1 << (i % 64);
-        } else {
-            self.tsg_ids[i / 64] &= !(1 << (i % 64));
-        }
-    }
-
-    /// Lowest free TSG id from `GSP_RESERVED_TSGS` (TSG 0 is GSP-RM's).
-    #[allow(dead_code)]
-    pub(crate) fn free_tsg_id(&self) -> Option<u32> {
-        (nv_rs_core::gpu::kchan::GSP_RESERVED_TSGS..TSG_IDS as u32)
-            .find(|&id| !self.tsg_id_used(id))
-    }
-
     fn free_chid(&self, from: usize) -> Option<usize> {
         (from..CHIDS).find(|&i| !self.chid_used(i))
     }
@@ -452,6 +439,14 @@ impl Objects {
         if idx < CHIDS {
             self.chid_set(idx, false);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed_tsg(&mut self, slot: usize, client: u32, handle: u32, engine: u32) {
+        self.tsg[slot].client = client;
+        self.tsg[slot].handle = handle;
+        self.tsg[slot].engine = engine;
+        self.note_tsg_used(slot);
     }
 
     #[cfg(test)]
@@ -1221,15 +1216,7 @@ fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
 fn vas_release(g: &mut Ga10xGpu, i: usize) {
     let root = g.objs.vas[i].root;
     let space_id = g.objs.vas[i].space_id;
-    g.objs.vas[i] = Vas {
-        client: 0,
-        parent: 0,
-        handle: 0,
-        gsp_handle: 0,
-        retained: false,
-        root: 0,
-        space_id: 0,
-    };
+    g.objs.vas[i] = Vas::EMPTY;
     g.objs.shrink_vas_end();
     if root != 0
         && !g
@@ -1264,6 +1251,25 @@ pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
             vas_release(g, i);
         }
     }
+}
+
+/// Takes the kernel-managed VA space entries tracked under `(client, handle)` out of the object tables without returning
+/// their roots to the allocator, for a VA space GSP-RM may still walk until its unload is confirmed (a kernel channel
+/// held at teardown, `ga10x_kchan::hold_until_gsp_stop`). No flush, invalidate or retirement: the roots stay allocated in
+/// the kernel-side video memory, which goes with the GPU's state (`mem.fini`), so neither [`release_all`] nor a later
+/// allocation can reuse them before GSP-RM stops.
+#[inline(never)]
+pub(crate) fn keep_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    let end = g.objs.vas_end;
+    for i in 0..end {
+        if g.objs.vas[i].client == client && g.objs.vas[i].handle == handle {
+            g.objs.vas[i] = Vas::EMPTY;
+        }
+    }
+    g.objs.shrink_vas_end();
 }
 
 // ---- channel groups, context shares, channels ----
@@ -1463,6 +1469,12 @@ pub(crate) fn tsg_alloc(
     if params.len() >= 8 {
         let _ = fw::wr32(params, 0, 0);
         let _ = fw::wr32(params, 4, 0);
+    }
+    // Stock `kchangrpapiConstruct` (ogkm-620.73.04 `kernel_channel_group_api.c:124-125`) clears
+    // `internalFlags` (+28 in the 32-byte R620 struct) on every client call so userspace cannot
+    // forge `TSG_ID_VALID` or `GSP_OWNED`, letting GSP-RM assign a free `grpID` from its own pool.
+    if params.len() >= TSG_ALLOC_PARAMS_620 {
+        let _ = fw::wr32(params, TSG_INTERNAL_FLAGS_OFFSET, 0);
     }
     let st = g.rm_alloc(client, parent, object, 0xa06c, params)?;
     crate::gsp_route::trace(
@@ -1854,6 +1866,7 @@ const GOLD_GR: u32 = 0xbaba_0046;
 #[derive(Clone, Copy)]
 pub(crate) struct GoldenTemps {
     held: bool,
+    chid: u32,
     vid: [u64; 4],
     vid_size: [u64; 4],
     mthd: u64,
@@ -1873,7 +1886,10 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     // attempt is freed and no new attempt starts (it would ask GSP-RM for the same handles). When that attempt made
     // the golden context, only this cleanup is left, and each GR allocation tries it again
     if g.golden_held.held {
-        if g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT) != Ok(0) {
+        if !matches!(
+            g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT),
+            Ok(0 | ST_OBJECT_NOT_FOUND)
+        ) {
             return if g.golden_done {
                 Ok(())
             } else {
@@ -1913,8 +1929,14 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     };
     // whether GSP-RM may hold the golden client (and so the buffers below it)
     let mut client = false;
+    let mut reserved_chid = 0u32;
     let r = match (main, patch, inst, userd, chid, st, mthd) {
         (Some(main), Some(patch), Some(inst), Some(userd), Some(chid), Ok(0), Some(mthd)) => {
+            // Reserve the kernel ChID in `g.objs.chids` while `GOLD_CLIENT` may be live so
+            // `ga10x_kchan::take_ids` (`kernel_chid` in `1..8`) skips it if `GOLD_CLIENT` free
+            // fails and `golden_held` keeps the channel alive in GSP-RM.
+            g.objs.chid_set(chid, true);
+            reserved_chid = chid as u32;
             golden_run(
                 g,
                 main,
@@ -1922,7 +1944,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
                 ctx,
                 inst,
                 userd,
-                chid as u32,
+                reserved_chid,
                 mthd,
                 size,
                 &mut client,
@@ -1942,6 +1964,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     };
     let t = GoldenTemps {
         held: false,
+        chid: reserved_chid,
         vid: [
             main.unwrap_or(0),
             patch.unwrap_or(0),
@@ -1958,7 +1981,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
         golden_release(g, t);
     } else {
         let freed = g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT);
-        if freed == Ok(0) {
+        if matches!(freed, Ok(0 | ST_OBJECT_NOT_FOUND)) {
             golden_release(g, t);
         } else {
             ga10x_gsp::error(
@@ -1975,10 +1998,13 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     r
 }
 
-/// Frees a golden attempt's temporaries: the VA space's tables and the buffers. Only once GSP-RM has no golden client.
+/// Frees a golden attempt's temporaries: the VA space's tables, reserved ChID, and buffers. Only once GSP-RM has no golden client.
 #[inline(never)]
 fn golden_release(g: &mut Ga10xGpu, t: GoldenTemps) {
     release_kernel_vas(g, GOLD_CLIENT, GOLD_VAS);
+    if t.chid != 0 {
+        g.objs.chid_set(t.chid as usize, false);
+    }
     for (pa, sz) in t.vid.into_iter().zip(t.vid_size) {
         if pa != 0 && sz != 0 {
             g.mem.free(pa, sz);
@@ -3355,7 +3381,7 @@ mod tests {
         //    and lets the replacement `rm_alloc` succeed with 0x00.
         let mut free_reply = [0u8; 16];
         fw::wr32(&mut free_reply, 12, ST_OBJECT_NOT_FOUND).unwrap();
-        let mut alloc_reply = [0u8; 24];
+        let mut alloc_reply = [0u8; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
         fw::wr32(&mut alloc_reply, 16, 0).unwrap();
 
         let (res, entry_cleared) = crate::ga10x_gsp::with_test_rm_replies(
@@ -3848,5 +3874,133 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn tsg_alloc_clears_client_internal_flags_and_notifier_handles_on_620_params() {
+        use nv_rs_core::gpu::gsp_rpc::{
+            RM_ALLOC_HEADER_BYTES as H, RM_CONTROL_HEADER_BYTES as CH,
+        };
+        const TSG_INTERNAL_FLAGS_TSG_ID_VALID: u32 = 1 << 16;
+
+        let gpu_id = 0x0007_0062u32;
+        let client = 0xc1d0_0062u32;
+        let device = 0xde00_0062u32;
+        let tsg = 0xa06c_0062u32;
+
+        // Reply 0: `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (0x2080_2a08) -> size 0x1000.
+        let mut ctrl_reply = [0u8; CH + 4];
+        fw::wr32(&mut ctrl_reply, 8, 0x2080_2a08).unwrap();
+        fw::wr32(&mut ctrl_reply, 12, 0).unwrap();
+        fw::wr32(&mut ctrl_reply, 16, 4).unwrap();
+        fw::wr32(&mut ctrl_reply, CH, 0x1000).unwrap();
+
+        // Reply 1: `GSP_RM_ALLOC` for 0xa06c (non-zero status stops before SysPool alloc while
+        // still letting us verify the exact sanitized wire payload placed in cmdq page 1).
+        let mut alloc_reply = [0u8; H];
+        fw::wr32(&mut alloc_reply, 16, ST_INSUFFICIENT_RESOURCES).unwrap();
+
+        let (st, sent) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, &ctrl_reply),
+                (fw::function::GSP_RM_ALLOC, &alloc_reply),
+            ],
+            |gsp| {
+                let st = crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    let mut params = [0u8; TSG_ALLOC_PARAMS_620];
+                    fw::wr32(&mut params, 0, 0xdead_0001).unwrap(); // hObjectError
+                    fw::wr32(&mut params, 4, 0xdead_0002).unwrap(); // hObjectEccError
+                    fw::wr32(&mut params, 8, 0x5c00_0001).unwrap(); // hVASpace
+                    fw::wr32(&mut params, 12, 0x0b).unwrap(); // engineType COPY2
+                    // Client-supplied forged internalFlags: TSG_ID=1 | TSG_ID_VALID | GSP_OWNED
+                    fw::wr32(
+                        &mut params,
+                        TSG_INTERNAL_FLAGS_OFFSET,
+                        1 | TSG_INTERNAL_FLAGS_TSG_ID_VALID | (1 << 17),
+                    )
+                    .unwrap();
+                    tsg_alloc(g, client, device, tsg, &mut params)
+                });
+                (st, gsp.test_cmdq_payload(1, H + TSG_ALLOC_PARAMS_620))
+            },
+        );
+        assert_eq!(st, Ok(ST_INSUFFICIENT_RESOURCES));
+        assert_eq!(fw::rd32(&sent, 0).unwrap(), client);
+        assert_eq!(fw::rd32(&sent, 4).unwrap(), device);
+        assert_eq!(fw::rd32(&sent, 8).unwrap(), tsg);
+        assert_eq!(fw::rd32(&sent, 12).unwrap(), 0xa06c);
+
+        let wire = &sent[H..H + TSG_ALLOC_PARAMS_620];
+        assert_eq!(fw::rd32(wire, 0).unwrap(), 0);
+        assert_eq!(fw::rd32(wire, 4).unwrap(), 0);
+        assert_eq!(fw::rd32(wire, 8).unwrap(), 0x5c00_0001);
+        assert_eq!(fw::rd32(wire, 12).unwrap(), 0x0b);
+        assert_eq!(
+            fw::rd32(wire, TSG_INTERNAL_FLAGS_OFFSET).unwrap(),
+            0,
+            "client internalFlags must be cleared per kernel_channel_group_api.c:125"
+        );
+    }
+
+    #[test]
+    fn golden_release_frees_reserved_kernel_chid_after_held_golden_client() {
+        let gpu_id = 0x0007_0063u32;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                let chid = g.objs.free_chid(1).filter(|&c| c < CHID_MIN).unwrap();
+                assert_eq!(chid, 1);
+                g.objs.chid_set(chid, true);
+                let held = GoldenTemps {
+                    held: true,
+                    chid: chid as u32,
+                    vid: [0; 4],
+                    vid_size: [0; 4],
+                    mthd: 0,
+                    mthd_size: 0,
+                };
+                // While golden holds ChID 1, kernel_chid must skip it so ga10x_kchan cannot collide.
+                assert_eq!(
+                    nv_rs_core::gpu::kchan::kernel_chid(|c| g.objs.chid_used(c as usize)),
+                    Some(2)
+                );
+                golden_release(g, held);
+                assert!(!g.objs.chid_used(1));
+                assert_eq!(
+                    nv_rs_core::gpu::kchan::kernel_chid(|c| g.objs.chid_used(c as usize)),
+                    Some(1)
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn golden_retry_releases_held_chid_on_object_not_found() {
+        let gpu_id = 0x0007_0064u32;
+        let mut free_reply = [0u8; 16];
+        fw::wr32(&mut free_reply, 12, ST_OBJECT_NOT_FOUND).unwrap();
+
+        let (res, held_after, chid_used_after) =
+            crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::FREE, &free_reply)], |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.objs.chid_set(1, true);
+                    g.golden_done = true;
+                    g.golden_held = GoldenTemps {
+                        held: true,
+                        chid: 1,
+                        vid: [0; 4],
+                        vid_size: [0; 4],
+                        mthd: 0,
+                        mthd_size: 0,
+                    };
+                    let res = golden(g);
+                    (res, g.golden_held.held, g.objs.chid_used(1))
+                })
+            });
+        assert_eq!(res, Ok(()));
+        assert!(!held_after);
+        assert!(!chid_used_after);
     }
 }

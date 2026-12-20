@@ -2002,20 +2002,35 @@ impl Rtos {
         if self.snapshot.is_none() {
             return Err(self.fail(11, -5));
         }
+        // The pace is fast this early (no idle arrival yet); proven anyway before the requests.
+        if let Err(error) = self.pace_fast() {
+            return Err(self.fail(11, error));
+        }
         let pci = self.pci;
-        let mut local = core::mem::MaybeUninit::<pmu_fbq::Transport>::uninit();
+        let mut local: *mut pmu_fbq::Transport = core::ptr::null_mut();
         let transport: &mut pmu_fbq::Transport = if self.mode >= 3 {
             let pointer = self.allocate_transport().map_err(|error| self.fail(11, error))?;
             // The heap transport lives as long as the storage; nothing else refers to it.
             unsafe { &mut *pointer }
         } else {
-            // In-place write: avoids a compiler-generated memcpy of cancelled_off.
-            local.write(pmu_fbq::Transport::for_gp107())
+            // The transport is too large for the kernel stack (check_kernel_module.py);
+            // keep the mode-2 copy on the heap and free it when the requests are done.
+            let bytes = core::mem::size_of::<pmu_fbq::Transport>();
+            let pointer = unsafe { nv_rs_rom_buffer_alloc(bytes) }.cast::<pmu_fbq::Transport>();
+            if pointer.is_null() {
+                return Err(self.fail(11, -12));
+            }
+            let value = core::mem::ManuallyDrop::new(pmu_fbq::Transport::for_gp107());
+            unsafe {
+                nv_rs_copy_owned(
+                    pointer.cast(),
+                    (&*value as *const pmu_fbq::Transport).cast(),
+                    bytes,
+                );
+            }
+            local = pointer;
+            unsafe { &mut *pointer }
         };
-        // The pace is fast this early (no idle arrival yet); proven anyway before the requests.
-        if let Err(error) = self.pace_fast() {
-            return Err(self.fail(11, error));
-        }
         let latch = self.latch();
         let mut io = FbqIo {
             aperture,
@@ -2032,6 +2047,9 @@ impl Rtos {
         }
         if self.mode == 2 || result.is_err() || io.tripped.is_some() {
             transport.shut_down();
+        }
+        if !local.is_null() {
+            unsafe { nv_rs_rom_buffer_free(local.cast()) };
         }
         let tripped = io.tripped;
         let guard = &mut *io.aperture.guard;
