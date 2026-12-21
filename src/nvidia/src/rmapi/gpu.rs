@@ -13334,10 +13334,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // (`gp100_clock_domains`), the same on both recorded cards: "Max Clocks" 1328 /
             // 1328 / 715 / 1328 and the range of the supported graphics clocks.
             CMD_PERF_PSTATES_GET_INFO if is_gp100_recorded_board(gpu) => {
-                crate::rmapi::nvml_ctrl::perf_pstates_info_gp100(params)
+                crate::rmapi::nvml_ctrl::perf_pstates_info_gp100_with_mclk(
+                    gpu.reported_mclk_khz().unwrap_or(0),
+                    params,
+                )
             }
             CMD_PERF_PSTATES_GET_STATUS if is_gp100_recorded_board(gpu) => {
-                crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(params)
+                crate::rmapi::nvml_ctrl::perf_pstates_status_gp100_with_mclk(
+                    gpu.reported_mclk_khz().unwrap_or(0),
+                    params,
+                )
             }
             // Other GP100 boards: the GV100 table with the live memory clock and the maxima
             // from the board's own VBIOS (`nvml_ctrl::Gp100MaxClocks`).

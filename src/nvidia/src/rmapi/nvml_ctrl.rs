@@ -3681,6 +3681,15 @@ const GP100_P0_CLOCKS: [(u32, [u32; 3], u32); 10] = [
 /// then per domain from 0x59c (stride 0x1c) flags and min, max, nominal, each twice.
 #[inline(never)]
 pub fn perf_pstates_info_gp100(params: &mut [u8]) -> NvStatus {
+    perf_pstates_info_gp100_with_mclk(0, params)
+}
+
+/// As [`perf_pstates_info_gp100`], but when the HBM2 clock is tuned above stock's P0 maximum
+/// (`live_mclk_khz > 715_500`, e.g. `p100_hbm_ndiv=62` at 837 MHz), MCLK's P0 max field reports
+/// the tuned clock so NVML's `clocks.max.memory` is never below `clocks.current.memory`.
+/// With the stock clock (715.5 MHz) or no reading the answer is the recorded stock bytes unchanged.
+#[inline(never)]
+pub fn perf_pstates_info_gp100_with_mclk(live_mclk_khz: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 14988 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -3700,6 +3709,11 @@ pub fn perf_pstates_info_gp100(params: &mut [u8]) -> NvStatus {
         let entry = 0x59c + index * 0x1c;
         put(params, entry, flags);
         for (k, &value) in khz.iter().enumerate() {
+            let value = if index == 3 && k == 1 && live_mclk_khz > 715_500 {
+                live_mclk_khz
+            } else {
+                value
+            };
             put(params, entry + 4 + 8 * k, value);
             put(params, entry + 8 + 8 * k, value);
         }
@@ -3711,6 +3725,13 @@ pub fn perf_pstates_info_gp100(params: &mut [u8]) -> NvStatus {
 /// of each pair 0 for a fixed clock and the status maximum for a range's maximum.
 #[inline(never)]
 pub fn perf_pstates_status_gp100(params: &mut [u8]) -> NvStatus {
+    perf_pstates_status_gp100_with_mclk(0, params)
+}
+
+/// As [`perf_pstates_status_gp100`], with the same tuned-HBM2 MCLK rule as
+/// [`perf_pstates_info_gp100_with_mclk`].
+#[inline(never)]
+pub fn perf_pstates_status_gp100_with_mclk(live_mclk_khz: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 19724 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -3725,6 +3746,11 @@ pub fn perf_pstates_status_gp100(params: &mut [u8]) -> NvStatus {
         let seconds = [khz[0], status_max, khz[2]];
         put(params, entry, flags);
         for (k, (&first, &second)) in khz.iter().zip(&seconds).enumerate() {
+            let first = if index == 3 && k == 1 && live_mclk_khz > 715_500 {
+                live_mclk_khz
+            } else {
+                first
+            };
             put(params, entry + 4 + 8 * k, first);
             put(params, entry + 8 + 8 * k, if range { second } else { 0 });
         }
