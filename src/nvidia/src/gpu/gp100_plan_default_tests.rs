@@ -1,7 +1,7 @@
 extern crate std;
 use super::*;
 use crate::gpu::{
-    gp100_ladder::{Hub, Perf},
+    gp100_ladder::{self, Hub, Perf, PlanTop, Source},
     gp100_replay::{self, crc32, ImageError, IMAGE_ENTRIES, IMAGE_MAGIC_V2, RECORD_HEADER_BYTES},
 };
 use core::cell::Cell;
@@ -307,4 +307,135 @@ fn other_boards_get_no_plan() {
     }
     assert_eq!(check_card(CARD_0A, P100_16GB, 0), Ok(()));
     assert_eq!(check_card(CARD_09, P100_16GB, 0), Ok(()));
+}
+
+/// `gp100_pmu_plan_top` on the 02/03 cards: 0 builds Stock (stage 1 2379 MHz, stage 2
+/// 2657 MHz), 1 builds StageOne only, anything else is refused before the file is read.
+#[test]
+fn plan_top_on_02_and_03_cards() {
+    for (card, bus) in [
+        (Some((0, 0x02u8, 0, 0)), 0x02u8),
+        (Some((0, 0x03u8, 0, 0)), 0x03u8),
+    ] {
+        let stock = gp100_ladder::plan(0, bus, 0, 0, PlanTop::Stock).expect("stock plan");
+        assert_eq!(
+            (stock.top, stock.high, stock.aim(), stock.outer_uv),
+            (1, Some(2), 2, 843_750)
+        );
+        assert_eq!(stock.rungs[stock.top].clocks[0], 2_379_000);
+        assert_eq!(stock.rungs[2].clocks[0], 2_657_000);
+        let one = gp100_ladder::plan(0, bus, 0, 0, PlanTop::StageOne).expect("stage one");
+        assert_eq!((one.top, one.high, one.aim()), (1, None, 1));
+        assert_eq!(one.rungs[one.top].clocks[0], 2_379_000);
+        assert_eq!(PlanTop::from_parameter(0), Some(PlanTop::Stock));
+        assert_eq!(PlanTop::from_parameter(1), Some(PlanTop::StageOne));
+        assert_eq!(check_card(card, P100_16GB, 0), Ok(()));
+        assert_eq!(check_card(card, P100_16GB, 1), Ok(()));
+        assert_eq!(
+            choose(ALL_AUTO, || check(card, 0, Ok(image().as_slice()))),
+            Choice::Plan
+        );
+        assert_eq!(
+            choose(ALL_AUTO, || check(card, 1, Ok(image().as_slice()))),
+            Choice::Plan
+        );
+        for bad in [2u32, 3, u32::MAX] {
+            assert_eq!(PlanTop::from_parameter(bad), None);
+            assert_eq!(
+                check_card(card, P100_16GB, bad),
+                Err(Refusal::new(Why::PlanTop, bad))
+            );
+            let choice = choose(ALL_AUTO, || check(card, bad, Ok(image().as_slice())));
+            assert_eq!(choice, Choice::Boot(Refusal::new(Why::PlanTop, bad)));
+            assert_eq!(choice.settings(), Settings::OFF);
+        }
+    }
+}
+
+/// The module parameter defaults in `gpu_owner.c` (AUTO for the four plan parameters, plan_top
+/// and ladder 0, hold 90 s, sample 1) match `Settings` and the pure tables; `gp100_pmu.rs`
+/// uses the same settings and passes plan_top and ladder to the checks. Source checks: the
+/// kernel module has no host test runner (as `gp100_restore_tests.rs` checks `gpu_owner.c`).
+#[test]
+fn kernel_defaults_match_the_plan_settings() {
+    assert_eq!(AUTO, u32::MAX);
+    assert_eq!(Settings::PLAN, FOUR);
+    assert_eq!(Settings::OFF, ALL_AUTO.explicit());
+    let owner = include_str!("../../../../kernel-open/nvidia/gpu_owner.c");
+    assert!(owner.contains("#define NV_RS_GP100_PMU_AUTO UINT_MAX"));
+    for name in [
+        "gp100_pmu_rtos",
+        "gp100_pmu_step",
+        "gp100_pmu_perf",
+        "gp100_pmu_hub",
+    ] {
+        let line = std::format!("static unsigned int {name} = NV_RS_GP100_PMU_AUTO;");
+        assert!(owner.contains(&line), "{line}");
+    }
+    assert_eq!(owner.matches("means 4, 15, 1, 1").count(), 4);
+    for line in [
+        "static unsigned int gp100_pmu_plan_top;",
+        "static unsigned int gp100_pmu_ladder;",
+        "static unsigned int gp100_pmu_point;",
+        "static unsigned int gp100_pmu_margin;",
+        "static unsigned int gp100_pmu_ctrl;",
+        "static unsigned int gp100_pmu_hold_s = 90;",
+        "static unsigned int gp100_pmu_sample = 1;",
+    ] {
+        assert!(owner.contains(line), "{line}");
+    }
+    assert_eq!(PlanTop::from_parameter(0), Some(PlanTop::Stock));
+    assert_eq!(Source::from_parameter(0), Some(Source::Recorded));
+    let kernel = include_str!("../../kernel/gp100_pmu.rs");
+    assert!(kernel.contains("pub(crate) fn plan_settings(pci: *mut c_void) -> Settings {"));
+    assert!(kernel.contains(
+        "if plan_choice::marked(pci) {\n        Settings::PLAN\n    } else {\n        given_settings().explicit()\n    }"
+    ));
+    assert!(kernel.contains("fn ladder_recorded() -> bool {\n    ladder_parameter() == 0\n}"));
+    assert!(kernel.contains("let choice = plan_default::choose(given_settings(), || {"));
+    assert!(kernel.contains("let plan_top = unsafe { nv_rs_gp100_pmu_plan_top() };"));
+    assert!(kernel.contains(
+        "plan_default::check_card_with_ladder(address, pci_ids(pci), plan_top, ladder_parameter())?;"
+    ));
+    assert!(kernel.contains(
+        "plan_default::check_image(file.as_ref().map(FirmwareBytes::bytes).map_err(|e| *e))"
+    ));
+}
+
+/// A refused `gp100_pmu_plan_top` with the four parameters given explicitly: `choose` skips the
+/// automatic check (and returns the four as before), then no `PlanTop` is built, so the plan is
+/// absent and `gp100_pmu.rs` refuses the plan climb with `NoPlan` before any move.
+#[test]
+fn refused_plan_top_with_the_explicit_four() {
+    let checked = Cell::new(false);
+    let choice = choose(FOUR, || {
+        checked.set(true);
+        check(CARD_0A, 2, Ok(image().as_slice()))
+    });
+    assert_eq!(choice, Choice::Given(FOUR));
+    assert_eq!(choice.settings(), FOUR);
+    assert!(!checked.get());
+    for bad in [2u32, 3, u32::MAX] {
+        assert_eq!(PlanTop::from_parameter(bad), None);
+        for card in [
+            CARD_0A,
+            CARD_09,
+            Some((0, 0x02, 0, 0)),
+            Some((0, 0x03, 0, 0)),
+        ] {
+            assert_eq!(
+                check_card(card, P100_16GB, bad),
+                Err(Refusal::new(Why::PlanTop, bad))
+            );
+        }
+    }
+    let kernel = include_str!("../../kernel/gp100_pmu.rs");
+    assert!(
+        kernel.contains("let plan = match (perf, PlanTop::from_parameter(plan_top_parameter)) {")
+    );
+    assert!(kernel.contains("(Some(Perf::UntilTeardown | Perf::TimeLimit), Some(top))"));
+    assert!(kernel.contains("_ => None,"));
+    assert!(kernel.contains("if plan.is_none() && self.perf != Some(Perf::Off) {"));
+    assert!(kernel.contains("reason: ladder::Reason::NoPlan,"));
+    assert_eq!(gp100_ladder::Reason::NoPlan as u32, 12);
 }
