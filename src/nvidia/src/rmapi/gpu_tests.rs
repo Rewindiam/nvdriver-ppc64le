@@ -13349,10 +13349,20 @@ fn gp100_pstates_are_nvidia_s_answers_gv100_unchanged() {
     let (rc, status_) = ask(&mut p100, 0x2080_a0a8, 19724, 8);
     assert_eq!((rc, fnv1a(&status_[..16384])), (0, 0x0092_704f_277a_e5ca));
     assert!(status_[16384..].iter().all(|&b| b == 0));
-    // Without the plan or the live clocks the answers are the same.
+    // Without the plan or a stock MCLK reading the answers are the same; a tuned HBM2 clock
+    // above stock's 715 MHz P0 maximum moves MCLK's entry (and Max Clocks memory) to it.
     p100.facts().gp100_plan = true;
-    p100.facts().live_mclk_khz = 729_000;
+    p100.facts().live_mclk_khz = 715_500;
     assert_eq!(ask(&mut p100, 0x2080_a0a7, 14988, 0).1, info);
+    p100.facts().live_mclk_khz = 729_000;
+    let (rc, tuned_info) = ask(&mut p100, 0x2080_a0a7, 14988, 0);
+    assert_eq!(rc, 0);
+    assert_eq!(word(&tuned_info, 0x5fc), 729_000);
+    assert_eq!(word(&tuned_info, 0x5f8), 715_000);
+    let (rc, tuned_status) = ask(&mut p100, 0x2080_a0a8, 19724, 8);
+    assert_eq!(rc, 0);
+    assert_eq!(word(&tuned_status, 0x74c + 3 * 0x1c + 12), 729_000);
+    assert_eq!(word(&tuned_status, 0x74c + 3 * 0x1c + 4), 715_000);
     let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
     let (_, info) = ask(&mut v100, 0x2080_a0a7, 14988, 0);
     let (_, st) = ask(&mut v100, 0x2080_a0a8, 19724, 8);
@@ -15872,6 +15882,12 @@ fn gp100_answers_the_clock_tables_nvidia_smi_reads() {
     }
     assert_eq!(word(&status, 0x74c + 0x1c * 4 + 16), 2_379_000);
     assert_eq!(word(&status, 0x74c + 0x1c * 3 + 16), 0);
+    // `p100_hbm_ndiv=62`: the live 837 MHz reading raises MCLK's max entry, nothing else moves.
+    p100.facts().live_mclk_khz = 837_000;
+    let tuned = read(&mut p100, CMD_PERF_PSTATES_GET_INFO, 14988, false);
+    assert_eq!(word(&tuned, 0x59c + 0x1c * 3 + 12), 837_000);
+    assert_eq!(word(&tuned, 0x59c + 0x1c * 0 + 12), 2_657_000);
+    p100.facts().live_mclk_khz = 0;
 
     p100.facts().gp100_plan = true;
     let vp_info = read(&mut p100, CMD_PERF_VPSTATES_GET_INFO, 67396, false);
