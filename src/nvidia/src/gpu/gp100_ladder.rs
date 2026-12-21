@@ -2414,7 +2414,9 @@ mod tests {
 #[cfg(test)]
 mod bus01_02_ladders {
     extern crate std;
-    use super::super::gp100_operating_point::{first_point_uv, Point, Rail, FIRST_POINT_KHZ};
+    use super::super::gp100_operating_point::{
+        first_point_uv, window_caps, Point, Rail, FIRST_POINT_KHZ,
+    };
     use super::*;
 
     /// 01:00.0, 02:00.0 and 03:00.0 all build `PlanTop::Stock` (stage 1 at 2379 and stage 2 at
@@ -2453,6 +2455,50 @@ mod bus01_02_ladders {
             current = check(Some(plan.top), high, &current);
             current = check(Some(high), plan.top, &current);
             current = check(Some(plan.top), 0, &current);
+        }
+    }
+
+    /// The 02/03 cards' numbers: stock's first-point voltages, outer limit 843.75 mV,
+    /// plan_top 0/1/2+, and the guard windows the plan computes (825 mV on 02, 812.5 mV on 03
+    /// at stage 2; 756.25 mV at stage 1), with the window bounded by the first-point read-back.
+    #[test]
+    fn bus02_03_plan_top_guard_and_first_point() {
+        for (bus, first, stage2_guard) in [
+            (0x02u8, [706_250, 712_500], [825_000; RAILS]),
+            (0x03, [700_000, 706_250], [812_500; RAILS]),
+        ] {
+            assert_eq!(first_point_uv(0, bus, 0, 0), first);
+            assert_eq!(outer_limit_uv(0, bus, 0, 0), Some(843_750));
+            assert_eq!(plan_top_khz(0, bus, 0, 0), 2_379_000);
+            let stock = plan(0, bus, 0, 0, PlanTop::Stock).expect("stock plan");
+            assert_eq!(
+                (stock.top, stock.high, stock.aim(), stock.outer_uv),
+                (1, Some(2), 2, 843_750)
+            );
+            assert_eq!(stock.rungs[stock.top].clocks[0], 2_379_000);
+            assert_eq!(stock.rungs[2].clocks[0], 2_657_000);
+            assert_eq!(
+                stock.point(stock.aim()).unwrap().rails.map(|r| r.target_uv),
+                stage2_guard
+            );
+            let (duty, code) = plan_window(&stock, first, 160, 0, 0);
+            assert_eq!(window_caps(code, duty, 160), stage2_guard);
+            let one = plan(0, bus, 0, 0, PlanTop::StageOne).expect("stage one");
+            assert_eq!(
+                (one.top, one.high, one.aim(), one.outer_uv),
+                (1, None, 1, 843_750)
+            );
+            assert_eq!(
+                one.point(one.aim()).unwrap().rails.map(|r| r.target_uv),
+                [756_250; RAILS]
+            );
+            let (duty, code) = plan_window(&one, first, 160, 0, 0);
+            assert_eq!(window_caps(code, duty, 160), [756_250; RAILS]);
+            assert_eq!(PlanTop::from_parameter(0), Some(PlanTop::Stock));
+            assert_eq!(PlanTop::from_parameter(1), Some(PlanTop::StageOne));
+            for bad in [2u32, 3, u32::MAX] {
+                assert_eq!(PlanTop::from_parameter(bad), None);
+            }
         }
     }
 }
