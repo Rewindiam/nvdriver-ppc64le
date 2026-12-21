@@ -162,6 +162,11 @@ pub struct VaSpace {
     pub externally_owned: bool,
     /// Channels of the space run with replayable faults enabled.
     pub fault_capable: bool,
+    /// Explicit `GPU_NEW` space created on a pre-GSP native GPU (no GSP-RM, e.g. Pascal
+    /// P100). This emulation allocates no per-space native PDB, so DMA mapping resolves
+    /// through the GPU's native default directory (`pdb == 0`). GSP-RM SplitVAS spaces
+    /// keep this false and still require a registered page directory.
+    pub native_default_root: bool,
 }
 
 impl VaSpace {
@@ -172,6 +177,7 @@ impl VaSpace {
         big_page: BIG_PAGE_64K,
         externally_owned: false,
         fault_capable: false,
+        native_default_root: false,
     };
     /// [`Self::DEVICE_DEFAULT`] on a chip of this format, with the chip's
     /// [`default_big_page`].
@@ -218,6 +224,7 @@ pub fn device_space(
         big_page: default_big,
         externally_owned: false,
         fault_capable: false,
+        native_default_root: false,
     })
 }
 
@@ -312,6 +319,7 @@ pub fn construct(
                 big_page: if big == 0 { default_big } else { big },
                 externally_owned: flags & FLAG_EXTERNALLY_OWNED != 0,
                 fault_capable: flags & FLAG_PAGE_FAULTING != 0,
+                native_default_root: false,
             };
             (space, Constructed::New(space))
         }
