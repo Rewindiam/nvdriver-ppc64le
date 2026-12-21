@@ -2422,6 +2422,14 @@ pub const MAX_DEVICE_INSTANCE: u32 = 0x1f;
 
 const DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS: u32 = 0x4;
 const DEVICE_FLAG_VASPACE_SIZE: u32 = 0x8;
+/// Placement-only flag (OpenGL sets it on its 3D device); stock's `deviceInitClientShare`
+/// turns it into `VASPACE_FLAGS_PTETABLE_PMA_MANAGED` when PMA is initialized and never
+/// changes the space geometry.
+const DEVICE_FLAG_VASPACE_PTABLE_PMA_MANAGED: u32 = 0x1000;
+/// Device flags that only affect page-table placement, not the geometry of the default space.
+const DEVICE_FLAG_PLACEMENT: u32 = DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS
+    | DEVICE_FLAG_VASPACE_SIZE
+    | DEVICE_FLAG_VASPACE_PTABLE_PMA_MANAGED;
 const DEVICE_FLAG_RESTRICT_RANGE: u32 = 0x800;
 const DEVICE_FLAG_2000: u32 = 0x2000;
 const DEVICE_FLAG_4000: u32 = 0x4000;
@@ -5695,8 +5703,10 @@ pub struct Entry {
     pub va_mode: u32,
     /// A device made without VA flags and sizes: its default address space is the plain one.
     pub va_plain: bool,
-    /// The selected default VA space has the geometry of `VaSpace::DEVICE_DEFAULT`.
-    /// Retrying page-table allocations in system memory changes placement only.
+    /// The selected default VA space has a known geometry of the chip default
+    /// (`VaSpace::DEVICE_DEFAULT`-like: 49-bit on Pascal/GV100, 64K big pages). A device
+    /// created with `VASPACE_SIZE` is accepted here too; retrying page-table allocations
+    /// in system memory or requesting ptable-PMA placement changes placement only.
     pub default_va_geometry: bool,
     /// `0x2` (`NV01_CONTEXT_DMA`) byte offset and limit within the backing memory object.
     pub dma_offset: u64,
@@ -9387,14 +9397,16 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
         if handle == 0 {
             // The default space of the device; a device in MULTIPLE_VASPACES mode has none.
             return match self.device {
-                Some(device) if device.va_mode != 2 && device.va_plain => Ok(SpaceInfo {
-                    handle: 0,
-                    // The same space as the index-3 alias names. `kgmmuInstBlkVaLimitGet`
-                    // writes `vaspaceGetVaLimit` of it at 0x208, so on a version 1 chip the
-                    // limit is 40 bits for both selectors.
-                    space: device_default_space(self.gpus, &device),
-                    directory: None,
-                }),
+                Some(device) if device.va_mode != 2 && device.default_va_geometry => {
+                    Ok(SpaceInfo {
+                        handle: 0,
+                        // The same space as the index-3 alias names. `kgmmuInstBlkVaLimitGet`
+                        // writes `vaspaceGetVaLimit` of it at 0x208, so on a version 1 chip the
+                        // limit is 40 bits for both selectors.
+                        space: device_default_space(self.gpus, &device),
+                        directory: None,
+                    })
+                }
                 _ => Err(status::INVALID_STATE),
             };
         }
@@ -9577,7 +9589,34 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
         let no_bounds = va_size == 0 && va_start == 0 && va_limit == 0;
         let va_plain = flags == 0 && no_bounds;
-        let default_geometry = no_bounds && flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0;
+        let default_geometry = no_bounds && flags & !DEVICE_FLAG_PLACEMENT == 0;
+        // Stock `deviceInitClientShare` creates the device's own space with the requested
+        // `vaSpaceSize` (`limit = vaSize - 1`) when VASPACE_SIZE is set; placement flags
+        // (RETRY_PTE_ALLOC_IN_SYS, VASPACE_PTABLE_PMA_MANAGED) do not change its geometry.
+        // Before this, such a device was answered NOT_SUPPORTED by 0x801806, which aborted
+        // libEGL_nvidia's 3D context creation (NV01_DEVICE_0 flags 0x100c, 1 TiB) with
+        // EGL_BAD_ALLOC. Validate the bound now; the exact limit is not kept on the entry
+        // yet (the space is the chip default 49-bit geometry). SHARED_MANAGEMENT/BIG_PAGE
+        // flags stay unsupported.
+        let custom_va_space = if share == object.client
+            && flags & DEVICE_FLAG_VASPACE_SIZE != 0
+            && flags & !DEVICE_FLAG_PLACEMENT == 0
+        {
+            let (format, big_page) = self.gpus.facts(gpu_id).map_or(
+                (
+                    MmuFormat::Ver2,
+                    vaspace::default_big_page(MmuFormat::Ver2, true),
+                ),
+                |facts| (facts.mmu_format(), facts.default_big_page()),
+            );
+            if let Err(st) = vaspace::device_space(format, big_page, va_size) {
+                return st;
+            }
+            true
+        } else {
+            false
+        };
+        let custom_geometry = custom_va_space;
         let (default_space_id, default_pdb, default_va_geometry) =
             if share != 0 && share != object.client {
                 self.classes
@@ -9592,7 +9631,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     .unwrap_or_else(|| (self.classes.alloc_space_id(), None, va_plain))
             } else {
                 // hClientShare == 0 names the GPU's global space, not this device's own space.
-                let known_geometry = va_plain || (share == object.client && default_geometry);
+                let known_geometry =
+                    va_plain || (share == object.client && (default_geometry || custom_geometry));
                 (self.classes.alloc_space_id(), None, known_geometry)
             };
         self.classes.insert(Entry {
@@ -9670,16 +9710,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let Some((format, default_space)) = self
+        let Some(format) = self
             .gpus
-            .facts_mut(device.gpu_id)
+            .facts(device.gpu_id)
             .filter(|facts| facts.boot0 != 0)
-            .map(|facts| (facts.mmu_format(), facts.default_space()))
+            .map(GpuFacts::mmu_format)
         else {
             return status::NOT_SUPPORTED;
         };
-        let default = (device.va_mode != 2 && device.va_plain).then_some(default_space);
-        if get(params, 0) == 3 && device.va_mode != 2 && !device.va_plain {
+        let default_space = self.default_space(&device);
+        let default = (device.va_mode != 2 && device.default_va_geometry).then_some(default_space);
+        if get(params, 0) == 3 && device.va_mode != 2 && !device.default_va_geometry {
             return status::NOT_SUPPORTED;
         }
         let space = match vaspace::construct(
