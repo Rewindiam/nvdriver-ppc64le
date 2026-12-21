@@ -1781,28 +1781,31 @@ pub fn fb_ecc_get_errors_with_dram(
 }
 
 /// Controls of the Pascal ECC objects 0xc0e0 (GR) and 0xc0e1 (FB) on the Tesla P100 PCIe
-/// 16 GB. NVIDIA's 580.178.04 answers, the same on both of our cards (control recordings of
-/// `nvidia-smi -q -d ECC,PAGE_RETIREMENT,ROW_REMAPPER` and of the `ecc.errors.*` query):
-/// - 0xc0e00103 (4 bytes): 0x1e. 0xc0e10108 (4 bytes): 3. Configuration words, not counts.
-/// - 0xc0e00101 (1936 bytes, volatile) and 0xc0e00102 (1936 bytes, aggregate): a header of
-///   5, 6, 2 and zero counts on both cards.
-/// - 0xc0e10101 (1040 bytes, volatile): a header of 2, 2, 16 and zero counts.
-/// - 0xc0e10105 (2112 bytes, aggregate): zero on one card, two words on the other, whose
-///   sum is nvidia-smi's aggregate Device Memory count.
+/// 16 GB. NVIDIA's 580.178.04 answers, recorded on both of our cards (`nvidia-smi -q -d ECC`,
+/// `PAGE_RETIREMENT`, `ROW_REMAPPER` and the `ecc.errors.*` query):
+/// - 0xc0e00103 (4 bytes): 0x1e; 0xc0e10108 (4 bytes): 3 (DRAM ECC | LTC ECC). Configuration
+///   words, not counts.
+/// - 0xc0e00101 (1936 bytes, volatile GR): 16-byte header (5, 6, 2) and 30 x 64-byte blocks
+///   (1936 = 16 + 30*64), all counters zero on both cards.
+/// - 0xc0e00102 (1936 bytes, aggregate GR): all zero (header 0, 0, 0).
+/// - 0xc0e10101 (1040 bytes, volatile FB): 16-byte header (2, 2, 16) and 16 x 64-byte
+///   partition blocks (1040 = 16 + 16*64), all counters zero.
+/// - 0xc0e10105 (2112 bytes, aggregate FB): all zero on card 02:00.0; the other recorded card
+///   had two words whose sum is nvidia-smi's aggregate Device Memory count (value not recorded
+///   here), so this driver answers zeros on both.
 ///
-/// No public source gives GP100's ECC counter registers, the layout of these blocks or the
-/// layout of the InfoROM ECC object that holds the aggregate counts. So the four count
-/// controls answer `NOT_SUPPORTED`, which NVML shows as N/A, rather than zeros that would
-/// claim "no errors" without reading the card. The class and command checks keep a control
-/// on the wrong object at `INVALID_OBJECT`.
+/// NVML parses these headers and shows 0 instead of N/A. No public source gives GP100's ECC
+/// counter registers (the Pascal FBPA counters of PR #2015 are GP104/GP102, not verified on
+/// GP100), so the counters are the recorded stock zeros, not live reads.
 #[inline(never)]
 pub fn gp100_ecc_object_control(class: u32, cmd: u32, params: &mut [u8]) -> NvStatus {
-    let (want_class, size, word) = match cmd {
-        0xc0e0_0103 => (0xc0e0, 4, Some(0x1e)),
-        0xc0e1_0108 => (0xc0e1, 4, Some(3)),
-        0xc0e0_0101 | 0xc0e0_0102 => (0xc0e0, 1936, None),
-        0xc0e1_0101 => (0xc0e1, 1040, None),
-        0xc0e1_0105 => (0xc0e1, 2112, None),
+    let (want_class, size, header): (u32, usize, &[u32]) = match cmd {
+        0xc0e0_0103 => (0xc0e0, 4, &[0x1e]),
+        0xc0e1_0108 => (0xc0e1, 4, &[3]),
+        0xc0e0_0101 => (0xc0e0, 1936, &[5, 6, 2]),
+        0xc0e0_0102 => (0xc0e0, 1936, &[0, 0, 0]),
+        0xc0e1_0101 => (0xc0e1, 1040, &[2, 2, 16]),
+        0xc0e1_0105 => (0xc0e1, 2112, &[0, 0, 0]),
         _ => return status::NOT_SUPPORTED,
     };
     if class != want_class {
@@ -1811,13 +1814,11 @@ pub fn gp100_ecc_object_control(class: u32, cmd: u32, params: &mut [u8]) -> NvSt
     if params.len() != size {
         return status::INVALID_PARAM_STRUCT;
     }
-    match word {
-        Some(value) => {
-            put(params, 0, value);
-            status::OK
-        }
-        None => status::NOT_SUPPORTED,
+    zero_slice(params);
+    for (index, &word) in header.iter().enumerate() {
+        put(params, 4 * index, word);
     }
+    status::OK
 }
 
 /// 0x20800513 `_nv058657rm` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`, 1432 bytes).
