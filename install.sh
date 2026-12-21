@@ -167,6 +167,13 @@ install_volta_forever() {
   if [ "$SKIP_VOLTA_FOREVER" = "1" ] || [ "$INSTALL_VOLTA_FOREVER" = "0" ]; then
     return 0
   fi
+  # volta-forever ships x86_64 binaries only; skip it on other hosts (ppc64le AC922).
+  if [ "$(uname -m)" != "x86_64" ]; then
+    if [ "$INSTALL_VOLTA_FOREVER" = "1" ]; then
+      echo "WARN: volta-forever supports x86_64 only; skipping on $(uname -m)." >&2
+    fi
+    return 0
+  fi
   if [ "$INSTALL_VOLTA_FOREVER" = "auto" ]; then
     if ! has_volta_gpu; then
       return 0
@@ -447,6 +454,7 @@ detect_nv_lib_version() {
   # so coexisting versions resolve to whichever library is actually active.
   for lib in \
     "/usr/lib/x86_64-linux-gnu/$soname" \
+    "/usr/lib/powerpc64le-linux-gnu/$soname" \
     "/usr/lib64/$soname" \
     "/usr/lib/$soname"; do
     [ -e "$lib" ] || continue
@@ -460,6 +468,7 @@ detect_nv_lib_version() {
   done
   for lib in \
     /usr/lib/x86_64-linux-gnu/"${base}".so.*.* \
+    /usr/lib/powerpc64le-linux-gnu/"${base}".so.*.* \
     /usr/lib64/"${base}".so.*.* \
     /usr/lib/"${base}".so.*.*; do
     [ -e "$lib" ] || continue
@@ -480,7 +489,7 @@ check_userspace_version_mismatch() {
   fi
   if [ -n "$cuda_ver" ] && [ -n "$glx_ver" ] && [ "$cuda_ver" != "$glx_ver" ]; then
     echo "WARN: installed NVIDIA userspace libraries disagree: libcuda=$cuda_ver vs libGLX_nvidia=$glx_ver (#1473)." >&2
-    echo "      Align both packages to the same supported version (580/615/620/621) before rebooting." >&2
+    echo "      Align both packages to the same supported version (550/580/615/620/621) before rebooting." >&2
   fi
   if [[ "$MODPROBE_ARGS" =~ driver_version=([^[:space:]]+) ]]; then
     configured_ver="${BASH_REMATCH[1]}"
@@ -488,9 +497,9 @@ check_userspace_version_mismatch() {
   for ver in "$cuda_ver" "$glx_ver"; do
     [ -n "$ver" ] || continue
     major="${ver%%.*}"
-    if [ "$major" != "580" ] && [ "$major" != "615" ] && [ "$major" != "620" ] && [ "$major" != "621" ]; then
+    if [ "$major" != "550" ] && [ "$major" != "580" ] && [ "$major" != "615" ] && [ "$major" != "620" ] && [ "$major" != "621" ]; then
       any_unsupported=1
-      echo "WARN: installed NVIDIA userspace ($ver) is outside supported nvdriver profiles (580/615/620/621, #1473)." >&2
+      echo "WARN: installed NVIDIA userspace ($ver) is outside supported nvdriver profiles (550/580/615/620/621, #1473)." >&2
       echo "      Install matching 580.178.04 / 580.196.07 / 620.x userspace and pin it (e.g. apt-mark hold / pacman IgnorePkg)." >&2
     elif [ -n "$configured_ver" ] && [ "$configured_ver" != "auto" ] && [ "$configured_ver" != "$ver" ]; then
       echo "WARN: installed NVIDIA userspace ($ver) does not match configured driver_version=$configured_ver (#1473)." >&2

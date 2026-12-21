@@ -542,7 +542,12 @@ pub fn driver_version_major_supported(version: &[u8]) -> bool {
     if v.is_empty() || v == b"auto" {
         return true;
     }
-    v == b"580"
+    // 550.x is the last NVIDIA userspace published for ppc64le (550.54.15, AC922);
+    // it negotiates on the R580 ABI path, so a 550 hint or explicit override is
+    // accepted like the other supported majors.
+    v == b"550"
+        || v.starts_with(b"550.")
+        || v == b"580"
         || v.starts_with(b"580.")
         || v == b"615"
         || v.starts_with(b"615.")
@@ -2650,6 +2655,8 @@ pub(crate) mod tests {
         for ok in [
             &b""[..],
             b"auto",
+            b"550",
+            b"550.54.15",
             b"580",
             b"580.178.04",
             b"580.196.07",
