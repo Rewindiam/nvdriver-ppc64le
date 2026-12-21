@@ -17198,6 +17198,127 @@ mod pr10_tests {
         assert_eq!(word(&fb2, 40), 24);
     }
 
+    /// Pre-GSP native GPU (GP100/P100): libEGL_nvidia allocates an internally owned
+    /// GPU_NEW FERMI_VASPACE_A (0x90f1, RETRY_PTE_ALLOC_IN_SYS) and binds 0x70 virtual
+    /// handles to it without a SplitVAS PDB. This emulation has no per-space native PDB,
+    /// so DMA mapping must use the GPU native default directory instead of failing with
+    /// OBJECT_NOT_FOUND; GSP-RM (Turing+) still requires a registered directory.
+    #[test]
+    fn gp100_native_explicit_vaspace_dma_map_uses_default_directory() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1070u32;
+        let mut gpu = v100(0);
+        gpu.card.gpu_id = gpu_id;
+        gpu.card.pci_info.device_id = 0x15f8;
+        let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+        facts.bars = Some(PciBars {
+            bar0: 0xde00_0000,
+            bar0_size: 0x100_0000,
+            bar1: 0x40_0000_0000,
+            bar1_size: 0x3_0000_0000,
+            bar2: 0x43_0000_0000,
+            bar2_size: 0x200_0000,
+        });
+        facts.video = Some(VideoRegion {
+            base: 0x1000_0000,
+            last: 0x1_0fff_ffff,
+        });
+        facts.vram_total_bytes = 0x3_0000_0000;
+        gpu.facts = Some(facts);
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        assert!(!node.gpus.facts(gpu_id).unwrap().uses_gsp_rm());
+
+        let who = caller(11, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+
+        // Screen device like libEGL_nvidia: own share, RETRY_PTE_ALLOC_IN_SYS (0x4), vaMode 0.
+        let mut dev_p = device_block(cl);
+        dev_p[16..20].copy_from_slice(&0x4u32.to_le_bytes());
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+
+        // Internal GPU_NEW FERMI_VASPACE_A: flags RETRY_PTE_ALLOC_IN_SYS (0x2), 49-bit space.
+        let mut vas_p = [0u8; 56];
+        vas_p[4..8].copy_from_slice(&0x2u32.to_le_bytes());
+        vas_p[8..16].copy_from_slice(&0x0001_ffff_fff0_0000u64.to_le_bytes());
+        vas_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+        let vas = 0x9001u32;
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, vas, 0x90f1, &mut vas_p),
+            0
+        );
+        assert!(node
+            .classes
+            .space(cl, vas)
+            .is_some_and(|space| space.native_default_root));
+        assert_eq!(
+            node.classes
+                .resolve_space_page_dir_checked_with_gpu(cl, vas, dev, 0),
+            Ok(None)
+        );
+
+        // NV01_MEMORY_VIRTUAL (0x70) bound to that explicit space (hVASpace at +16).
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        dyn_p[16..20].copy_from_slice(&vas.to_le_bytes());
+        let dma = 0x7001u32;
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, dma, 0x70, &mut dyn_p),
+            0
+        );
+
+        // 64 KiB VRAM object mapped with NV_ESC_RM_MAP_MEMORY_DMA (0x57).
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid_p[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        let mem = 0x4001u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                mem,
+                memory::CLASS_VIDEO,
+                &mut vid_p
+            ),
+            0
+        );
+
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        map_top[8..12].copy_from_slice(&dma.to_le_bytes());
+        map_top[12..16].copy_from_slice(&mem.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+        let mapped_va = u64::from_le_bytes(map_top[0x30..0x38].try_into().unwrap());
+        assert!(mapped_va >= 0x1_2000_0000);
+        assert_eq!(eng.vram_maps.len(), 1);
+        assert_eq!(
+            eng.vram_maps[0].1, 0,
+            "native explicit space must map through the native default PDB"
+        );
+    }
+
     #[test]
     fn split_vas_pdb_dma_map_unmap_pending_cleanup_and_async_scrub() {
         let mut node = Box::new(Node::new());

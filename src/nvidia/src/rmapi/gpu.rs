@@ -8070,6 +8070,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Returns `Err(status::OBJECT_NOT_FOUND)` if `va_space_handle != 0` names an explicit VA space
     /// (not `Constructed::DeviceDefault`) with no recorded page directory, so callers never fall
     /// back to the device default space (`space_pdb == 0`) for an explicit VA space.
+    /// Pre-GSP native GPUs (no GSP-RM, e.g. Pascal P100) are the exception: an internally owned
+    /// `Constructed::New` space has no per-space PDB in this emulation and resolves through the
+    /// GPU native default directory (`Ok(None)`, like `hVASpace == 0`).
     pub fn resolve_space_page_dir_checked_with_gpu(
         &self,
         client: u32,
@@ -8107,8 +8110,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         return Err(status::INVALID_ARGUMENT);
                     }
                 }
-                Some((_, Constructed::New(_))) => {
-                    return Err(status::OBJECT_NOT_FOUND);
+                Some((_, Constructed::New(space))) => {
+                    // Pre-GSP bare-metal RM manages one native page directory per GPU
+                    // (`LiveEngine::ensure_rm_default_pdb`). libEGL_nvidia allocates an
+                    // internally owned GPU_NEW FERMI_VASPACE_A (0x90f1) and binds 0x70/0x50a0
+                    // handles to it without a SplitVAS PDB; `Bound::va_space` marks it
+                    // `native_default_root` so it maps through that root. GSP-RM (Turing+)
+                    // spaces keep the flag false and still require a registered directory.
+                    if !space.native_default_root {
+                        return Err(status::OBJECT_NOT_FOUND);
+                    }
                 }
                 None => return Err(status::OBJECT_NOT_FOUND),
             }
@@ -9710,11 +9721,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let Some(format) = self
+        let Some((format, native_gpu)) = self
             .gpus
             .facts(device.gpu_id)
             .filter(|facts| facts.boot0 != 0)
-            .map(GpuFacts::mmu_format)
+            .map(|facts| (facts.mmu_format(), !facts.uses_gsp_rm()))
         else {
             return status::NOT_SUPPORTED;
         };
@@ -9732,6 +9743,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         ) {
             Ok(space) => space,
             Err(status) => return status,
+        };
+        let space = match space {
+            Constructed::New(mut s) => {
+                s.native_default_root = native_gpu && !s.externally_owned;
+                Constructed::New(s)
+            }
+            Constructed::DeviceDefault(s) => Constructed::DeviceDefault(s),
         };
         let space_id = if matches!(space, Constructed::DeviceDefault(_)) {
             device.default_space_id
