@@ -375,7 +375,7 @@ fn kernel_defaults_match_the_plan_settings() {
     assert_eq!(owner.matches("means 4, 15, 1, 1").count(), 4);
     for line in [
         "static unsigned int gp100_pmu_plan_top;",
-        "static unsigned int gp100_pmu_ladder;",
+        "static unsigned int gp100_pmu_ladder = 1;",
         "static unsigned int gp100_pmu_point;",
         "static unsigned int gp100_pmu_margin;",
         "static unsigned int gp100_pmu_ctrl;",
