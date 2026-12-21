@@ -10836,7 +10836,7 @@ int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 
     struct pci_dev *pdev = NULL;
     struct dma_buf *dmabuf = NULL;
     struct file *rm_file;
-    bool admin = capable(CAP_SYS_ADMIN);
+    bool admin;
     u64 owner, control_owner = 0;
     u32 st;
     int fd;
@@ -10847,6 +10847,7 @@ int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 
     rm_file = fget(rm_fd);
     if (!rm_file)
         return -EBADF;
+    admin = file_ns_capable(rm_file, &init_user_ns, CAP_SYS_ADMIN);
     if (rm_file->f_op != &nv_rs_rmapi_operations && !nv_rs_is_gpu_file(rm_file)) {
         fput(rm_file);
         return -EINVAL;
@@ -10899,7 +10900,7 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
     u32 status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
     u32 gpu_id = 0, i;
     u64 client_owner = 0, control_owner = 0;
-    bool admin = capable(CAP_SYS_ADMIN);
+    bool admin = file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN);
 
     if (size != NV_RS_DMABUF_EXPORT_IOCTL_SIZE)
         return -EINVAL;
@@ -11225,7 +11226,11 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     size_t length = 0, nested_len = 0;
     u32 write_count = 0, index, build_major = 0;
     bool reply_copied = true;
-    bool admin = capable(CAP_SYS_ADMIN), control_node = context->gpu < 0;
+    /* Privilege is the opener's (file->f_cred), not the caller's current credentials:
+     * nvidia-persistenced opens the RM files as root, drops to its service user and then
+     * issues 0x800287 (PRIVILEGED) over those descriptors, as on the stock RM client. */
+    bool admin = file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN),
+         control_node = context->gpu < 0;
     bool owner_resolved = false;
     struct nv_rs_rmapi_access access = { 0 };
     struct nv_rs_dmabuf_pending dmabuf_pending = { 0 };

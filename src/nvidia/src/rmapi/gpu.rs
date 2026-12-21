@@ -13424,9 +13424,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 params,
             ),
             CMD_INFOROM_BBX_GET_FLUSH_INFO => NvStatus(0x55),
-            // Tesla P100 PCIe: the controls of the 0xc0e0 / 0xc0e1 ECC objects. Only the
-            // two configuration words are answered; the count blocks are refused (N/A), see
-            // `nvml_ctrl::gp100_ecc_object_control`.
+            // Tesla P100 PCIe: the controls of the 0xc0e0 / 0xc0e1 ECC objects. Configuration
+            // words and the four count blocks with stock 580.178.04 headers and zero counters
+            // (no live GP100 ECC counter source), see `nvml_ctrl::gp100_ecc_object_control`.
             ctrl_ext10::CMD_CLS_C0E0_0101
             | ctrl_ext10::CMD_CLS_C0E0_0102
             | ctrl_ext10::CMD_CLS_C0E0_0103

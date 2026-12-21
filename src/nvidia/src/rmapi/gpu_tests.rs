@@ -12412,12 +12412,87 @@ fn gp100_newly_listed_subdevice_classes_fail_cleanly() {
     }
 }
 
+/// `0x800287` (`CMD_GPU_MODIFY_SW_STATE_PERSISTENCE`) is PRIVILEGED in the stock table
+/// (`m(0xe0ac20, 0x800287, 0x5, 0, 4, 22214)`), while `0x800288` is NON_PRIVILEGED (`flags 0x9`):
+/// a non-admin caller can read the mode but cannot change it, and an admin caller changes it.
+/// The OS adapter passes the opener's file credentials as `admin`, so an RM file opened by
+/// root (e.g. nvidia-persistenced before it drops to its service user) keeps this right.
+#[test]
+fn persistence_modify_is_privileged_and_query_is_not() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let admin = caller(0, true, 1);
+    let mut user = admin;
+    user.admin = false;
+    let client = root(&mut node, &admin);
+    let block = device_block(client);
+    let (res, device) = alloc(&mut node, &admin, client, CLASS_DEVICE, &block);
+    assert_eq!(res, 0);
+    let dev_ctrl = |node: &mut Node, who: Caller, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&device.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+    let mut persist = std::vec![0u8; 4];
+    assert_eq!(
+        dev_ctrl(
+            &mut node,
+            user,
+            CMD_GPU_QUERY_SW_STATE_PERSISTENCE,
+            &mut persist
+        ),
+        0
+    );
+    assert_eq!(word(&persist, 0), 1); // disabled by default
+    assert_eq!(
+        dev_ctrl(
+            &mut node,
+            user,
+            CMD_GPU_MODIFY_SW_STATE_PERSISTENCE,
+            &mut persist
+        ),
+        status::INSUFFICIENT_PERMISSIONS.0
+    );
+    persist[0..4].copy_from_slice(&0u32.to_le_bytes()); // request enable (0)
+    assert_eq!(
+        dev_ctrl(
+            &mut node,
+            admin,
+            CMD_GPU_MODIFY_SW_STATE_PERSISTENCE,
+            &mut persist
+        ),
+        0
+    );
+    assert_eq!(
+        dev_ctrl(
+            &mut node,
+            user,
+            CMD_GPU_QUERY_SW_STATE_PERSISTENCE,
+            &mut persist
+        ),
+        0
+    );
+    assert_eq!(word(&persist, 0), 0); // enabled
+}
+
 /// The ECC objects 0xc0e0 / 0xc0e1 on the Tesla P100 PCIe 16 GB, against NVIDIA's
 /// 580.178.04 recordings of `nvidia-smi -q -d ECC` and the `ecc.errors.*` query on both
-/// cards: the two configuration words as NVIDIA answers them, and the four count blocks
-/// refused (N/A), because no public source says how to read the counts from the card.
+/// cards: the two configuration words as NVIDIA answers them, and the four count blocks with
+/// the stock headers and zero counters (NVML shows 0, not N/A).
 #[test]
-fn gp100_ecc_objects_answer_configuration_and_refuse_counts() {
+fn gp100_ecc_objects_answer_configuration_and_zero_count_blocks() {
     let mut p100 = Gp100Subdevice::new();
     let (rc, gr) = alloc(&mut p100.node, &p100.who, p100.subdevice, 0xc0e0, &[]);
     assert_eq!(rc, 0);
@@ -12435,17 +12510,38 @@ fn gp100_ecc_objects_answer_configuration_and_refuse_counts() {
         (fb, 0xc0e1_0101, 1040, [2, 2, 16]),
         (fb, 0xc0e1_0105, 2112, [0, 0, 0]),
     ] {
-        let mut block = std::vec![0u8; size];
-        for (i, value) in header.iter().enumerate() {
-            block[4 * i..4 * i + 4].copy_from_slice(&value.to_le_bytes());
-        }
+        let mut block = std::vec![0xa5u8; size];
         assert_eq!(
             p100.control_on(handle, cmd, &mut block),
-            status::NOT_SUPPORTED.0,
+            status::OK.0,
             "{cmd:#x}"
         );
+        for (i, value) in header.iter().enumerate() {
+            assert_eq!(word(&block, 4 * i), *value, "{cmd:#x} header word {i}");
+        }
+        let header_bytes = if header.iter().any(|&w| w != 0) {
+            12
+        } else {
+            0
+        };
+        assert!(
+            block[header_bytes..].iter().all(|&b| b == 0),
+            "{cmd:#x}: counters must be zero"
+        );
     }
-    // A GR control sent to the FB object is not answered from the other object.
+    // A wrong block size is refused; a GR control sent to the FB object is not answered from
+    // the other object.
+    let mut short = std::vec![0u8; 1928];
+    // The RM control table rejects a wrong parameter length with INVALID_ARGUMENT before
+    // the handler; the handler itself also guards the length with INVALID_PARAM_STRUCT.
+    assert_eq!(
+        p100.control_on(gr, 0xc0e0_0101, &mut short),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::gp100_ecc_object_control(0xc0e0, 0xc0e0_0101, &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
     let mut cfg = std::vec![0u8; 4];
     assert_ne!(p100.control_on(fb, 0xc0e0_0103, &mut cfg), 0);
     assert_eq!(word(&cfg, 0), 0);
