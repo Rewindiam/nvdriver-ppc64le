@@ -103,9 +103,21 @@ fn prom_window_reader_gives_the_same_layout() {
     };
     assert_eq!(parse_layout_from_prom(word), Ok(p100_layout()));
     // A dead word (the GPU is gone) is unreadable, not silently zero.
-    let dead = |off: u32| -> Option<u32> { if off < 0x100 { Some(0xbadf_1201) } else { word(off) } };
+    let dead = |off: u32| -> Option<u32> {
+        if off < 0x100 {
+            Some(0xbadf_1201)
+        } else {
+            word(off)
+        }
+    };
     assert_eq!(parse_layout_from_prom(dead), Err(Refusal::Unreadable));
-    let past_window = |off: u32| -> Option<u32> { if off >= 0x10_0000 { None } else { word(off) } };
+    let past_window = |off: u32| -> Option<u32> {
+        if off >= 0x10_0000 {
+            None
+        } else {
+            word(off)
+        }
+    };
     assert_eq!(parse_layout_from_prom(past_window), Ok(p100_layout()));
 }
 
