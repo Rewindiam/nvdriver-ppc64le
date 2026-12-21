@@ -2855,6 +2855,26 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if result == status::OK && slot.is_none() {
             result = status::NO_MEMORY;
         }
+        self.commit_registered_channel(backend, token, &rm, &info, gpu, slot, base, length, result)
+    }
+
+    /// Commit a validated `UVM_REGISTER_CHANNEL`. Out of line so the channel and
+    /// per-resource range state do not share `register_channel`'s stack frame:
+    /// on ppc64le the saved-register area pushes the combined frame past 1 KiB.
+    #[inline(never)]
+    fn commit_registered_channel(
+        &mut self,
+        backend: &mut impl Backend,
+        token: u64,
+        rm: &RmUserObject,
+        info: &ChannelInfo,
+        gpu: GpuProperties,
+        slot: Option<usize>,
+        base: u64,
+        length: u64,
+        mut result: NvStatus,
+    ) -> Result<NvStatus, Unavailable> {
+        let count = info.resource_count;
         let mut channel = Channel {
             gpu: gpu.id,
             client: rm.client,
@@ -2877,7 +2897,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if result != status::OK {
                     break;
                 }
-                match self.channel_range(gpu.id, &info, resource, base, end) {
+                match self.channel_range(gpu.id, info, resource, base, end) {
                     Ok((start, new)) => {
                         channel.ranges[index] = start;
                         created[index] = new;
@@ -2891,8 +2911,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             result = Self::map_and_bind_channel(
                 backend,
                 token,
-                &rm,
-                &info,
+                rm,
+                info,
                 &channel.ranges[..count],
                 &created[..count],
                 &mut added,

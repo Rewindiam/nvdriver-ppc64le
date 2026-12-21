@@ -26,8 +26,25 @@ endif
 NM ?= $(call nv_rs_llvm_tool,llvm-nm,nm)
 OBJCOPY ?= $(call nv_rs_llvm_tool,llvm-objcopy,objcopy)
 else
+# Cross builds (e.g. ppc64le on an arm64 host): Kbuild gets CROSS_COMPILE, and the
+# binutils used to archive/link the Rust object must come from the same toolchain.
+ifneq ($(strip $(CROSS_COMPILE)),)
+ifneq ($(origin LD),command line)
+LD := $(CROSS_COMPILE)ld
+endif
+ifneq ($(origin AR),command line)
+AR := $(CROSS_COMPILE)ar
+endif
+ifneq ($(origin NM),command line)
+NM := $(CROSS_COMPILE)nm
+endif
+ifneq ($(origin OBJCOPY),command line)
+OBJCOPY := $(CROSS_COMPILE)objcopy
+endif
+else
 NM ?= nm
 OBJCOPY ?= objcopy
+endif
 endif
 # Honor the active toolchain on PATH and retain the rustup fallback.
 CARGO ?= $(or $(shell command -v cargo),$(wildcard $(HOME)/.cargo/bin/cargo),cargo)
@@ -35,7 +52,26 @@ CARGO ?= $(or $(shell command -v cargo),$(wildcard $(HOME)/.cargo/bin/cargo),car
 # falling back to ~/.cargo/bin/rustc or PATH rustc. Override with RUSTC=... as before.
 RUSTC ?= $(or $(shell cd $(call nv_rs_shell_quote,$(ROOT)) && PATH="$(HOME)/.cargo/bin:$$PATH" rustup which rustc 2>/dev/null),$(wildcard $(HOME)/.cargo/bin/rustc),$(shell command -v rustc))
 NV_RS_ARCH ?= $(if $(ARCH),$(ARCH),$(shell uname -m))
-ifneq ($(filter arm64 aarch64,$(NV_RS_ARCH)),)
+NV_RS_KERNEL_SYSROOT_READY :=
+NV_RS_KERNEL_MAKE_ARGS :=
+ifneq ($(filter powerpc powerpc64le ppc64le ppc64,$(NV_RS_ARCH)),)
+# POWER9 / ppc64le (IBM AC922): ELFv2 little-endian. Kernel modules are built with
+# -mcmodel=large -msoft-float -mno-altivec -mno-vsx (arch/powerpc/Makefile).
+# rustc 1.100.0 has no bare-metal ppc64le target, so core/compiler_builtins are
+# built from rust-src into a private sysroot (see below).
+RUST_KERNEL_TARGET := powerpc64le-unknown-linux-gnu
+RUST_KERNEL_FLAGS := --edition=2024 --crate-type=lib --target=$(RUST_KERNEL_TARGET) \
+    --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
+    -C code-model=large -C target-feature=-altivec,-vsx,-power8-vector \
+    -C force-frame-pointers=yes -C overflow-checks=yes -C debuginfo=1 \
+    -Cllvm-args=--max-store-memcpy=4096 -Cllvm-args=--max-store-memset=4096 \
+    -Cllvm-args=--max-store-memmove=32 -Cllvm-args=--disable-memcpy-idiom \
+    -Cllvm-args=--disable-memmove-idiom
+NV_RS_KERNEL_MAKE_ARGS := ARCH=powerpc
+ifneq ($(strip $(CROSS_COMPILE)),)
+NV_RS_KERNEL_MAKE_ARGS += CROSS_COMPILE=$(CROSS_COMPILE)
+endif
+else ifneq ($(filter arm64 aarch64,$(NV_RS_ARCH)),)
 RUST_KERNEL_TARGET := aarch64-unknown-none
 # ARM64 kernel target (RK3588 / Ampere Altra / Apple Silicon Linux): no NEON/FP in kernel mode.
 RUST_KERNEL_FLAGS := --edition=2024 --crate-type=lib --target=$(RUST_KERNEL_TARGET) \
@@ -178,6 +214,33 @@ $(error Cannot compute RUST_BINUTILS_KEY)
 endif
 RUST_KERNEL_RLIB_DIR := $(ROOT)/target/kernel-rlib/$(RUST_CONFIG_KEY)
 NV_RS_PRIOR_DEFAULT_GOAL := $(.DEFAULT_GOAL)
+NV_RS_PPC_SYSROOT_READY :=
+ifeq ($(RUST_KERNEL_TARGET),powerpc64le-unknown-linux-gnu)
+# Same private-sysroot scheme as the ARM64 shadow-call-stack path: build core and
+# compiler_builtins with the kernel flags (soft-float, no Altivec/VSX, large code
+# model) so no host-toolchain vector/FP code enters the module.
+NV_RS_PPC_SYSROOT := $(RUST_KERNEL_RLIB_DIR)/sysroot-ppc64le
+NV_RS_PPC_STD_FLAGS := $(filter-out --edition=% --crate-type=% --target=% --emit=%,$(RUST_KERNEL_FLAGS)) -Cembed-bitcode=yes
+RUST_KERNEL_FLAGS += --sysroot=$(NV_RS_PPC_SYSROOT)
+NV_RS_PPC_SYSROOT_READY := $(NV_RS_PPC_SYSROOT)/.ready
+NV_RS_KERNEL_SYSROOT_READY := $(NV_RS_PPC_SYSROOT_READY)
+$(NV_RS_PPC_SYSROOT_READY): $(ROOT)/utils.mk $(ROOT)/rust-toolchain.toml $(ROOT)/Cargo.lock
+	@set -eu; cd "$(ROOT)"; mkdir -p "$(RUST_KERNEL_RLIB_DIR)"; \
+	tmp=$$(mktemp -d "$(RUST_KERNEL_RLIB_DIR)/std.XXXXXXXX"); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	unset CARGO_ENCODED_RUSTFLAGS; \
+	RUSTC_BOOTSTRAP=1 RUSTC="$(RUSTC)" CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1024 \
+	RUSTFLAGS="$(NV_RS_PPC_STD_FLAGS)" \
+	"$(CARGO)" -Zbuild-std=core build --locked --release -p nv-rs-abi \
+	    --target $(RUST_KERNEL_TARGET) --target-dir "$$tmp/build"; \
+	lib="$(NV_RS_PPC_SYSROOT)/lib/rustlib/$(RUST_KERNEL_TARGET)/lib"; \
+	mkdir -p "$$lib"; \
+	for name in core compiler_builtins; do \
+	    find "$$tmp/build" -name "lib$$name-*.rlib" -type f -exec cp {} "$$tmp/" \;; \
+	    set -- "$$tmp"/lib$$name-*.rlib; test "$$#" = 1; \
+	    mv -f "$$1" "$$lib/lib$$name.rlib"; \
+	done; touch "$@"
+endif
 NV_RS_ARM_SYSROOT_READY :=
 ifeq ($(RUST_KERNEL_TARGET)-$(NV_RS_KERNEL_SCS),aarch64-unknown-none-1)
 # The distributed core may use x18 even if every local crate reserves it.
@@ -189,6 +252,7 @@ RUST_KERNEL_FLAGS += --sysroot=$(NV_RS_ARM_SYSROOT)
 # Enough codegen units keep the weak C builtins in separable archive members
 # for prepare_kernel_archive.py. Never change rustup's installed libraries.
 NV_RS_ARM_SYSROOT_READY := $(NV_RS_ARM_SYSROOT)/.ready
+NV_RS_KERNEL_SYSROOT_READY := $(NV_RS_ARM_SYSROOT_READY)
 $(NV_RS_ARM_SYSROOT_READY): $(ROOT)/utils.mk $(ROOT)/rust-toolchain.toml $(ROOT)/Cargo.lock
 	@set -eu; cd "$(ROOT)"; mkdir -p "$(RUST_KERNEL_RLIB_DIR)"; \
 	tmp=$$(mktemp -d "$(RUST_KERNEL_RLIB_DIR)/std.XXXXXXXX"); \

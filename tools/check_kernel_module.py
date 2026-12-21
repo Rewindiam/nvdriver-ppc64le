@@ -4,6 +4,13 @@ import hashlib,json,os,re,shutil,struct,subprocess,sys
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 args=sys.argv[1:];pos=[a for a in args if a!='--object-only'];obj=Path(pos[0]) if pos else root/'kernel-open/nvidia/nv-rust.o_binary';module=Path(pos[1]) if len(pos)>1 else root/'kernel-open/nvidia_rs.ko';object_only='--object-only' in args;committed_run=not args
+# Cross builds (ARCH=powerpc on an arm64/x86_64 host) pass CROSS_COMPILE so the
+# binutils below parse the target ELF; native builds leave it empty.
+TOOL_PREFIX=os.environ.get('CROSS_COMPILE','')
+def tool(name):return TOOL_PREFIX+name
+# Relocation types the PowerPC64 module loader applies to a module. Anything else
+# (GOT/PLT/TLS, etc.) is refused, as the x86 gate refuses GOT relocations.
+PPC64_ALLOWED_RELOCS={'R_PPC64_ADDR32','R_PPC64_ADDR64','R_PPC64_REL14','R_PPC64_REL24','R_PPC64_REL32','R_PPC64_REL64','R_PPC64_UADDR32','R_PPC64_UADDR64','R_PPC64_TOC16','R_PPC64_TOC16_HA','R_PPC64_TOC16_HI','R_PPC64_TOC16_LO','R_PPC64_TOC16_DS','R_PPC64_TOC16_LO_DS','R_PPC64_ENTRY'}
 # Binutils headings are parsed below; keep their output independent of the user locale.
 def run(*args):
  if args[0]=='modinfo':
@@ -44,12 +51,12 @@ for i,s in enumerate(shlist):
  if s[1] in (RELA,REL):
   ent=s[9] or (24 if s[1]==RELA else 16);body=blob(i)
   for k in range(s[5]//ent):r=body[k*ent:k*ent+ent];off,info=struct.unpack('<QQ',r[:16]);elf_relocs.append((s[7],info>>32,off,struct.unpack('<q',r[16:24])[0] if s[1]==RELA else 0))
-assembly=run('objdump','-dr',str(obj));reloc_text=run('readelf','-rW',str(module)) if not object_only and module.exists() else '';undefined=run('nm','-u',str(module)) if not object_only and module.exists() else '';frames={};fn='';first_instr={};instr_at={};ambiguous=set();unattributable=set();duplicate_names=set();name_map={}
+assembly=run(tool('objdump'),'-dr',str(obj));reloc_text=run(tool('readelf'),'-rW',str(module)) if not object_only and module.exists() else '';undefined=run(tool('nm'),'-u',str(module)) if not object_only and module.exists() else '';frames={};fn='';first_instr={};instr_at={};ambiguous=set();unattributable=set();duplicate_names=set();name_map={};ppc_reloc_types=set(re.findall(r'R_PPC64_[A-Z0-9_]+',reloc_text))
 for i,(n,f,inf) in enumerate(sections):
  name_map.setdefault(n,[]).append(i)
 for n,c in name_map.items():
  if len(c)>1:duplicate_names.add(n);unattributable.update(c)
-cur=None;entry=False;machine=run('readelf','-h',str(obj));x86_64='X86-64' in machine;aarch64='AArch64' in machine;naked_ret_fns=set();unhardened_sls_ret=set();prev_was_ret=False;has_arm64_neon_fp=False
+cur=None;entry=False;machine=run(tool('readelf'),'-h',str(obj));x86_64='X86-64' in machine;aarch64='AArch64' in machine;ppc64le='PowerPC' in machine or 'PPC64' in machine;naked_ret_fns=set();unhardened_sls_ret=set();prev_was_ret=False;has_arm64_neon_fp=False;ppc_dynamic_stack=False;has_ppc_vector_fp=False
 _re_sec=re.compile(r'^Disassembly of section (\S+):')
 _re_fn=re.compile(r'^([0-9a-f]+) <(.+)>:$')
 _re_ins=re.compile(r'^\s+([0-9a-f]+):\t')
@@ -65,6 +72,14 @@ _re_a64_sub=re.compile(r'\bsub\s+sp,\s*sp,\s*#0x([0-9a-f]+)')
 _re_scs_access=re.compile(r'(?:str\s+(?:x30|lr),\s*\[x18\],\s*#(?:8|0x8)|ldr\s+(?:x30|lr),\s*\[x18,\s*#-(?:8|0x8)\]!)')
 _re_scs_reg=re.compile(r'\b[xw]18\b')
 unexpected_scs_use=False
+# PowerPC64: objdump prints four raw byte pairs before the mnemonic. Stack frames
+# are allocated with stdu r1,-N(r1); a frame larger than the limit or any dynamic
+# r1 adjustment (non-immediate, subf/add reg, stdux) is refused below.
+_re_ppc_ins=re.compile(r'^\s+([0-9a-f]+):\s+(?:[0-9a-f]{2} ){4}\s*(\S.*)$')
+_re_ppc_stdu=re.compile(r'^stdu\s+r1,-(0x[0-9a-f]+|\d+)\(r1\)')
+_re_ppc_r1_dyn=re.compile(r'^(?:subf\w*|add)\s+r1,|^addi\s+r1,r1,-|^stdux\s+r1,|^stdu\s+r1,(?!-)|^mr\s+r1,')
+_re_ppc_vec_mn=re.compile(r'^(?:v[a-z0-9]*|xx[a-z0-9]*|xv[a-z0-9]*|mtvsr\w*|mfvsr\w*|lvx\w*|stvx\w*|lxv\w*|stxv\w*|lxsd|lxsi|lxssp\w*|stxsd|stxsi|stxssp\w*|lfs\w*|lfd\w*|stfs\w*|stfd\w*|f[a-z0-9]+)$')
+_re_ppc_vec_reg=re.compile(r'\b(?:v|vs|vr|xv|f)\d+\b')
 for line in assembly.splitlines():
  if not line:continue
  if line.startswith('Disassembly of section '):
@@ -93,6 +108,17 @@ for line in assembly.splitlines():
   if prev_was_ret and instr!='int3':unhardened_sls_ret.add(fn)
   prev_was_ret=instr in ('ret','retq')
   if prev_was_ret:naked_ret_fns.add(fn)
+ if ppc64le:
+  mp=_re_ppc_ins.match(line)
+  if mp:
+   addr=int(mp[1],16);ins=mp[2].strip();mn=ins.split(None,1)[0] if ins else ''
+   if cur is not None:instr_at[(cur,addr)]=mn
+   if entry:first_instr[fn]=mn;entry=False
+   ms=_re_ppc_stdu.match(ins)
+   if ms:frames[fn]=frames.get(fn,0)+int(ms[1],0)
+   elif _re_ppc_r1_dyn.match(ins):ppc_dynamic_stack=True
+   rest=ins[len(mn):]
+   if _re_ppc_vec_mn.match(mn) or (not mn.startswith('b') and _re_ppc_vec_reg.search(rest)):has_ppc_vector_fp=True
  if aarch64:
   ma=_re_a64_ins.match(line)
   if ma:
@@ -153,8 +179,8 @@ rethunk_enforced=x86_64 and (os.environ.get('NV_RS_KERNEL_RETHUNK')=='1' or (com
 retpoline_enforced=x86_64 and (os.environ.get('NV_RS_KERNEL_RETPOLINE')=='1' or (committed_run and os.environ.get('NV_RS_KERNEL_RETPOLINE')!='0' and ('CONFIG_MITIGATION_RETPOLINE=y' in kcfg_txt or 'CONFIG_RETPOLINE=y' in kcfg_txt)))
 sls_enforced=x86_64 and (os.environ.get('NV_RS_KERNEL_SLS')=='1' or (committed_run and os.environ.get('NV_RS_KERNEL_SLS')!='0' and ('CONFIG_MITIGATION_SLS=y' in kcfg_txt or 'CONFIG_SLS=y' in kcfg_txt)))
 scs_enforced=aarch64 and (os.environ.get('NV_RS_KERNEL_SCS')=='1' or (committed_run and os.environ.get('NV_RS_KERNEL_SCS')!='0' and 'CONFIG_SHADOW_CALL_STACK=y' in kcfg_txt))
-checks={'data_relocation_targets_resolve_to_instructions':True if not ibt_enforced else not unresolved and not ambiguous_targets,'module_present':object_only or module.exists(),'no_SIMD_x87_registers':not re.search(r'%(?:[xyz]mm\d+|mm\d+|st(?:\(|\b))',assembly),'no_ARM64_NEON_FP':not has_arm64_neon_fp,'no_ARM64_x18_clobber_under_scs':not scs_enforced or not unexpected_scs_use,'no_naked_ret_under_rethunk':True if not rethunk_enforced else not naked_ret_fns,'no_bare_indirect_branch_under_retpoline':True if not retpoline_enforced else not re.search(r'\t(?:callq?|jmpq?)\s+\*%r',assembly),'no_unhardened_sls_return':True if not sls_enforced else not unhardened_sls_ret,'no_Rust_object_calls_to_memcpy_memset_memmove':not rust_forbidden_calls,'no_Rust_unwind_sections':not any('eh_frame' in n or 'gcc_except_table' in n for n,_,_ in sections),'bounded_fixed_function_stack':max(frames.values(),default=0)<=1024,'no_dynamic_RSP_subtraction':not re.search(r'\bsub\s+%[^,]+,%rsp',assembly),'no_RSP_redzone_reference':not re.search(r'-0x[\da-f]+\(%rsp\)',assembly),'endbr64_at_data_relocation_targets':True if not ibt_enforced else all(i=='endbr64' and a==0 for _,a,i in data_relocs),'protocol_exports_present':all('nv_rs_'+s in export_names for s in ['protocol_version','gpu_capabilities','event_selftest','gpu_prepare_owned','gpu_set_probe_identity','gpu_registry_publish','gpu_registry_retire','sysmem_prepare','sysmem_close'])}|({'no_unresolved_private_or_Rust_runtime_symbols':not re.search(r'\b(?:nv_rs_|_RNv|_ZN|__rust_|rust_eh_personality)',undefined),'no_unsupported_GOT_relocations':'GOT'not in reloc_text,'distinct_diagnostic_module_name':run('modinfo','-F','name',str(module)).strip()=='nvidia_rs','no_PCI_aliases':not run('modinfo','-F','alias',str(module)).strip()} if not object_only and module.exists() else {})
-report={'passed':all(checks.values()),'checks':checks,'largest_conservative_function_stack_bytes':max(frames.values(),default=0),'ibt_gate_enforced':ibt_enforced,'functions_without_endbr':sum(1 for v in first_instr.values() if v!='endbr64'),'endbr64_at_every_function_entry_informational':bool(first_instr) and all(v=='endbr64' for v in first_instr.values()),'data_relocations_to_code':len(data_relocs),'data_relocation_targets_without_endbr':sum(1 for _,a,i in data_relocs if i!='endbr64'),'data_relocations_with_nonzero_addend':sum(1 for _,a,_ in data_relocs if a!=0),'unresolved_data_relocation_targets_in_code_sections':len(unresolved),'ambiguous_truncated_names':len(ambiguous),'unattributable_duplicate_names':len(duplicate_names),'elf_machine':re.search(r'Machine:\s+(.*)',machine).group(1).strip(),'object_sha256':hashlib.sha256(obj.read_bytes()).hexdigest(),'module_sha256':hashlib.sha256(module.read_bytes()).hexdigest() if module.exists() else None,'undefined_kernel_symbols':undefined.splitlines(),'rust_object_calls_to_memcpy_memset_memmove':rust_forbidden_calls,'module_checks_run':not object_only and module.exists(),'scope':'Static codegen/export checks for the current diagnostic module only. Per-function stack accounting is not a full call-chain proof; this does not prove GPU initialization, CUDA, hardware ownership or parity.'}
+checks={'data_relocation_targets_resolve_to_instructions':True if not ibt_enforced else not unresolved and not ambiguous_targets,'module_present':object_only or module.exists(),'no_SIMD_x87_registers':not re.search(r'%(?:[xyz]mm\d+|mm\d+|st(?:\(|\b))',assembly),'no_ARM64_NEON_FP':not has_arm64_neon_fp,'no_ARM64_x18_clobber_under_scs':not scs_enforced or not unexpected_scs_use,'no_PPC64_Altivec_VSX_FP':not has_ppc_vector_fp,'no_PPC64_dynamic_stack_adjustment':not ppc_dynamic_stack,'no_unsupported_PPC64_relocations':not (ppc_reloc_types-PPC64_ALLOWED_RELOCS),'no_naked_ret_under_rethunk':True if not rethunk_enforced else not naked_ret_fns,'no_bare_indirect_branch_under_retpoline':True if not retpoline_enforced else not re.search(r'\t(?:callq?|jmpq?)\s+\*%r',assembly),'no_unhardened_sls_return':True if not sls_enforced else not unhardened_sls_ret,'no_Rust_object_calls_to_memcpy_memset_memmove':not rust_forbidden_calls,'no_Rust_unwind_sections':not any('eh_frame' in n or 'gcc_except_table' in n for n,_,_ in sections),'bounded_fixed_function_stack':max(frames.values(),default=0)<=1024,'no_dynamic_RSP_subtraction':not re.search(r'\bsub\s+%[^,]+,%rsp',assembly),'no_RSP_redzone_reference':not re.search(r'-0x[\da-f]+\(%rsp\)',assembly),'endbr64_at_data_relocation_targets':True if not ibt_enforced else all(i=='endbr64' and a==0 for _,a,i in data_relocs),'protocol_exports_present':all('nv_rs_'+s in export_names for s in ['protocol_version','gpu_capabilities','event_selftest','gpu_prepare_owned','gpu_set_probe_identity','gpu_registry_publish','gpu_registry_retire','sysmem_prepare','sysmem_close'])}|({'no_unresolved_private_or_Rust_runtime_symbols':not re.search(r'\b(?:nv_rs_|_RNv|_ZN|__rust_|rust_eh_personality)',undefined),'no_unsupported_GOT_relocations':'GOT'not in reloc_text,'distinct_diagnostic_module_name':run('modinfo','-F','name',str(module)).strip()=='nvidia_rs','no_PCI_aliases':not run('modinfo','-F','alias',str(module)).strip()} if not object_only and module.exists() else {})
+report={'passed':all(checks.values()),'checks':checks,'largest_conservative_function_stack_bytes':max(frames.values(),default=0),'ibt_gate_enforced':ibt_enforced,'functions_without_endbr':sum(1 for v in first_instr.values() if v!='endbr64'),'endbr64_at_every_function_entry_informational':bool(first_instr) and all(v=='endbr64' for v in first_instr.values()),'data_relocations_to_code':len(data_relocs),'data_relocation_targets_without_endbr':sum(1 for _,a,i in data_relocs if i!='endbr64'),'data_relocations_with_nonzero_addend':sum(1 for _,a,_ in data_relocs if a!=0),'unresolved_data_relocation_targets_in_code_sections':len(unresolved),'ambiguous_truncated_names':len(ambiguous),'unattributable_duplicate_names':len(duplicate_names),'elf_machine':re.search(r'Machine:\s+(.*)',machine).group(1).strip(),'ppc64le':ppc64le,'ppc64_dynamic_stack':ppc_dynamic_stack,'has_ppc_vector_fp':has_ppc_vector_fp,'ppc64_relocations':sorted(ppc_reloc_types),'object_sha256':hashlib.sha256(obj.read_bytes()).hexdigest(),'module_sha256':hashlib.sha256(module.read_bytes()).hexdigest() if module.exists() else None,'undefined_kernel_symbols':undefined.splitlines(),'rust_object_calls_to_memcpy_memset_memmove':rust_forbidden_calls,'module_checks_run':not object_only and module.exists(),'scope':'Static codegen/export checks for the current diagnostic module only. Per-function stack accounting is not a full call-chain proof; this does not prove GPU initialization, CUDA, hardware ownership or parity.'}
 if rust_forbidden_calls:print(f"check_kernel_module: {obj} calls {', '.join(rust_forbidden_calls)}; the Rust object must not call memcpy/memset/memmove (CLAUDE.md, AGENTS.md). Find the caller with objdump -dr and replace the copy or fill with explicit loads/stores.",file=sys.stderr)
 if committed_run:(root/'reports/kernel-module-codegen-validation.json').write_text(json.dumps(report,indent=2)+'\n')
 print(json.dumps({'passed':report['passed'],'checks':checks,'largest_stack':report['largest_conservative_function_stack_bytes'],'functions_without_endbr':report['functions_without_endbr'],'data_relocations_to_code':report['data_relocations_to_code'],'data_relocation_targets_without_endbr':report['data_relocation_targets_without_endbr'],'data_relocations_with_nonzero_addend':report['data_relocations_with_nonzero_addend'],'unresolved_code_targets':report['unresolved_data_relocation_targets_in_code_sections'],'ambiguous_truncated_names':report['ambiguous_truncated_names'],'unattributable_duplicate_names':report['unattributable_duplicate_names'],'ibt_gate_enforced':report['ibt_gate_enforced'],'rust_object_calls_to_memcpy_memset_memmove':rust_forbidden_calls}));raise SystemExit(0 if report['passed']else 1)
