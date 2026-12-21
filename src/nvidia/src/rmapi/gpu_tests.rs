@@ -1061,7 +1061,7 @@ fn device_default_va_caps_with_pte_retry() {
     assert_eq!(rc, 0);
     assert_eq!(word(&ordinary, 0), 49);
     // Both 192-byte replies are identical in the stock GV100 instruction oracle.
-    let expected = (0, ordinary);
+    let expected = (0, ordinary.clone());
     assert_eq!(caps(&mut node, client, client, 0x4, 0), expected);
     let second = root(&mut node, &who);
     assert_eq!(caps(&mut node, second, client, 0x4, 0), expected);
@@ -1074,15 +1074,86 @@ fn device_default_va_caps_with_pte_retry() {
         caps(&mut node, client, 0, 0x4, 0).0,
         status::NOT_SUPPORTED.0
     );
-    // A requested 128 KiB page size or a configured VA size needs its own geometry.
+    // A requested 128 KiB page size still needs its own geometry.
     assert_eq!(
         caps(&mut node, client, client, 0x404, 0).0,
         status::NOT_SUPPORTED.0
     );
+    // VASPACE_SIZE (0x8) is the device's own default space: stock deviceInitClientShare
+    // takes the limit from vaSpaceSize and the start from VA_START_MIN. 0x801806 does not
+    // report the limit, so the reply keeps the chip's 49-bit 64K geometry.
+    for (flags, va_size) in [
+        (0x0cu32, 1u64 << 32),
+        (0x0cu32, 1u64 << 40),
+        (0x100cu32, 1u64 << 40), // libEGL_nvidia 3D context (NV01_DEVICE_0 flags)
+    ] {
+        let (rc, configured) = caps(&mut node, client, client, flags, va_size);
+        assert_eq!(rc, 0, "flags {flags:#x} size {va_size:#x}");
+        assert_eq!(word(&configured, 0), 49);
+        assert_eq!(word(&configured, 4), 21);
+        assert_eq!(word(&configured, 12), 0x1_0000);
+        assert_eq!(
+            u64::from_le_bytes(configured[168..176].try_into().unwrap()),
+            0x10_0000
+        );
+        assert_eq!(configured, ordinary, "flags {flags:#x} size {va_size:#x}");
+    }
+    // A configured size past the 49-bit root is refused at device allocation, like
+    // stock's gvaspaceConstruct_.
+    let sized = |node: &mut Node, flags: u32, va_size: u64| {
+        let mut params = [0; 56];
+        params[4..8].copy_from_slice(&client.to_le_bytes());
+        params[16..20].copy_from_slice(&flags.to_le_bytes());
+        params[24..32].copy_from_slice(&va_size.to_le_bytes());
+        alloc(node, &who, client, CLASS_DEVICE, &params)
+    };
     assert_eq!(
-        caps(&mut node, client, client, 0x0c, 1 << 32).0,
-        status::NOT_SUPPORTED.0
+        sized(&mut node, 0x0c, (1 << 49) + 1).0,
+        status::INVALID_ARGUMENT.0
     );
+    // The index-3 VASPACE alias names the same bounded default space.
+    let mut gl_device_params = [0; 56];
+    gl_device_params[4..8].copy_from_slice(&client.to_le_bytes());
+    gl_device_params[16..20].copy_from_slice(&0x100cu32.to_le_bytes());
+    gl_device_params[24..32].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    let (status_sized, device_gl) = alloc(&mut node, &who, client, CLASS_DEVICE, &gl_device_params);
+    assert_eq!(status_sized, 0);
+    let alloc_call = Call {
+        caller: who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let mut alias_request = [0u8; 0x30];
+    alias_request[0..4].copy_from_slice(&client.to_le_bytes());
+    alias_request[4..8].copy_from_slice(&device_gl.to_le_bytes());
+    alias_request[12..16].copy_from_slice(&super::vaspace::CLASS_VASPACE.to_le_bytes());
+    alias_request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut alias_block = std::vec![0u8; super::vaspace::PARAMS_BYTES];
+    alias_block[0..4].copy_from_slice(&3u32.to_le_bytes());
+    let (alias_rc, alias_top) =
+        escape_call(&mut node, &alloc_call, &alias_request, &mut alias_block);
+    assert_eq!((alias_rc, word(&alias_top, 40)), (0, 0));
+    let alias_handle = word(&alias_top, 8);
+    assert_eq!(
+        u64::from_le_bytes(alias_block[40..48].try_into().unwrap()),
+        0x10_0000
+    );
+    assert!(u64::from_le_bytes(alias_block[8..16].try_into().unwrap()) >= 1u64 << 40);
+    // A named VASpace handle asked through 0x801806 still resolves and answers the same.
+    let mut alias_request2 = [0u8; 32];
+    alias_request2[0..4].copy_from_slice(&client.to_le_bytes());
+    alias_request2[4..8].copy_from_slice(&device_gl.to_le_bytes());
+    alias_request2[8..12].copy_from_slice(&super::vaspace::CMD_VA_CAPS.to_le_bytes());
+    alias_request2[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    alias_request2[24..28].copy_from_slice(&(super::vaspace::VA_CAPS_BYTES as u32).to_le_bytes());
+    let mut caps_buf = std::vec![0u8; super::vaspace::VA_CAPS_BYTES];
+    caps_buf[164..168].copy_from_slice(&alias_handle.to_le_bytes());
+    let (_, alias_reply) = escape_call(&mut node, &call, &alias_request2, &mut caps_buf);
+    assert_eq!(word(&alias_reply, 28), 0);
+    // The control does not rewrite hVASpace (bytes 164..168); everything else matches.
+    assert_eq!(&caps_buf[164..168], &alias_handle.to_le_bytes());
+    assert_eq!(&caps_buf[..164], &ordinary[..164]);
+    assert_eq!(&caps_buf[168..], &ordinary[168..]);
     let mut invalid_size = [0; 56];
     invalid_size[4..8].copy_from_slice(&client.to_le_bytes());
     invalid_size[16] = 0x0c;
