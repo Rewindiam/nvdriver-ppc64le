@@ -318,6 +318,10 @@ static unsigned int gp100_pmgr;
 module_param(gp100_pmgr, uint, 0400);
 MODULE_PARM_DESC(gp100_pmgr, "Tesla P100 with the card's built-in clock plan only (gp100_pmu_rtos=4 gp100_pmu_step=15 gp100_pmu_perf, the default plan included): board power from NVIDIA's own PMU firmware. Bit 0 (1) = send NVIDIA's five PMGR SETs (power sensors, channels and policies, from the card's private replay image) at their stock place in the plan, PMGR_LOAD once the card check passed and the plan's first point is set, 250 ms at that point with nothing sent, then while the plan holds one power status request a second for nvidia-smi power.draw (N/A outside 0..300 W), and the PMGR unload after the last point. Any answer that is not status 0, or none, and any PMU halt or guard trip once a PMGR request went out, stops PMGR for the module's life (logged); the plan goes on, a failed bring-up's retry runs without PMGR. Bit 1 (2, only with bit 0, so 3) = also send NVIDIA's THERM function 2 with body 1 right after PMGR_LOAD and with body 0 before the PMGR unload, as NVIDIA's driver does. Bits 2..4 (bisect, only with bit 0): 4 leaves out the policy SET (class 0x29), 8 also the monitor and channel SET (0x28; no power.draw then), 16 also the power device SET (0x27); a class only together with every later one, so 5, 13 or 29 (add 2 for THERM); PMGR_LOAD follows the SETs sent. No power limit is ever written. Turns gp100_pwr_sensor off (default: 0)");
 unsigned int nv_rs_gp100_pmgr(void) { return gp100_pmgr; }
+static unsigned int gp100_pmu_i2c;
+module_param(gp100_pmu_i2c, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_i2c, "Tesla P100 with the card's built-in clock plan only (gp100_pmu_rtos=4): board power from the two INA3221 monitors over NVIDIA's LS PMU I2C RPC (RM_PMU_UNIT_I2C unit 0x01, RX_QUEUE, read-register requests only) on the 580 PMU RTOS's own Pascal FBQ transport and surface offset 0x1b8f0, once a second while the plan holds; the reading goes to nvidia-smi power.draw and hwmon power1_average. 0 = off (default); 1 = on when the board is a Tesla P100 PCIe 16 GB (10de:15f8) and the VBIOS power sensor tables match the recorded layout; a timeout, firmware bus error or failed transport stops polling (logged) and the plan goes on. Do not combine with gp100_pmgr or gp100_pwr_sensor (the same monitors). No I2C configuration or data byte is ever written");
+unsigned int nv_rs_gp100_pmu_i2c(void) { return gp100_pmu_i2c; }
 
 static unsigned int gp100_pwr_cap;
 module_param(gp100_pwr_cap, uint, 0400);
@@ -2953,6 +2957,61 @@ void nv_rs_gp100_pmgr_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
         break;
     default:
         dev_warn(device, "GP100 PMGR: event %u (0x%x, 0x%x, 0x%x)\n", kind, a, b, c);
+        break;
+    }
+}
+
+/* GP100 board power over the LS PMU I2C RPC path (gp100_pmu_i2c.rs). kind 1: P100 VBIOS power
+ * sensor tables refused (a = refusal code); 2: layout parsed and the session is available
+ * (a = port, b = sensor addresses << 8 | sensor 1, c = 400 mA offset << 16 | board input 1 << 8
+ * | board input 2); 3: session off/refused (a = why: 1 gp100_pmu_i2c not 0/1, 2 not a P100 PCIe
+ * 16 GB, 3 allocation failed; b = value); 4: first RPC failure (a = error code 1 port, 2 bus,
+ * 3 no ACK, 4 timeout, 5 busy; b = port; c = consecutive failures); 5: polling stopped
+ * (a = reason, b = good reads, c = failed reads); 6: first good reading (a = mW, b = good
+ * reads). Reads only; no I2C data byte is written. */
+void nv_rs_gp100_pmu_i2c_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!device)
+        return;
+    switch (kind) {
+    case 1:
+        dev_warn(device, "GP100 PMU I2C: P100 VBIOS power sensor tables refused (code %u); board power stays N/A through this path\n", a);
+        break;
+    case 2:
+        dev_info(device, "GP100 PMU I2C: P100 VBIOS layout port %u INA3221 0x%02x/0x%02x board inputs %u/%u offset %u mA; the LS PMU I2C RPC session is selected by gp100_pmu_i2c=1 on the PMU plan\n",
+                 a, (b >> 8) & 0xff, b & 0xff, (c >> 8) & 0xff, c & 0xff, c >> 16);
+        break;
+    case 3:
+        if (a == 1)
+            dev_warn(device, "GP100 PMU I2C off: gp100_pmu_i2c=%u is not 0 or 1\n", b);
+        else if (a == 2)
+            dev_info(device, "GP100 PMU I2C off: this board is %04x:%04x, not a Tesla P100 PCIe 16 GB (10de:15f8)\n",
+                     b >> 16, b & 0xffff);
+        else
+            dev_warn(device, "GP100 PMU I2C off: session allocation failed (%u)\n", a);
+        break;
+    case 4:
+        dev_warn(device, "GP100 PMU I2C: read failed on PMU I2C port %u (error %u: %s; %u in a row); retrying while the plan holds\n",
+                 b, a,
+                 a == 1 ? "invalid port" : a == 2 ? "bus error (firmware refused or transport error)" :
+                 a == 3 ? "no ACK" : a == 4 ? "timeout" : "bus busy", c);
+        break;
+    case 5:
+        dev_warn(device, "GP100 PMU I2C: polling stopped (%s after %u good and %u failed reads); power.draw is N/A through this path from now on\n",
+                 a == 1 ? "transport failed" : a == 2 ? "firmware timeout" :
+                 a == 3 ? "firmware bus error" : a == 4 ? "three no-ACKs in a row" :
+                 a == 5 ? "sensor is not a TI INA3221" :
+                 a == 6 ? "reading implausible (not 12 V or above 350 W)" : "unknown reason",
+                 b, c);
+        break;
+    case 6:
+        dev_info(device, "GP100 PMU I2C: board power %u.%03u W from the LS PMU I2C RPC path (%u good reads); nvidia-smi power.draw follows\n",
+                 a / 1000, a % 1000, b);
+        break;
+    default:
+        dev_warn(device, "GP100 PMU I2C: event %u (0x%x, 0x%x, 0x%x)\n", kind, a, b, c);
         break;
     }
 }

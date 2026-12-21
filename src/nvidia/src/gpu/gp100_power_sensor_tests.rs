@@ -89,6 +89,55 @@ fn p100_layout() -> Layout {
     Image::p100().parse().unwrap()
 }
 
+/// The PROM-window reader sees the same little-endian bytes as 32-bit words.
+#[test]
+fn prom_window_reader_gives_the_same_layout() {
+    let img = Image::p100();
+    let word = |off: u32| -> Option<u32> {
+        let a = (off & !3) as usize;
+        let mut b = [0u8; 4];
+        for (i, slot) in b.iter_mut().enumerate() {
+            *slot = img.rom.get(a + i).copied()?;
+        }
+        Some(u32::from_le_bytes(b))
+    };
+    assert_eq!(parse_layout_from_prom(word), Ok(p100_layout()));
+    // A dead word (the GPU is gone) is unreadable, not silently zero.
+    let dead = |off: u32| -> Option<u32> { if off < 0x100 { Some(0xbadf_1201) } else { word(off) } };
+    assert_eq!(parse_layout_from_prom(dead), Err(Refusal::Unreadable));
+    let past_window = |off: u32| -> Option<u32> { if off >= 0x10_0000 { None } else { word(off) } };
+    assert_eq!(parse_layout_from_prom(past_window), Ok(p100_layout()));
+}
+
+/// The P100 VBIOS dumps (`card0-prom.bin` / `card1-prom.bin`, 270336 B each, 86.00.41.00.06)
+/// give the same port, sensors, shunts, board inputs and 400 mA offset as the recorded shape.
+/// Set `NV_RS_P100_VBIOS_ORACLE` to the directory holding the two dumps.
+#[test]
+fn p100_vbios_dumps_give_the_recorded_layout() {
+    let Ok(dir) = std::env::var("NV_RS_P100_VBIOS_ORACLE") else {
+        return;
+    };
+    for name in ["card0-prom.bin", "card1-prom.bin"] {
+        let bytes = std::fs::read(std::path::Path::new(&dir).join(name))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let layout = parse_layout_from_prom(|off| {
+            let a = off as usize;
+            if a >= bytes.len() {
+                return None;
+            }
+            let mut b = [0u8; 4];
+            for (i, slot) in b.iter_mut().enumerate() {
+                if let Some(v) = bytes.get(a + i) {
+                    *slot = *v;
+                }
+            }
+            Some(u32::from_le_bytes(b))
+        })
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(layout, p100_layout(), "{name}");
+    }
+}
+
 #[test]
 fn the_p100_tables_give_port_2_two_sensors_and_the_board_inputs() {
     let l = p100_layout();

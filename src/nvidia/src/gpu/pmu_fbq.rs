@@ -73,8 +73,8 @@ pub const BUILD_FIELDS: [u32; 2] = [0x1_0624, 0x1_0634];
 pub const BUILD_FIELD_BYTES: usize = 0x10;
 pub const HPQ_HEAD: u32 = 0x10_a800;
 pub const LPQ_HEAD: u32 = 0x10_a804;
-const GP107_HPQ_HEAD: u32 = 0x10_a4a0;
-const GP107_LPQ_HEAD: u32 = 0x10_a4a4;
+pub const GP10X_HPQ_HEAD: u32 = 0x10_a4a0;
+pub const GP10X_LPQ_HEAD: u32 = 0x10_a4a4;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;
@@ -541,9 +541,16 @@ impl Default for Transport {
 impl Transport {
     /// NVIDIA's GP107 framebuffer queues use the Pascal command doorbells.
     pub fn for_gp107() -> Self {
-        Self::with_command_heads([GP107_HPQ_HEAD, GP107_LPQ_HEAD])
+        Self::with_command_heads([GP10X_HPQ_HEAD, GP10X_LPQ_HEAD])
     }
 
+    /// Pascal (GP10x) framebuffer queues use `0x10_a4a0` / `0x10_a4a4` command heads.
+    #[inline(always)]
+    pub fn for_pascal() -> Self {
+        Self::with_command_heads([GP10X_HPQ_HEAD, GP10X_LPQ_HEAD])
+    }
+
+    #[inline(always)]
     fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
             command_heads,
@@ -1061,11 +1068,11 @@ impl Transport {
         scratch_bytes: usize,
         timeout: &mut S::Timeout,
     ) -> Result<Option<Slot>, NvStatus> {
+        let head_reg = self.command_head(queue);
         let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
-        let head = self.command_head(queue);
-        let index = io.read32(head)?;
-        io.read32(head)?;
-        io.read32(head)?;
+        let index = io.read32(head_reg)?;
+        io.read32(head_reg)?;
+        io.read32(head_reg)?;
         if index >= ELEMENTS {
             return Err(INVALID_STATE);
         }
@@ -1087,7 +1094,7 @@ impl Transport {
                 .ok_or(INVALID_STATE)?;
         io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
         io.bus_flush()?;
-        io.write32(self.command_head(queue), (index + 1) % ELEMENTS)?;
+        io.write32(head_reg, (index + 1) % ELEMENTS)?;
         Ok(Some(Slot {
             queue,
             index,
