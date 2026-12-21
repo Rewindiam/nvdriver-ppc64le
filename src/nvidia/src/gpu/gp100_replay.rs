@@ -1490,6 +1490,237 @@ mod tests {
         assert_eq!(Image::parse(&bad), Err(ImageError::Used));
         assert_eq!(Image::parse(&good[..10]), Err(ImageError::Length));
     }
+
+    /// The synthetic image with one record rewritten: its stored bytes are `data` (its CRC is
+    /// over them and the zero padding to the entry size), the total word follows the new length.
+    fn replace_record(bytes: &[u8], stock: u8, data: &[u8]) -> Vec<u8> {
+        let count = word(bytes, 8).unwrap() as usize;
+        let mut out = bytes[..IMAGE_HEADER_BYTES].to_vec();
+        let mut at = IMAGE_HEADER_BYTES;
+        for _ in 0..count {
+            let head = &bytes[at..at + RECORD_HEADER_BYTES];
+            let used = word(head, 16).unwrap() as usize;
+            if head[0] == stock {
+                let size = word(head, 8).unwrap() as usize;
+                let mut region = vec![0u8; size];
+                region[..data.len()].copy_from_slice(data);
+                let mut head = head.to_vec();
+                head[12..16].copy_from_slice(&crc32(&region).to_le_bytes());
+                head[16..20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&head);
+                out.extend_from_slice(data);
+            } else {
+                out.extend_from_slice(head);
+                out.extend_from_slice(
+                    &bytes[at + RECORD_HEADER_BYTES..at + RECORD_HEADER_BYTES + used],
+                );
+            }
+            at += RECORD_HEADER_BYTES + used;
+        }
+        let total = out.len() as u32;
+        out[12..16].copy_from_slice(&total.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn image_parse_refuses_bad_used_truncation_and_trailing() {
+        let good = synthetic();
+        // used > entry.size (still a multiple of 4) is refused as Used.
+        let mut bad = good.clone();
+        let size = word(&good, IMAGE_HEADER_BYTES + 8).unwrap();
+        bad[IMAGE_HEADER_BYTES + 16..IMAGE_HEADER_BYTES + 20]
+            .copy_from_slice(&(size + 4).to_le_bytes());
+        assert_eq!(Image::parse(&bad), Err(ImageError::Used));
+        // A record whose data runs past the end of the file (total matches the shortened file)
+        // is Used, not Length.
+        let mut bad = good.clone();
+        bad.pop();
+        let total = bad.len() as u32;
+        bad[12..16].copy_from_slice(&total.to_le_bytes());
+        assert_eq!(Image::parse(&bad), Err(ImageError::Used));
+        // Bytes after the last record (the total includes them) are Trailing.
+        let mut bad = good.clone();
+        bad.extend_from_slice(&[0, 0, 0, 0]);
+        let total = bad.len() as u32;
+        bad[12..16].copy_from_slice(&total.to_le_bytes());
+        assert_eq!(Image::parse(&bad), Err(ImageError::Trailing));
+        // Every record header field is checked against IMAGE_ENTRIES: stock, kind, unit, id,
+        // offset and size (the existing image_refusals covers the magic, count and CRC).
+        for offset in 0..4 {
+            let mut bad = good.clone();
+            bad[IMAGE_HEADER_BYTES + offset] ^= 1;
+            assert_eq!(
+                Image::parse(&bad),
+                Err(ImageError::Record),
+                "header byte {offset}"
+            );
+        }
+        for at in [4usize, 8] {
+            let mut bad = good.clone();
+            let old = word(&bad, IMAGE_HEADER_BYTES + at).unwrap();
+            bad[IMAGE_HEADER_BYTES + at..IMAGE_HEADER_BYTES + at + 4]
+                .copy_from_slice(&(old ^ 0x10).to_le_bytes());
+            assert_eq!(Image::parse(&bad), Err(ImageError::Record), "word {at}");
+        }
+    }
+
+    #[test]
+    fn image_parse_exposes_record_fields_and_zero_padding() {
+        let bytes = synthetic();
+        let image = Image::parse(&bytes).unwrap();
+        let record = image.record(40).unwrap();
+        let entry = IMAGE_ENTRIES
+            .iter()
+            .find(|entry| entry.stock == 40)
+            .unwrap();
+        assert_eq!(record.entry, *entry);
+        assert_eq!(
+            (record.entry.kind, record.entry.unit, record.entry.id),
+            (KIND_BODY, 0x13, 0x0d)
+        );
+        assert_eq!((record.entry.offset, record.entry.size), (0x10, 0x204));
+        assert_eq!(record.data.len(), entry.size as usize);
+        assert_eq!(record.crc, crc32(record.data));
+        assert_eq!(record.word(0), word(record.data, 0).unwrap());
+        assert_eq!(record.word(entry.size as usize), 0);
+        assert!(image.record(0xff).is_none());
+        // A stored length shorter than the entry size: the rest of the record is zero padding,
+        // included in the CRC, and `Record::word` reads zero past the stored bytes.
+        let stored = [0x3fu8, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd];
+        let bytes = replace_record(&synthetic(), 40, &stored);
+        let image = Image::parse(&bytes).unwrap();
+        let record = image.record(40).unwrap();
+        assert_eq!(record.data, stored);
+        assert_eq!(record.word(0), 0x3f);
+        assert_eq!(record.word(4), 0xddcc_bbaa);
+        assert_eq!(record.word(8), 0);
+        let mut region = vec![0u8; record.entry.size as usize];
+        region[..stored.len()].copy_from_slice(&stored);
+        assert_eq!(record.crc, crc32(&region));
+        assert!(image.record(10).is_some());
+    }
+
+    /// #40 is the stock rail limit SET body: 516 bytes expected, 72 stored on stock card 02
+    /// (3 records) or 168 on card 03 and the fixed card 02 image (6 records). Both parse; the
+    /// body is copied as stored (zeros after `used`), `word(0)` is the 0x3f mask #41 evaluates,
+    /// and #41 puts it at +0x50.
+    #[test]
+    fn record_40_72_or_168_bytes_builds_its_body_and_mask() {
+        let find = |stock: u8| {
+            PLAN.iter()
+                .find(|request| request.stock == stock)
+                .copied()
+                .unwrap()
+        };
+        let forty = find(40);
+        let forty_one = find(41);
+        for used in [72usize, 168] {
+            let mut data = vec![0u8; used];
+            data[..4].copy_from_slice(&0x3fu32.to_le_bytes());
+            for (index, byte) in data.iter_mut().enumerate().skip(4) {
+                *byte = (index % 251 + 1) as u8;
+            }
+            let bytes = replace_record(&synthetic(), 40, &data);
+            let image = Image::parse(&bytes).expect("72/168-byte #40 parses");
+            let record = image.record(40).unwrap();
+            assert_eq!(record.data.len(), used);
+            assert_eq!(record.word(0), 0x3f, "used {used}");
+            assert_eq!(record.word(used), 0, "zero past used {used}");
+            let mut out = [0u8; MAX_REQUEST];
+            let built = build_request(&forty, &image, None, &mut out).unwrap();
+            assert_eq!(built.len(), 0x214);
+            assert_eq!(&built[HEADER_BYTES..HEADER_BYTES + used], data.as_slice());
+            assert!(built[HEADER_BYTES + used..].iter().all(|&byte| byte == 0));
+            assert_eq!(body_crc32(built), record.crc);
+            let mask = record.word(0);
+            assert_eq!(mask, 0x3f);
+            let built = build_request(&forty_one, &image, Some(mask), &mut out).unwrap();
+            assert_eq!(built.len(), 0x54);
+            assert_eq!(&built[..3], &[0, 0x13, 0x0e]);
+            assert_eq!(word(built, EVALUATE_MASK_OFFSET), Some(0x3f));
+            assert!(built[HEADER_BYTES..EVALUATE_MASK_OFFSET]
+                .iter()
+                .all(|&byte| byte == 0));
+            assert!(built[EVALUATE_MASK_OFFSET + 4..]
+                .iter()
+                .all(|&byte| byte == 0));
+            // #41 is refused until #40 supplied the mask; #40 has no surface member.
+            assert_eq!(
+                build_request(&forty_one, &image, None, &mut out),
+                Err(BuildError::NoMask)
+            );
+            assert_eq!(member_of(&forty, &image), Ok(None));
+        }
+    }
+
+    /// #11 (unit 0x0c function 1, step 5) is a zero stub: the real images store 0 bytes of its
+    /// 12-byte body (CRC over twelve zeros). It builds an all-zero body and is sent only with
+    /// the unit 0x0c group (steps 5, 8, 499), never by step 15 (the plain init).
+    #[test]
+    fn stub_11_is_a_zero_body_and_only_sent_with_extra_0c() {
+        let bytes = replace_record(&synthetic(), 11, &[]);
+        let image = Image::parse(&bytes).unwrap();
+        let record = image.record(11).unwrap();
+        assert!(record.data.is_empty());
+        assert_eq!(record.word(0), 0);
+        assert_eq!(record.entry.size, 12);
+        assert_eq!(record.crc, crc32(&[0u8; 12]));
+        let request = PLAN
+            .iter()
+            .find(|request| request.stock == 11)
+            .copied()
+            .unwrap();
+        assert_eq!(
+            (request.unit, request.function, request.bytes, request.extra),
+            (0x0c, 0x01, 0x1c, EXTRA_0C)
+        );
+        let mut out = [0u8; MAX_REQUEST];
+        out.fill(0xee);
+        let built = build_request(&request, &image, None, &mut out).unwrap();
+        assert_eq!(built.len(), 0x1c);
+        assert_eq!(&built[..3], &[0, 0x0c, 0x01]);
+        assert!(built[3..].iter().all(|&byte| byte == 0));
+        assert_eq!(body_crc32(built), record.crc);
+        for parameter in [5u32, 8, 499] {
+            assert!(steps(parameter).unwrap().sends(&request), "{parameter}");
+        }
+        for parameter in [0u32, 3, 9, 15] {
+            assert!(!steps(parameter).unwrap().sends(&request), "{parameter}");
+        }
+        // v1 images have no #11 record at all.
+        let bytes = synthetic_version(1);
+        let image = Image::parse(&bytes).unwrap();
+        assert_eq!(
+            build_request(&request, &image, None, &mut out),
+            Err(BuildError::Missing)
+        );
+    }
+
+    /// 499 = 0x1f3 = step 3.3 + the PMGR SETs + all four extra groups: every request of the
+    /// plan, including the zero stub #11. The value started no card in the 2026-12-20 step-C
+    /// test (no events); this pins its meaning, not support.
+    #[test]
+    fn steps_499_is_step_3_with_pmgr_and_all_extra_groups() {
+        let parsed = steps(499).unwrap();
+        assert_eq!(
+            parsed,
+            Steps {
+                step: 3,
+                pmgr: true,
+                extra: EXTRA_ALL,
+                point: 0,
+            }
+        );
+        assert_eq!(parsed.count(), PLAN.len());
+        assert_eq!(parsed.count(), 41);
+        for request in PLAN {
+            assert!(parsed.sends(&request), "#{}", request.stock);
+        }
+        assert_eq!(
+            steps(3 | STEP_PMGR | (u32::from(EXTRA_ALL) << STEP_EXTRA_SHIFT)),
+            Some(parsed)
+        );
+    }
 }
 
 #[cfg(test)]
