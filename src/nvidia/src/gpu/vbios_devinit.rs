@@ -1118,6 +1118,65 @@ pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
     })
 }
 
+/// Decodes InfoROM `ECC` v4.1 per-partition counters into `out` in place (0 kernel stack,
+/// no `memcpy`/`memset`), matching `_nv037406rm` + `_nv037265rm`.
+/// Each `[u32; 8]` partition holds `[ltc0_sbe, ltc0_dbe, ltc1_sbe, ltc1_dbe, fb0_sbe, fb0_dbe,
+/// fb1_sbe, fb1_dbe]`. Set `verify_checksum = false` when decoding an object already verified
+/// at the JFFS block level (GP100 block-FS does not maintain the inner object checksum byte).
+#[inline(never)]
+pub fn parse_inforom_ecc_v41_into_with_checksum(
+    raw: &[u8],
+    verify_checksum: bool,
+    out: &mut [[u32; 8]; 16],
+) -> bool {
+    let Ok(header) = parse_inforom_header_with_checksum(raw, verify_checksum) else {
+        return false;
+    };
+    let needed = 0x10 + 16 * 20;
+    if &header.object_type != b"ECC"
+        || header.version != 4
+        || header.subversion != 1
+        || header.size < needed as u16
+        || raw.len() < needed
+    {
+        return false;
+    }
+    let mut p = 0usize;
+    while p < 16 {
+        let b = 0x10 + p * 20;
+        out[p][0] = core::hint::black_box(u32::from_le_bytes([
+            raw[b],
+            raw[b + 1],
+            raw[b + 2],
+            raw[b + 3],
+        ]));
+        out[p][1] = core::hint::black_box(u32::from(raw[b + 4]));
+        out[p][2] = core::hint::black_box(u32::from_le_bytes([
+            raw[b + 5],
+            raw[b + 6],
+            raw[b + 7],
+            raw[b + 8],
+        ]));
+        out[p][3] = core::hint::black_box(u32::from(raw[b + 9]));
+        out[p][4] = core::hint::black_box(u32::from_le_bytes([
+            raw[b + 10],
+            raw[b + 11],
+            raw[b + 12],
+            raw[b + 13],
+        ]));
+        out[p][5] = core::hint::black_box(u32::from(raw[b + 14]));
+        out[p][6] = core::hint::black_box(u32::from_le_bytes([
+            raw[b + 15],
+            raw[b + 16],
+            raw[b + 17],
+            raw[b + 18],
+        ]));
+        out[p][7] = core::hint::black_box(u32::from(raw[b + 19]));
+        p += 1;
+    }
+    true
+}
+
 /// Parses an InfoROM `RRL` row-remapper log object (`_nv037182rm` / `_nv037183rm`).
 pub fn parse_inforom_rrl(raw: &[u8]) -> Result<InfoRomRrl, NvStatus> {
     let header = parse_inforom_header(raw)?;
@@ -1779,6 +1838,34 @@ mod tests {
             pack_devinit_buffers(&full_rom, &bad_dst, &mut code_buf, &mut data_buf),
             Err(Error::BufferTooSmall)
         );
+    }
+
+    #[test]
+    fn inforom_ecc_v41_parses_4032b_object_and_partitions() {
+        let mut ecc = std::vec![0u8; 4032];
+        // Partition 1 (`0x10 + 1*20`): ltc0=(5,1), ltc1=(0,0), fb0=(12,2), fb1=(3,0)
+        let p1 = 0x10 + 20;
+        ecc[p1..p1 + 4].copy_from_slice(&5u32.to_le_bytes());
+        ecc[p1 + 4] = 1;
+        ecc[p1 + 10..p1 + 14].copy_from_slice(&12u32.to_le_bytes());
+        ecc[p1 + 14] = 2;
+        ecc[p1 + 15..p1 + 19].copy_from_slice(&3u32.to_le_bytes());
+        finalize_inforom(&mut ecc, b"ECC", 4, 1);
+
+        let mut parts = [[0u32; 8]; 16];
+        assert!(parse_inforom_ecc_v41_into_with_checksum(
+            &ecc, true, &mut parts
+        ));
+        assert_eq!(parts[1], [5, 1, 0, 0, 12, 2, 3, 0]);
+        assert_eq!(parts[0], [0; 8]);
+        // A stale inner checksum is accepted when the block level verified the chunks.
+        ecc[7] ^= 0x5a;
+        assert!(!parse_inforom_ecc_v41_into_with_checksum(
+            &ecc, true, &mut parts
+        ));
+        assert!(parse_inforom_ecc_v41_into_with_checksum(
+            &ecc, false, &mut parts
+        ));
     }
 
     #[test]
