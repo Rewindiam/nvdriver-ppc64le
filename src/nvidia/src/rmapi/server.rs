@@ -417,6 +417,9 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     next_instance_id: u64,
     /// Pending-free list of the request being served (slot numbers).
     order: DynVec<usize, A>,
+    /// Stack of deferred nested-free slots (`destroy_listed`/`free_deferred`), reserved with the
+    /// same room as `order` so processing an earlier deferred group never needs to allocate.
+    spare_order: DynVec<usize, A>,
     /// The early-free selection [`Self::high_priority_free_roots`] hands out (handles), held with the same room as
     /// `order`: it lists a subset of one pending-free list, so it never needs more.
     free_roots: DynVec<u32, A>,
@@ -915,6 +918,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client_index: 0,
             next_instance_id: 1,
             order: DynVec::new(),
+            spare_order: DynVec::new(),
             free_roots: DynVec::new(),
         }
     }
@@ -2034,7 +2038,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// one pending-free list. Both or the allocation is refused, so neither a free nor the GSP-RM pre-free step before
     /// it can find a list shorter than the table.
     fn reserve_free_lists(&mut self, total: usize) -> bool {
-        self.order.reserve_total(total) && self.free_roots.reserve_total(total)
+        self.order.reserve_total(total)
+            && self.spare_order.reserve_total(total)
+            && self.free_roots.reserve_total(total)
     }
 
     fn list_len(&self) -> usize {
@@ -2474,13 +2480,43 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     /// Frees the `count` resources that [`Self::destroy_listed`] deferred to the front of the
-    /// list, in order. Every free builds a list of its own: all but the last run with the
-    /// deferred slots moved out of `self.order`, the last on the list's own storage.
+    /// list, in order. Every free builds a list of its own in `self.order`: the deferred slots
+    /// are first copied onto the pre-reserved `spare_order` stack, so earlier groups keep the
+    /// allocation-free guarantee of the pending-free list (newer nested frees append above
+    /// them and pop their own entries).
     fn free_deferred<O: Objects>(&mut self, count: usize, objects: &mut O) {
         let Some(last) = count.checked_sub(1) else {
             return;
         };
         if last > 0 {
+            let base = self.spare_order.len();
+            let mut pushed = 0usize;
+            let mut complete = true;
+            for index in 0..count {
+                let slot = self.order[index];
+                if !self.spare_order.try_push(slot) {
+                    complete = false;
+                    break;
+                }
+                pushed += 1;
+            }
+            if complete {
+                for index in 0..last {
+                    let slot = self.spare_order[base + index];
+                    self.free_slot(slot, objects);
+                }
+                let final_slot = self.spare_order[base + last];
+                for _ in 0..pushed {
+                    let _ = self.spare_order.pop();
+                }
+                self.free_slot(final_slot, objects);
+                return;
+            }
+            for _ in 0..pushed {
+                let _ = self.spare_order.pop();
+            }
+            // Fallback if the pre-reserved spare stack were exhausted (unreachable under the
+            // resource-slot invariant): the previous take-based path still frees every group.
             let deferred = core::mem::take(&mut self.order);
             for &slot in &deferred.as_slice()[..last] {
                 self.free_slot(slot, objects);
