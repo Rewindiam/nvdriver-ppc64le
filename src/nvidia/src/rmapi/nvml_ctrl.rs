@@ -1790,15 +1790,22 @@ pub fn fb_ecc_get_errors_with_dram(
 /// - 0xc0e00102 (1936 bytes, aggregate GR): all zero (header 0, 0, 0).
 /// - 0xc0e10101 (1040 bytes, volatile FB): 16-byte header (2, 2, 16) and 16 x 64-byte
 ///   partition blocks (1040 = 16 + 16*64), all counters zero.
-/// - 0xc0e10105 (2112 bytes, aggregate FB): all zero on card 02:00.0; the other recorded card
-///   had two words whose sum is nvidia-smi's aggregate Device Memory count (value not recorded
-///   here), so this driver answers zeros on both.
+/// - 0xc0e10105 (2112 bytes, aggregate FB): on card 03:00.0 stock shows aggregate Device
+///   Memory Single Bit 33 / Double Bit 102, which is exactly the InfoROM `ECC` v4.1 object of
+///   that card (partition 10: fb1_sbe = 33, fb1_dbe = 102); card 02:00.0 holds a zeroed
+///   `ECC` v4.1 object and its ECC is disabled, so stock shows N/A there. This driver writes
+///   the 16 x 96-byte partition records from the decoded `ECC` v4.1 object when one was read
+///   (`inforom.ecc_v41_valid`), and keeps the recorded zeros otherwise.
 ///
-/// NVML parses these headers and shows 0 instead of N/A. No public source gives GP100's ECC
-/// counter registers (the Pascal FBPA counters of PR #2015 are GP104/GP102, not verified on
-/// GP100), so the counters are the recorded stock zeros, not live reads.
+/// NVML parses these headers and shows 0 instead of N/A. Volatile blocks stay zero: stock
+/// showed zeros on both cards and GP100's live FBPA counter registers are not verified.
 #[inline(never)]
-pub fn gp100_ecc_object_control(class: u32, cmd: u32, params: &mut [u8]) -> NvStatus {
+pub fn gp100_ecc_object_control(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    class: u32,
+    cmd: u32,
+    params: &mut [u8],
+) -> NvStatus {
     let (want_class, size, header): (u32, usize, &[u32]) = match cmd {
         0xc0e0_0103 => (0xc0e0, 4, &[0x1e]),
         0xc0e1_0108 => (0xc0e1, 4, &[3]),
@@ -1818,7 +1825,34 @@ pub fn gp100_ecc_object_control(class: u32, cmd: u32, params: &mut [u8]) -> NvSt
     for (index, &word) in header.iter().enumerate() {
         put(params, 4 * index, word);
     }
+    if cmd == 0xc0e1_0105 {
+        if let Some(ecc) = inforom.and_then(|ir| ir.ecc_v41_valid.then_some(&ir.ecc_v41)) {
+            put_ecc_v41_aggregate(params, ecc);
+        }
+    }
     status::OK
+}
+
+/// Writes the InfoROM `ECC` v4.1 partition counters into the 2112-byte `0xc0e10105` reply:
+/// 16 x 96-byte partition records, `{u64 sbe, u64 dbe}` at +0x00/+0x10 (LTC slices 0/1) and
+/// +0x40/+0x50 (FB subpartitions 0/1); GP100 geometry is 2 LTC slices and 2 subpartitions.
+#[inline(never)]
+fn put_ecc_v41_aggregate(params: &mut [u8], partitions: &[[u32; 8]; 16]) {
+    let slots = [0x00usize, 0x08, 0x10, 0x18, 0x40, 0x48, 0x50, 0x58];
+    let mut p = 0usize;
+    while p < 16 {
+        let base = p * 0x60;
+        let mut k = 0usize;
+        while k < 8 {
+            let at = base + slots[k];
+            if at + 8 <= params.len() {
+                put(params, at, partitions[p][k]);
+                put(params, at + 4, 0);
+            }
+            k += 1;
+        }
+        p += 1;
+    }
 }
 
 /// 0x20800513 `_nv058657rm` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`, 1432 bytes).
