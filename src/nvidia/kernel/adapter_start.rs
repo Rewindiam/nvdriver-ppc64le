@@ -2912,6 +2912,12 @@ fn try_gp107_signed_runtime(
     if shadow <= runtime_floor {
         return Ok(false);
     }
+    // Apply the resolved PCIe link-speed policy after capacity admission and before runtime
+    // activation (same as the legacy path).
+    {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        apply_legacy_pcie_action(pci, &mut guard);
+    }
     let protected = shadow.checked_add(0x40000).ok_or(-19)?;
     let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, true) } {
         Ok(graphics) => graphics,
@@ -3196,6 +3202,12 @@ fn try_gp100_signed_runtime(
             [mib(fb_bytes), mib(shadow), mib(runtime_floor)],
         );
     }
+    // Apply the resolved PCIe link-speed policy after capacity admission and before runtime
+    // activation (same as the legacy path).
+    {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        apply_legacy_pcie_action(pci, &mut guard);
+    }
     let gp100 = match unsafe { crate::gp100_gr::NonContextInit::request(pci, true) } {
         Ok(graphics) => graphics,
         Err(error) => match Fallback::for_missing_firmware(true, error) {
@@ -3365,6 +3377,47 @@ fn poll_legacy_ina3221(
                 retryable,
             }
         }
+    }
+}
+
+/// Applies the resolved PCIe link-speed policy (`force_pcie_gen` / per-BDF map override,
+/// otherwise stock 580.178.04 automatic Maxwell/Pascal BIF training) under the register lock.
+/// Shared by the legacy and signed GP100/GP107 runtimes so every runtime path obeys the same
+/// per-BDF opt-out.
+#[inline(never)]
+fn apply_legacy_pcie_action(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) {
+    match effective_pcie_gen_action(pci) {
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::AutoLegacyBif => {
+            match apply_legacy_bif_pcie_gen(pci, guard, |us| unsafe { nv_rs_os_busy_us(us) }) {
+                Ok(Some((before, target, after))) => {
+                    let note =
+                        ((before as u32) << 16) | ((target as u32) << 8) | (after as u32);
+                    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, note) };
+                }
+                Ok(None) => {}
+                Err(status) => {
+                    unsafe {
+                        nv_rs_bringup_note(
+                            pci,
+                            NOTE_LEGACY_PCIE_GEN,
+                            0x8000_0000 | (status.0 & 0x7fff_ffff),
+                        );
+                    }
+                }
+            }
+        }
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::OptInOverride(_) => {
+            let _ = apply_opt_in_pcie_gen_override(
+                pci,
+                guard,
+                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                |us| unsafe { nv_rs_os_busy_us(us) },
+            );
+        }
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::Untouched => {}
     }
 }
 
@@ -3538,37 +3591,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Opt-in PCIe link-speed override (#168) when `force_pcie_gen` / map is configured,
     // or stock 580.178.04 automatic Maxwell/Pascal BIF link training (`_nv017283rm` +
     // `_nv017102rm`) when `force_pcie_gen == 0` with no per-BDF opt-out.
-    match effective_pcie_gen_action(pci) {
-        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::AutoLegacyBif => {
-            match apply_legacy_bif_pcie_gen(pci, &mut guard, |us| unsafe { nv_rs_os_busy_us(us) })
-            {
-                Ok(Some((before, target, after))) => {
-                    let note =
-                        ((before as u32) << 16) | ((target as u32) << 8) | (after as u32);
-                    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, note) };
-                }
-                Ok(None) => {}
-                Err(status) => {
-                    unsafe {
-                        nv_rs_bringup_note(
-                            pci,
-                            NOTE_LEGACY_PCIE_GEN,
-                            0x8000_0000 | (status.0 & 0x7fff_ffff),
-                        );
-                    }
-                }
-            }
-        }
-        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::OptInOverride(_) => {
-            let _ = apply_opt_in_pcie_gen_override(
-                pci,
-                &mut guard,
-                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-                |us| unsafe { nv_rs_os_busy_us(us) },
-            );
-        }
-        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::Untouched => {}
-    }
+    apply_legacy_pcie_action(pci, &mut guard);
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
