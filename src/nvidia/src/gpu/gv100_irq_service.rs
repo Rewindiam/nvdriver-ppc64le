@@ -3670,13 +3670,8 @@ mod tests {
             Ok(match offset {
                 PFIFO_INTR_0 => self.pfifo,
                 PFIFO_INTR_MMU_FAULT_ID => self.units,
-                PMC_INTR_0 => {
-                    if self.pfifo != 0 {
-                        PMC_BIT_PFIFO
-                    } else {
-                        0
-                    }
-                }
+                PMC_INTR_0 if self.pfifo != 0 => PMC_BIT_PFIFO,
+                PMC_INTR_0 => 0,
                 _ => 0,
             })
         }
