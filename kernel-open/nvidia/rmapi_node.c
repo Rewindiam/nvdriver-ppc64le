@@ -4604,7 +4604,6 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
             nv_rs_rmapi_dma_map_free_unmapped(dm);
         }
     }
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
 /* Detach every record before PCI removes its DMA context. If bus mastering
@@ -6118,6 +6117,7 @@ u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 count, u64 *token_out, u64 *dma_ou
     if (ok) {
         dm->dev = dev;
         dm->dir = nv_rs_rmapi_alloc_dma_dir(alloc);
+        dm->alloc = alloc;
         dm->alloc_token = tok;
         dm->gpu_id = gpu_id;
         dm->count = 1;
@@ -11885,6 +11885,13 @@ static noinline int nv_rs_rmapi_hint_for_build_version(u64 file_owner, u32 comma
     }
 }
 
+/* Large per-ioctl state kept on the heap: the access generation table (132 B) and the
+ * pending dma-buf fd are too large for the ioctl frame under -Wframe-larger-than=1024. */
+struct nv_rs_rmapi_ioctl_scratch {
+    struct nv_rs_rmapi_access access;
+    struct nv_rs_dmabuf_pending dmabuf_pending;
+};
+
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -11908,8 +11915,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     bool admin = file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN),
          control_node = context->gpu < 0;
     bool owner_resolved = false;
-    struct nv_rs_rmapi_access access = { 0 };
-    struct nv_rs_dmabuf_pending dmabuf_pending = { 0 };
+    struct nv_rs_rmapi_ioctl_scratch *scratch;
     u32 gpu_access;
     int result, step = 0;
 
@@ -11937,6 +11943,11 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         if (!top)
             return -ENOMEM;
     }
+    scratch = kzalloc(sizeof(*scratch), GFP_KERNEL);
+    if (!scratch) {
+        result = -ENOMEM;
+        goto out;
+    }
     if (copy_from_user(top, user, request.size)) {
         result = -EFAULT;
         goto out;
@@ -11954,7 +11965,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         goto copy_top;
     }
     if (request.command == NV_RS_ESC_EXPORT_TO_DMABUF_FD) {
-        result = nv_rs_rmapi_export_dmabuf(file, top, request.size, &dmabuf_pending);
+        result = nv_rs_rmapi_export_dmabuf(file, top, request.size, &scratch->dmabuf_pending);
         goto copy_top;
     }
     if (request.command == NV_RS_ESC_RM_GET_EVENT_DATA) {
@@ -12003,7 +12014,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
      * (deviceConstruct_IMPL -> osIsGpuAccessible). Skip iterate_fd over current->files
      * on all other RM escapes to avoid taking files->file_lock on every ioctl. */
     if (request.command == 0x2b && request.size >= 16 && *(u32 *)(top + 12) == 0x80u)
-        iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
+        iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &scratch->access);
     /* Stateless parameter-copy planning for RM_CONTROL (0x2a) and non-channel
      * RM_ALLOC (0x2b): read params pointer/size from `top` without acquiring
      * nv_rs_rmapi_lock so each ioctl takes the global lock only once. Only channel
@@ -12050,7 +12061,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             if (context->control)
                 owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
             owner_resolved = true;
-            gpu_access = nv_rs_rmapi_gpu_access(&access);
+            gpu_access = nv_rs_rmapi_gpu_access(&scratch->access);
             step = nv_rs_rmapi_prepare(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                        gpu_access, request.command, top, request.size, &address,
                                        &length, &result);
@@ -12072,7 +12083,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 if (request.command == 0x2a) {
                     step = nv_rs_rmapi_ctrl_prepare_fallback(
                         context, owner, file_owner, admin, control_node,
-                        &access, &request, top, &result);
+                        &scratch->access, &request, top, &result);
                     if (step < 0) {
                         result = step;
                         goto out;
@@ -12090,7 +12101,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             if (request.command == 0x2a) {
                 step = nv_rs_rmapi_ctrl_prepare_fallback(
                     context, owner, file_owner, admin, control_node,
-                    &access, &request, top, &result);
+                    &scratch->access, &request, top, &result);
                 if (step < 0) {
                     result = step;
                     goto out;
@@ -12111,7 +12122,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 if (request.command == 0x2a) {
                     step = nv_rs_rmapi_ctrl_prepare_fallback(
                         context, owner, file_owner, admin, control_node,
-                        &access, &request, top, &result);
+                        &scratch->access, &request, top, &result);
                     if (step < 0) {
                         result = step;
                         goto out;
@@ -12129,7 +12140,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 if (request.command == 0x2a) {
                     step = nv_rs_rmapi_ctrl_prepare_fallback(
                         context, owner, file_owner, admin, control_node,
-                        &access, &request, top, &result);
+                        &scratch->access, &request, top, &result);
                     if (step < 0) {
                         result = step;
                         goto out;
@@ -12184,7 +12195,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     }
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
-    gpu_access = nv_rs_rmapi_gpu_access(&access);
+    gpu_access = nv_rs_rmapi_gpu_access(&scratch->access);
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count, &pp, &build_major);
@@ -12285,9 +12296,9 @@ copy_top:
     if (copy_to_user(user, top, request.size)) {
         result = -EFAULT;
         reply_copied = false;
-        nv_rs_dmabuf_publish_fd(&dmabuf_pending, false);
+        nv_rs_dmabuf_publish_fd(&scratch->dmabuf_pending, false);
     } else {
-        nv_rs_dmabuf_publish_fd(&dmabuf_pending, true);
+        nv_rs_dmabuf_publish_fd(&scratch->dmabuf_pending, true);
     }
 out:
     if (build_reservation != SIZE_MAX) {
@@ -12302,6 +12313,7 @@ out:
         kvfree(params);
     if (top && top != top_buf)
         kfree(top);
+    kfree(scratch);
     return result;
 }
 
