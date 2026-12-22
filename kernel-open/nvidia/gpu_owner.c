@@ -1912,6 +1912,7 @@ static void nv_rs_runtime_publish_ready_cb(void *ctx)
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    unsigned int park_ms = 200;
     bool stopping;
     /* Only the dedicated nvidia_rs_rtN kthread may park here. A direct VFS
      * open (/dev/nvidia-rs-<bdf>) holds misc_mtx and nv_rs_rm_api_lock and
@@ -1939,12 +1940,18 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
      * live power-cap enforcement (#853) converges within <= 2 s while idle
-     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks. */
+     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks.
+     * GP100 parks for a second, or for the shorter period its park loop asked for
+     * (nv_rs_runtime_set_park_ms): that loop takes wake 2 as its once-a-second tick.
+     * A pending clock request (nv_rs_runtime_request_clock) ends the park at once. */
+    if (owner->gp100)
+        park_ms = READ_ONCE(owner->runtime_park_ms) ?: 1000;
     wait_event_idle_timeout(owner->runtime_wq,
                             READ_ONCE(owner->runtime_stop_req) ||
                                 atomic_read(&owner->runtime_gr_reset_state) == 1 ||
-                                READ_ONCE(owner->runtime_hshub_req),
-                            msecs_to_jiffies(200));
+                                READ_ONCE(owner->runtime_hshub_req) ||
+                                READ_ONCE(owner->runtime_clock_pending),
+                            msecs_to_jiffies(park_ms));
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
