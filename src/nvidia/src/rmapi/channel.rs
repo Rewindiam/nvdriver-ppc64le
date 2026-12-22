@@ -258,10 +258,6 @@ pub struct GrObject {
     pub external_space: bool,
     /// No other 0xc3c0 object exists in the group.
     pub first_in_group: bool,
-    /// Group's recorded GP107/GP100 zcull mode for its MAIN clone.
-    pub zcull_mode: u32,
-    /// Group's recorded GP107/GP100 zcull pointer (`vMemPtr >> 8`) for its MAIN clone.
-    pub zcull_ptr: u32,
 }
 
 /// One phase of the channel construction during which the instance block is mapped.
@@ -635,18 +631,6 @@ pub trait Engine {
         _group: u32,
         _mode: ComputePreemptMode,
     ) -> NvStatus {
-        status::NOT_SUPPORTED
-    }
-
-    /// Whether `gr_object_alloc` commits GR engine context words into live channel
-    /// instances and therefore needs the stock disable/preempt/write/flush/enable bracket.
-    fn gr_object_alloc_needs_bracket(&self, _gpu: u32) -> bool {
-        false
-    }
-
-    /// Writes the zcull mode and save-buffer pointer into the group's private GP107 MAIN
-    /// image after the caller has stopped and preempted the resident TSG.
-    fn gp107_write_zcull(&mut self, _gpu: u32, _group: u32, _mode: u32, _ptr: u32) -> NvStatus {
         status::NOT_SUPPORTED
     }
 
@@ -1208,12 +1192,6 @@ pub trait RunlistOwner {
     /// if the engine wrote one (`Engine::gp107_write_compute_preemption`).
     fn gp107_compute_preemption(&self, _gpu: u32, _group: u32) -> Option<ComputePreemptMode> {
         None
-    }
-
-    /// GP107/GP100 zcull state recorded for the group, `(zcullMode, vMemPtr >> 8)`,
-    /// applied when its private MAIN clone is created.
-    fn gp107_zcull(&self, _gpu: u32, _group: u32) -> (u32, u32) {
-        (image::DEFAULT_ZCULL_MODE, 0)
     }
 }
 
@@ -1938,10 +1916,6 @@ pub struct Group {
     compute_preemption: ComputePreemptMode,
     compute_preemption_unverified: bool,
     compute_preemption_restore_pending: bool,
-    zcull_mode: u32,
-    zcull_ptr: u32,
-    zcull_unverified: bool,
-    zcull_restore_pending: bool,
     /// The two context shares `kchangrpapiSetLegacyMode_IMPL` made (SYNC, ASYNC), internal
     /// 0x9067 children of the group; 0 outside legacy mode.
     pub legacy_shares: [u32; 2],
@@ -2696,10 +2670,6 @@ impl<A: RmAlloc> Table<A> {
             compute_preemption: ComputePreemptMode::Wfi,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
-            zcull_mode: image::DEFAULT_ZCULL_MODE,
-            zcull_ptr: 0,
-            zcull_unverified: false,
-            zcull_restore_pending: false,
         });
         status::OK
     }
@@ -3428,7 +3398,7 @@ impl<A: RmAlloc> Table<A> {
         };
         if self
             .group(client, channel.group)
-            .is_some_and(|group| group.compute_preemption_unverified || group.zcull_unverified)
+            .is_some_and(|group| group.compute_preemption_unverified)
         {
             return status::INVALID_STATE;
         }
@@ -3825,85 +3795,17 @@ impl<A: RmAlloc> Table<A> {
             let external_space = resolver
                 .space(request.client, ch_space)
                 .is_ok_and(|space| space.space.externally_owned);
-            let group_handle = group.handle;
-            let group_id = group.id;
-            let group_in_use = group.in_use;
-            let group_runlist = group.runlist;
-            let (zcull_mode, zcull_ptr) = (group.zcull_mode, group.zcull_ptr);
-            let bracket = !external_space && engine.gr_object_alloc_needs_bracket(ch_gpu);
-            let mut disabled = 0usize;
-            let mut result = status::OK;
-            if bracket && group_in_use {
-                result = engine.runlist_wait(ch_gpu, group_runlist);
-                if result == status::OK {
-                    for channel in self.channels.iter().flatten().filter(|ch| {
-                        !ch.retire_pending
-                            && ch.client == request.client
-                            && ch.group == group_handle
-                            && ch.enabled
-                    }) {
-                        result = engine.disable(ch_gpu, channel.id);
-                        if result != status::OK {
-                            break;
-                        }
-                        disabled += 1;
-                    }
-                }
-                if result == status::OK {
-                    result = engine.preempt_group(ch_gpu, group_id, true, None);
-                }
-            }
-            let mut gr_called = false;
-            if result == status::OK {
-                gr_called = true;
-                result = engine.gr_object_alloc(
-                    ch_gpu,
-                    &GrObject {
-                        group: group_id,
-                        channel: ch_id,
-                        veid: ch_veid,
-                        instance: ch_instance,
-                        external_space,
-                        first_in_group,
-                        zcull_mode,
-                        zcull_ptr,
-                    },
-                );
-            }
-            let write_failed = gr_called && result != status::OK;
-            let mut restore_failed = false;
-            for channel in self
-                .channels
-                .iter_mut()
-                .flatten()
-                .filter(|ch| {
-                    !ch.retire_pending
-                        && ch.client == request.client
-                        && ch.group == group_handle
-                        && ch.enabled
-                })
-                .take(disabled)
-            {
-                if write_failed {
-                    channel.enabled = false;
-                    channel.enable_staged = false;
-                    continue;
-                }
-                let restore = engine.enable(ch_gpu, channel.id);
-                if restore != status::OK {
-                    channel.enabled = false;
-                    channel.enable_staged = false;
-                    restore_failed = true;
-                    if result == status::OK {
-                        result = restore;
-                    }
-                }
-            }
-            if write_failed || restore_failed {
-                if let Some(group) = self.group_mut(request.client, group_handle) {
-                    group.schedule_pending = true;
-                }
-            }
+            let result = engine.gr_object_alloc(
+                ch_gpu,
+                &GrObject {
+                    group: group.id,
+                    channel: ch_id,
+                    veid: ch_veid,
+                    instance: ch_instance,
+                    external_space,
+                    first_in_group,
+                },
+            );
             if result != status::OK {
                 return result;
             }
@@ -3967,8 +3869,6 @@ impl<A: RmAlloc> Table<A> {
                     .space(client, channel.space)
                     .is_ok_and(|space| space.space.externally_owned),
                 first_in_group: last,
-                zcull_mode: group.zcull_mode,
-                zcull_ptr: group.zcull_ptr,
             },
         );
     }
@@ -4502,7 +4402,7 @@ impl<A: RmAlloc> Table<A> {
         if group.runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
             return status::BUSY_RETRY;
         }
-        if group.compute_preemption_unverified || group.zcull_unverified {
+        if group.compute_preemption_unverified {
             return status::INVALID_STATE;
         }
         // kchannelIsSchedulable for every member, before anything else is done: a
@@ -4657,9 +4557,7 @@ impl<A: RmAlloc> Table<A> {
         if st == status::OK {
             if let Some(group) = self.group_mut(client, handle) {
                 group.compute_preemption_restore_pending &= skip_enable;
-                group.zcull_restore_pending &= skip_enable;
-                group.schedule_pending =
-                    group.compute_preemption_restore_pending || group.zcull_restore_pending;
+                group.schedule_pending = group.compute_preemption_restore_pending;
             }
         } else if !submit_attempted {
             self.rollback_schedule_state(
@@ -4845,118 +4743,6 @@ impl<A: RmAlloc> Table<A> {
             group.compute_preemption_unverified = mode_unverified;
             group.compute_preemption_restore_pending |= restore_failed || mode_unverified;
             group.schedule_pending |= group.compute_preemption_restore_pending;
-        }
-        result
-    }
-
-    /// `0x20801208` `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND` on the Pascal runtime:
-    /// `hClient@0`, `hChannel@4`, `vMemPtr@8` (u64), `zcullMode@0x10` (0 GLOBAL,
-    /// 1 NO_CTXSW, 2 SEPARATE_BUFFER). Records the group's zcull state for later MAIN
-    /// clones and writes mode and `vMemPtr >> 8` into the resident MAIN image under the
-    /// disable/preempt bracket.
-    pub fn set_gp107_zcull_bind(
-        &mut self,
-        engine: &mut dyn Engine,
-        gpu: u32,
-        client: u32,
-        params: &[u8],
-    ) -> NvStatus {
-        if params.len() < 24 {
-            return status::INVALID_PARAM_STRUCT;
-        }
-        if word(params, 0) != client {
-            return status::INVALID_CLIENT;
-        }
-        let handle = word(params, 4);
-        let vmem = u64::from(word(params, 8)) | (u64::from(word(params, 12)) << 32);
-        let mode = word(params, 16);
-        if mode > 2 {
-            return status::INVALID_ARGUMENT;
-        }
-        let Some(group) = self.group(client, handle).or_else(|| {
-            let channel = self.channel(client, handle)?;
-            self.group(client, channel.group)
-        }) else {
-            return status::OBJECT_NOT_FOUND;
-        };
-        if group.gpu != gpu {
-            return status::INVALID_OBJECT;
-        }
-        let group_handle = group.handle;
-        let group_id = group.id;
-        let ptr = (vmem >> 8) as u32;
-        let has_main = match engine.gp107_has_gr_main(gpu, group_id) {
-            Ok(has_main) => has_main,
-            Err(status) => return status,
-        };
-        let mut result = status::OK;
-        let mut restore_failed = false;
-        let mut unverified = group.zcull_unverified;
-        let applied = if has_main {
-            let mut disabled = 0usize;
-            if group.in_use {
-                result = engine.runlist_wait(gpu, group.runlist);
-                if result != status::OK {
-                    return result;
-                }
-                for channel in self.members(client, group_handle).filter(|ch| ch.enabled) {
-                    result = engine.disable(gpu, channel.id);
-                    if result != status::OK {
-                        break;
-                    }
-                    disabled += 1;
-                }
-                if result == status::OK {
-                    result = engine.preempt_group(gpu, group_id, true, None);
-                }
-            }
-            if result == status::OK {
-                result = engine.gp107_write_zcull(gpu, group_id, mode, ptr);
-                unverified = result != status::OK
-                    && engine.gp107_write_zcull(gpu, group_id, group.zcull_mode, group.zcull_ptr)
-                        != status::OK;
-            }
-            let applied = result == status::OK;
-            for channel in self
-                .channels
-                .iter_mut()
-                .flatten()
-                .filter(|ch| {
-                    !ch.retire_pending
-                        && ch.client == client
-                        && ch.group == group_handle
-                        && ch.enabled
-                })
-                .take(disabled)
-            {
-                if unverified {
-                    channel.enabled = false;
-                    channel.enable_staged = false;
-                    continue;
-                }
-                let restore = engine.enable(gpu, channel.id);
-                if restore != status::OK {
-                    channel.enabled = false;
-                    channel.enable_staged = false;
-                    restore_failed = true;
-                    if result == status::OK {
-                        result = restore;
-                    }
-                }
-            }
-            applied
-        } else {
-            unverified = false;
-            true
-        };
-        if let Some(group) = self.group_mut(client, group_handle) {
-            if applied {
-                group.zcull_mode = mode;
-                group.zcull_ptr = ptr;
-            }
-            group.zcull_unverified = unverified;
-            group.zcull_restore_pending |= restore_failed || unverified;
-            group.schedule_pending |= group.zcull_restore_pending;
         }
         result
     }
@@ -5527,7 +5313,6 @@ impl<A: RmAlloc> Table<A> {
             }
             group.schedule_pending = false;
             group.compute_preemption_restore_pending = false;
-            group.zcull_restore_pending = false;
         }
         if self.submit_runlist(engine, gpu, runlist) != status::OK {
             for ch in self.channels.iter_mut().flatten() {
@@ -6648,15 +6433,6 @@ impl<A: RmAlloc> RunlistOwner for Table<A> {
             .find(|entry| entry.gpu == gpu && entry.id == group)
             .map(|entry| entry.compute_preemption)
     }
-
-    fn gp107_zcull(&self, gpu: u32, group: u32) -> (u32, u32) {
-        self.groups
-            .iter()
-            .flatten()
-            .find(|entry| entry.gpu == gpu && entry.id == group)
-            .map(|entry| (entry.zcull_mode, entry.zcull_ptr))
-            .unwrap_or((image::DEFAULT_ZCULL_MODE, 0))
-    }
 }
 
 #[cfg(test)]
@@ -6871,10 +6647,6 @@ mod unit_tests {
                 compute_preemption: ComputePreemptMode::Wfi,
                 compute_preemption_unverified: false,
                 compute_preemption_restore_pending: false,
-                zcull_mode: image::DEFAULT_ZCULL_MODE,
-                zcull_ptr: 0,
-                zcull_unverified: false,
-                zcull_restore_pending: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -6988,8 +6760,6 @@ mod unit_tests {
         Preempt(u32),
         Write(u32, ComputePreemptMode),
         Enable(u32),
-        Zcull(u32, u32),
-        GrAlloc(u32),
     }
 
     struct ScheduleRetryEngine {
@@ -7004,10 +6774,6 @@ mod unit_tests {
         preemption_owner_available: bool,
         preemption_mode: Option<ComputePreemptMode>,
         fail_preemption_writes: u8,
-        fail_zcull_writes: u8,
-        zcull_written: Option<(u32, u32)>,
-        bracket_gr_alloc: bool,
-        fail_gr_alloc: bool,
         preemption_ops: std::vec::Vec<PreemptionOp>,
         cilp: bool,
         binds: u32,
@@ -7030,10 +6796,6 @@ mod unit_tests {
                 preemption_owner_available: true,
                 preemption_mode: None,
                 fail_preemption_writes: 0,
-                fail_zcull_writes: 0,
-                zcull_written: None,
-                bracket_gr_alloc: false,
-                fail_gr_alloc: false,
                 preemption_ops: std::vec::Vec::new(),
                 cilp: false,
                 binds: 0,
@@ -7206,28 +6968,8 @@ mod unit_tests {
             }
             status::OK
         }
-        fn gr_object_alloc_needs_bracket(&self, _: u32) -> bool {
-            self.bracket_gr_alloc
-        }
-        fn gp107_write_zcull(&mut self, _: u32, _: u32, mode: u32, ptr: u32) -> NvStatus {
-            self.preemption_ops.push(PreemptionOp::Zcull(mode, ptr));
-            self.zcull_written = Some((mode, ptr));
-            if self.fail_zcull_writes > 0 {
-                self.fail_zcull_writes -= 1;
-                return status::INVALID_STATE;
-            }
+        fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
             status::OK
-        }
-        fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
-            if self.bracket_gr_alloc {
-                self.preemption_ops
-                    .push(PreemptionOp::GrAlloc(object.group));
-            }
-            if self.fail_gr_alloc {
-                status::INVALID_STATE
-            } else {
-                status::OK
-            }
         }
         fn gr_object_free(&mut self, _: u32, _: &GrObject) {}
         fn gr_context_buffers(
@@ -7281,10 +7023,6 @@ mod unit_tests {
             compute_preemption: ComputePreemptMode::Wfi,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
-            zcull_mode: image::DEFAULT_ZCULL_MODE,
-            zcull_ptr: 0,
-            zcull_unverified: false,
-            zcull_restore_pending: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -7512,204 +7250,6 @@ mod unit_tests {
         assert_eq!(engine.preemption_ops, [Enable(2)]);
         assert!(table.channel(client, channel).unwrap().enabled);
         assert!(!table.group(client, group).unwrap().schedule_pending);
-    }
-
-    #[test]
-    fn gp107_zcull_bind_writes_main_under_bracket_and_remembers_state() {
-        use PreemptionOp::{Disable, Enable, Preempt, Zcull};
-        let (client, group, channel) = (0xc1d0_0001, 0xa06c_0001, 0xc06f_0001);
-        let mut table = Table::new();
-        seed_group_and_channel(&mut table, client, group, channel);
-        let second_channel = channel + 1;
-        let slot = table.channels.alloc_slot().unwrap();
-        table.channels[slot] = Some(Channel {
-            handle: second_channel,
-            id: 3,
-            ..table.channel(client, channel).unwrap()
-        });
-        let mut engine = ScheduleRetryEngine::new(None);
-        assert_eq!(
-            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
-            status::OK
-        );
-        engine.preemption_mode = Some(ComputePreemptMode::Wfi);
-        engine.preemption_ops.clear();
-        let mut params = [0u8; 24];
-        put(&mut params, 0, client);
-        put(&mut params, 4, channel);
-        put(&mut params, 8, 0x0420_0000);
-        put(&mut params, 16, 2);
-        assert_eq!(
-            table.set_gp107_zcull_bind(&mut engine, 0, client, &params),
-            status::OK
-        );
-        assert_eq!(
-            engine.preemption_ops,
-            [
-                Disable(2),
-                Disable(3),
-                Preempt(1),
-                Zcull(2, 0x42000),
-                Enable(2),
-                Enable(3)
-            ]
-        );
-        assert_eq!(table.gp107_zcull(0, 1), (2, 0x42000));
-        assert_eq!(engine.zcull_written, Some((2, 0x42000)));
-        // Invalid arguments leave the MAIN image and the bracket untouched.
-        engine.preemption_ops.clear();
-        put(&mut params, 16, 3);
-        assert_eq!(
-            table.set_gp107_zcull_bind(&mut engine, 0, client, &params),
-            status::INVALID_ARGUMENT
-        );
-        put(&mut params, 16, 2);
-        put(&mut params, 0, client + 1);
-        assert_eq!(
-            table.set_gp107_zcull_bind(&mut engine, 0, client, &params),
-            status::INVALID_CLIENT
-        );
-        put(&mut params, 0, client);
-        put(&mut params, 4, 0xdead_beef);
-        assert_eq!(
-            table.set_gp107_zcull_bind(&mut engine, 0, client, &params),
-            status::OBJECT_NOT_FOUND
-        );
-        assert_eq!(
-            table.set_gp107_zcull_bind(&mut engine, 0, client, &params[..20]),
-            status::INVALID_PARAM_STRUCT
-        );
-        assert!(engine.preemption_ops.is_empty());
-        // Without a resident MAIN the state is only carried into the first clone.
-        engine.preemption_mode = None;
-        put(&mut params, 4, channel);
-        put(&mut params, 8, 0x0417_0000);
-        put(&mut params, 16, 1);
-        assert_eq!(
-            table.set_gp107_zcull_bind(&mut engine, 0, client, &params),
-            status::OK
-        );
-        assert!(engine.preemption_ops.is_empty());
-        assert_eq!(table.gp107_zcull(0, 1), (1, 0x41700));
-    }
-
-    #[test]
-    fn gp107_zcull_bind_keeps_members_disabled_when_rollback_fails() {
-        use PreemptionOp::{Disable, Enable, Preempt, Zcull};
-        let (client, group, channel) = (0xc1d0_0001, 0xa06c_0001, 0xc06f_0001);
-        let mut table = Table::new();
-        seed_group_and_channel(&mut table, client, group, channel);
-        let mut engine = ScheduleRetryEngine::new(None);
-        assert_eq!(
-            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
-            status::OK
-        );
-        engine.preemption_mode = Some(ComputePreemptMode::Wfi);
-        engine.preemption_ops.clear();
-        let mut params = [0u8; 24];
-        put(&mut params, 0, client);
-        put(&mut params, 4, channel);
-        put(&mut params, 8, 0x0420_0000);
-        put(&mut params, 16, 2);
-        engine.fail_zcull_writes = 2;
-        assert_eq!(
-            table.set_gp107_zcull_bind(&mut engine, 0, client, &params),
-            status::INVALID_STATE
-        );
-        assert_eq!(
-            engine.preemption_ops,
-            [Disable(2), Preempt(1), Zcull(2, 0x42000), Zcull(1, 0)]
-        );
-        assert!(table.group(client, group).unwrap().zcull_unverified);
-        assert!(!table.channel(client, channel).unwrap().enabled);
-        assert_eq!(
-            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
-            status::INVALID_STATE
-        );
-        // A verified write clears the unverified state; schedule re-enables the member.
-        engine.preemption_ops.clear();
-        engine.fail_zcull_writes = 0;
-        assert_eq!(
-            table.set_gp107_zcull_bind(&mut engine, 0, client, &params),
-            status::OK
-        );
-        assert_eq!(engine.preemption_ops, [Preempt(1), Zcull(2, 0x42000)]);
-        assert_eq!(table.gp107_zcull(0, 1), (2, 0x42000));
-        assert!(!table.group(client, group).unwrap().zcull_unverified);
-        engine.preemption_ops.clear();
-        assert_eq!(
-            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
-            status::OK
-        );
-        assert_eq!(engine.preemption_ops, [Enable(2)]);
-        assert!(table.channel(client, channel).unwrap().enabled);
-    }
-
-    #[test]
-    fn gr_object_alloc_brackets_instance_commit_for_live_pascal_group() {
-        use PreemptionOp::{Disable, Enable, GrAlloc, Preempt};
-        let (client, group, channel) = (0xc1d0_0001, 0xa06c_0001, 0xc06f_0001);
-        let mut table = Table::new();
-        seed_group_and_channel(&mut table, client, group, channel);
-        let second_channel = channel + 1;
-        let slot = table.channels.alloc_slot().unwrap();
-        table.channels[slot] = Some(Channel {
-            handle: second_channel,
-            id: 3,
-            ..table.channel(client, channel).unwrap()
-        });
-        let mut engine = ScheduleRetryEngine::new(None);
-        assert_eq!(
-            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
-            status::OK
-        );
-        engine.preemption_mode = Some(ComputePreemptMode::Wfi);
-        engine.preemption_ops.clear();
-        engine.bracket_gr_alloc = true;
-        let class_on = |_, _| true;
-        let request = ObjectRequest {
-            client,
-            handle: 0xc3c0_0001,
-            parent: channel,
-            class: CLASS_3D_GP100,
-            params: &[],
-            class_on: &class_on,
-        };
-        assert_eq!(
-            table.object_alloc(&mut engine, &DummyResolver, &request),
-            status::OK
-        );
-        assert_eq!(
-            engine.preemption_ops,
-            [
-                Disable(2),
-                Disable(3),
-                Preempt(1),
-                GrAlloc(1),
-                Enable(2),
-                Enable(3)
-            ]
-        );
-
-        // A failed commit leaves the members disabled and requests rescheduling.
-        let mut table = Table::new();
-        seed_group_and_channel(&mut table, client, group, channel);
-        let mut engine = ScheduleRetryEngine::new(None);
-        assert_eq!(
-            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
-            status::OK
-        );
-        engine.preemption_mode = Some(ComputePreemptMode::Wfi);
-        engine.preemption_ops.clear();
-        engine.bracket_gr_alloc = true;
-        engine.fail_gr_alloc = true;
-        assert_eq!(
-            table.object_alloc(&mut engine, &DummyResolver, &request),
-            status::INVALID_STATE
-        );
-        assert_eq!(engine.preemption_ops, [Disable(2), Preempt(1), GrAlloc(1)]);
-        assert!(!table.channel(client, channel).unwrap().enabled);
-        assert!(table.group(client, group).unwrap().schedule_pending);
     }
 
     #[test]
@@ -8302,10 +7842,6 @@ mod unit_tests {
                 compute_preemption: ComputePreemptMode::Wfi,
                 compute_preemption_unverified: false,
                 compute_preemption_restore_pending: false,
-                zcull_mode: image::DEFAULT_ZCULL_MODE,
-                zcull_ptr: 0,
-                zcull_unverified: false,
-                zcull_restore_pending: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -8561,10 +8097,6 @@ mod unit_tests {
             compute_preemption: ComputePreemptMode::Wfi,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
-            zcull_mode: image::DEFAULT_ZCULL_MODE,
-            zcull_ptr: 0,
-            zcull_unverified: false,
-            zcull_restore_pending: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -8953,10 +8485,6 @@ mod unit_tests {
             compute_preemption: ComputePreemptMode::Wfi,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
-            zcull_mode: image::DEFAULT_ZCULL_MODE,
-            zcull_ptr: 0,
-            zcull_unverified: false,
-            zcull_restore_pending: false,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
@@ -9169,10 +8697,6 @@ mod unit_tests {
                 compute_preemption: ComputePreemptMode::Wfi,
                 compute_preemption_unverified: false,
                 compute_preemption_restore_pending: false,
-                zcull_mode: image::DEFAULT_ZCULL_MODE,
-                zcull_ptr: 0,
-                zcull_unverified: false,
-                zcull_restore_pending: false,
                 buffers_unconfirmed: false,
                 buffers_epoch: 0,
             });
