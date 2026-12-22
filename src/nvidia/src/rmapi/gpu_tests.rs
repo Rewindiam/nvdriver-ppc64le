@@ -3520,6 +3520,38 @@ fn gp100_ce_caps_v2_and_engine_partnerlist() {
     );
 }
 
+#[test]
+fn dev_fifo_1707_reports_graphics_zcull_context_properties() {
+    // 0x801707: 12 bytes, in engineId@0, out alignment@4 and size@8.
+    let mut p = [0u8; 12];
+    p[..4].copy_from_slice(&8u32.to_le_bytes());
+    assert_eq!(
+        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut p),
+        Some(status::OK)
+    );
+    assert_eq!(u32::from_le_bytes(p[4..8].try_into().unwrap()), 0x1000);
+    assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 0x4000);
+    // Other engines keep the old zero reply; the sentinel inputs keep their errors.
+    let mut p = [0u8; 12];
+    p[..4].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut p),
+        Some(status::OK)
+    );
+    assert_eq!(&p[4..12], &[0u8; 8]);
+    let mut z = [0u8; 12];
+    assert_eq!(
+        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut z),
+        Some(status::INVALID_ADDRESS)
+    );
+    let mut f = [0u8; 12];
+    f[..4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    assert_eq!(
+        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut f),
+        Some(status::INVALID_ARGUMENT)
+    );
+}
+
 /// Stock 580.196.07 replies to `0x2080183c` (`BUS_GET_PCI_INFO_V2`, 28 bytes), captured with
 /// `tools/ioctl_capture`: (device id word, subsystem word, revision, class code, reply).
 /// ASUS GTX 1080 Ti 10de:1b06 / 1043:85f1 (gdevenyi on #564, PCI bus 02) and EVGA GTX 1080 Ti
