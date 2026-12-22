@@ -81,6 +81,13 @@ pub struct Gp100InfoRom {
     pub ecc_v41: [[u32; 8]; 16],
     /// The `ECC` v4.1 object was read complete from the block file system and decoded.
     pub ecc_v41_valid: bool,
+    /// The InfoROM `EEN` object (id 0xf, 112 bytes) was read complete from the block file
+    /// system; stock 580.178.04 `_nv037353rm` loads it behind the VBIOS `'i'` ECC gate.
+    pub een_valid: bool,
+    /// ECC mode current from the `EEN` object: parity (popcount & 1) of its first non-zero
+    /// 32-bit word (`_nv037098rm` -> `_nv037256rm` -> `_nv057868rm`, `0x20800133` current);
+    /// meaningful only when `een_valid`.
+    pub een_ecc_enabled: bool,
     pub versions: [ObjectVersion; MAX_OBJECTS],
     pub version_count: u8,
 }
@@ -96,6 +103,8 @@ impl Gp100InfoRom {
         obd_valid: false,
         ecc_v41: [[0; 8]; 16],
         ecc_v41_valid: false,
+        een_valid: false,
+        een_ecc_enabled: false,
         versions: [ObjectVersion {
             tag: [0; 3],
             version: 0,
@@ -181,6 +190,8 @@ impl Gp100InfoRom {
             p += 1;
         }
         self.ecc_v41_valid = false;
+        self.een_valid = false;
+        self.een_ecc_enabled = false;
         for v in self.versions.iter_mut() {
             v.tag = [core::hint::black_box(0); 3];
             v.version = 0;
@@ -201,6 +212,8 @@ impl PartialEq for Gp100InfoRom {
             && self.img_valid == other.img_valid
             && self.obd_valid == other.obd_valid
             && self.ecc_v41_valid == other.ecc_v41_valid
+            && self.een_valid == other.een_valid
+            && self.een_ecc_enabled == other.een_ecc_enabled
             && {
                 let mut ok = true;
                 let mut p = 0usize;
@@ -611,6 +624,29 @@ fn read_area<F: FnMut(u64) -> u32>(prom: &mut Prom<F>, out: &mut Gp100InfoRom) -
     collect_versions(prom, base, size, out)
 }
 
+/// Decodes the ECC mode from a block-FS InfoROM `EEN` object (id 0xf, 112 bytes: 8-byte
+/// header + 26 little-endian 32-bit words). Stock 580.178.04 `_nv037098rm` (`0x68e10f0`,
+/// exact port [`crate::gpu::vbios_devinit::inforom_first_nonzero_parity`]) scans the words for
+/// the first non-zero one and returns `popcount(word) & 1`; `_nv037256rm` maps that bit to
+/// ECC mode current (`_nv057868rm`, `0x20800133`). Returns `None` unless the header names
+/// `EEN` with size 112.
+#[inline(never)]
+pub fn een_ecc_enabled_from_object(raw: &[u8]) -> Option<bool> {
+    if raw.len() < 112 || &raw[..3] != b"EEN" || crate::le::idx::u16(raw, 5) != 112 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < 26 {
+        let off = 8 + i * 4;
+        let w = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        if w != 0 {
+            return Some((w.count_ones() & 1) != 0);
+        }
+        i += 1;
+    }
+    Some(false)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -958,5 +994,40 @@ mod tests {
             )
         );
         assert_eq!(parts[1], [5, 1, 0, 0, 0, 0, 33, 102]);
+    }
+    #[test]
+    fn een_object_parity_gives_stock_ecc_mode() {
+        // Captured EEN objects (112 B): header "EEN", v1, size 0x70, then 26 words.
+        let mut enabled = [0xffu8; 112];
+        enabled[..8].copy_from_slice(&[0x45, 0x45, 0x4e, 0x01, 0x00, 0x70, 0x00, 0x03]);
+        enabled[8..12].copy_from_slice(&0xffff_fffeu32.to_le_bytes()); // 03:00.0
+        let mut disabled = enabled;
+        disabled[8..12].copy_from_slice(&0xffff_fffcu32.to_le_bytes()); // 02:00.0
+        assert_eq!(een_ecc_enabled_from_object(&enabled), Some(true));
+        assert_eq!(een_ecc_enabled_from_object(&disabled), Some(false));
+        // All-zero words: parity 0; bad tag/size or short buffer: None.
+        let mut zeros = enabled;
+        zeros[8..].fill(0);
+        assert_eq!(een_ecc_enabled_from_object(&zeros), Some(false));
+        let mut bad = enabled;
+        bad[1] = b'X';
+        assert_eq!(een_ecc_enabled_from_object(&bad), None);
+        assert_eq!(een_ecc_enabled_from_object(&enabled[..111]), None);
+
+        // Reassembled through the block-FS reader exactly like the driver does.
+        let mut im = Image::new(0x1_0000);
+        im.block(0x06, b"EEN", 0, 1, &enabled);
+        let bytes = &im.bytes;
+        let mut buf = [0u8; 4096];
+        let got = read_object_into(
+            |addr| {
+                let at = (addr - PROM_BASE) as usize;
+                u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+            },
+            b"EEN",
+            &mut buf,
+        );
+        assert_eq!(got, Some(112));
+        assert_eq!(een_ecc_enabled_from_object(&buf[..112]), Some(true));
     }
 }

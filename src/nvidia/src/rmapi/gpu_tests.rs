@@ -28422,4 +28422,44 @@ fn passthru_virtualization_mode_matches_580_rm() {
     assert_eq!(word(&params, 0), 1); // NV0080_CTRL_GPU_VIRTUALIZATION_MODE_PASSTHROUGH
     assert_eq!(params[4], 0); // isGridBuild = false
     assert_eq!(&params[5..8], &[0xff, 0xff, 0xff]);
+    #[test]
+    fn gp100_ecc_mode_follows_inforom_een_parity_on_attach() {
+        let ir_off: &'static crate::gpu::gp100_inforom::Gp100InfoRom = std::boxed::Box::leak(
+            std::boxed::Box::new(crate::gpu::gp100_inforom::Gp100InfoRom {
+                een_valid: true,
+                een_ecc_enabled: false,
+                ..crate::gpu::gp100_inforom::Gp100InfoRom::EMPTY
+            }),
+        );
+        let ir_on: &'static crate::gpu::gp100_inforom::Gp100InfoRom = std::boxed::Box::leak(
+            std::boxed::Box::new(crate::gpu::gp100_inforom::Gp100InfoRom {
+                een_valid: true,
+                een_ecc_enabled: true,
+                ..crate::gpu::gp100_inforom::Gp100InfoRom::EMPTY
+            }),
+        );
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = 0x15f8;
+        gpu.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut values = [0xbadf_5040u32; super::node::ATTACH_REGISTERS.len()];
+        values[0] = 0xa;
+        values[1] = 1;
+        for (ir, want) in [(ir_off, false), (ir_on, true)] {
+            node.gpus.facts_mut(0xb300).unwrap().gp100_inforom = Some(ir);
+            values[22] = 0x111; // FBPA ECC_CONTROL on both cards: bit 0 set
+            node.gpu_attach_registers(0, &values).unwrap();
+            assert_eq!(node.gpus.facts(0xb300).unwrap().ecc_enabled, want);
+        }
+        // Without EEN (not GP100 / no InfoROM): the attach register bit 0 still decides.
+        node.gpus.facts_mut(0xb300).unwrap().gp100_inforom = None;
+        values[22] = 0x111;
+        node.gpu_attach_registers(0, &values).unwrap();
+        assert!(node.gpus.facts(0xb300).unwrap().ecc_enabled);
+        values[22] = 0x110;
+        node.gpu_attach_registers(0, &values).unwrap();
+        assert!(!node.gpus.facts(0xb300).unwrap().ecc_enabled);
+    }
 }

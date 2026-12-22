@@ -6852,7 +6852,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         facts.gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping::from_registers(
             &fs_words,
         ));
-        facts.ecc_enabled = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
+        let attach_ecc = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
+        // GP100: stock `0x20800133` current follows the InfoROM `EEN` object parity
+        // (`_nv037256rm` -> `_nv037098rm`); keep it once activation has read the object.
+        facts.ecc_enabled = if facts.is_gp100() {
+            match facts.gp100_inforom {
+                Some(ir) if ir.een_valid => ir.een_ecc_enabled,
+                _ => attach_ecc,
+            }
+        } else {
+            attach_ecc
+        };
         let mut active_nvlink_mask = 0u32;
         for (link, &val) in values[23..29].iter().enumerate() {
             if (val >> 20) != 0xbad && (val & 0xff) == 3 {
