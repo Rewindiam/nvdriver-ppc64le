@@ -20,7 +20,9 @@
 #
 # Usage:
 #   build_replay.py --bus 02 --surface DIR/surface-02.bin --emitted DIR/emitted/card1 \
-#       --bodies DIR/bodies --out DIR/ready [--allow-stubs] [--rom FILE]
+#       --bodies DIR/bodies --out DIR/ready --report-dir DIR/reports [--allow-stubs] [--rom FILE]
+#   (reports default to DIR/reports next to --out, never inside --out: the
+#    NV_RS_P100_IMAGES test parses every entry of --out)
 #   build_replay.py --check DIR/ready/gp100-replay-02.bin
 #   build_replay.py --selftest            # offline format check on synthetic data
 #
@@ -219,6 +221,13 @@ def verify_image(blob):
     return not errors, errors, summary
 
 
+def report_directory(outdir, report_dir=None):
+    """Reports go outside --out so NV_RS_P100_IMAGES sees only gp100-replay-*.bin images."""
+    if report_dir:
+        return Path(report_dir)
+    return Path(outdir).parent / "reports"
+
+
 def selftest():
     """Offline format self-test: synthetic surface + stubs, checks verify_image."""
     size_surface = 0x207A00
@@ -246,6 +255,12 @@ def selftest():
         return 1
     except LookupError:
         pass
+    if report_directory("/tmp/out/ready") != Path("/tmp/out/reports"):
+        print("SELFTEST FAIL: default report directory must stay outside --out")
+        return 1
+    if report_directory("/tmp/out/ready", "/tmp/out/rep") != Path("/tmp/out/rep"):
+        print("SELFTEST FAIL: explicit --report-dir ignored")
+        return 1
     print(f"SELFTEST OK: {summary['count']} records, {summary['total']} B, sha256={summary['sha256'][:16]}…, "
           f"stubs={report['stubs']}, record-0 used={summary['records'][0]['used']}")
     return 0
@@ -258,10 +273,10 @@ def main(argv=None):
     ap.add_argument("--emitted", help="emitted/cardN directory (<offset:06x>.bin files for #1..9)")
     ap.add_argument("--bodies", help="directory with <stock>.bin bodies (#11/#24/#40)")
     ap.add_argument("--rom", help="VBIOS ROM of this card (for the report/sha256 only)")
-    ap.add_argument("--out", help="output directory for gp100-replay-<bus>.bin and the report")
-    ap.add_argument("--report-dir", help="separate directory for report.json (for the NV_RS_P100_IMAGES test "
-                                         "only gp100-replay-*.bin must be in --out: the test reads all "
-                                         "read_dir entries)")
+    ap.add_argument("--out", help="output directory for gp100-replay-<bus>.bin (images only)")
+    ap.add_argument("--report-dir", help="directory for the JSON report (default: <parent of --out>/reports; "
+                                         "must stay outside --out: the NV_RS_P100_IMAGES test reads all "
+                                         "read_dir entries as images)")
     ap.add_argument("--allow-stubs", action="store_true", help="allow zero stubs for bodies (marked in the report)")
     ap.add_argument("--check", metavar="FILE", help="verify an existing GP1RPLY2 image")
     ap.add_argument("--selftest", action="store_true", help="offline self-test on synthetic data")
@@ -303,7 +318,7 @@ def main(argv=None):
         "allow_stubs": args.allow_stubs,
         "output": str(outfile),
     })
-    report_dir = Path(args.report_dir) if args.report_dir else outdir
+    report_dir = report_directory(outdir, args.report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
     (report_dir / f"gp100-replay-{args.bus}.report.json").write_text(
         json.dumps(report, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
