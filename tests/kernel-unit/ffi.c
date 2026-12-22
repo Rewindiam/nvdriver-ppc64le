@@ -145,6 +145,30 @@ bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32) {}
 int nv_rs_firmware_request(void *, const uint8_t *, const uint8_t **, size_t *, void **) { return -ENOENT; }
+/* The optional-file request has the same loader answer as the plain one here. */
+int nv_rs_firmware_request_nowarn(void *pci, const uint8_t *name, const uint8_t **data, size_t *size, void **handle)
+{
+    return nv_rs_firmware_request(pci, name, data, size, handle);
+}
+/* Diagnostic notes only; no device and no log sink in the host harness. */
+void nv_rs_rmapi_close_note(u32 code, u32 value)
+{
+    (void)code;
+    (void)value;
+}
+/* Host harness programs no BAR mappings: the C helper's answer for "not ready". */
+int nv_rs_rmapi_p2p_bus_addr(u32 owner_gpu, u32 accessor_gpu, u32 bar_index, u64 *out)
+{
+    (void)owner_gpu;
+    (void)accessor_gpu;
+    (void)out;
+    return bar_index > 1 ? -EINVAL : -ENOENT;
+}
+/* Leaking backing pages on failed L2 eviction has no meaning for host page tokens. */
+void nv_rs_rmapi_os_retain_unevicted_pages(u64 token)
+{
+    (void)token;
+}
 void nv_rs_firmware_release(void *) {}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
