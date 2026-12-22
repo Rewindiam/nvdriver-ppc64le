@@ -14292,12 +14292,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_system_execute_v2(gpu.temp_celsius, params)
             }
             // 0x2080852e `_nv057638rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_INFO (528 B R580 / 1432 B R620).
+            // GP100 (Tesla P100) has no fan cooler: stock 580.196.07 reports Fan Speed N/A
+            // (GET_STATUS -> NOT_SUPPORTED, GET_INFO -> zero-filled OK). Do not report 0 %.
             ctrl_ext4::CMD_THERM_852E => {
-                crate::rmapi::nvml_ctrl::fan_cooler_get_info(gpu.live_fan_pwm_fxp16, params)
+                let live_fan = if gpu.is_gp100() {
+                    None
+                } else {
+                    gpu.live_fan_pwm_fxp16
+                };
+                crate::rmapi::nvml_ctrl::fan_cooler_get_info(live_fan, params)
             }
             // 0x2080852f `_nv057639rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS (776 B R580 / 844 B R620).
             ctrl_ext2::CMD_THERM_852F => {
-                crate::rmapi::nvml_ctrl::fan_cooler_get_status(gpu.live_fan_pwm_fxp16, params)
+                let live_fan = if gpu.is_gp100() {
+                    None
+                } else {
+                    gpu.live_fan_pwm_fxp16
+                };
+                crate::rmapi::nvml_ctrl::fan_cooler_get_status(live_fan, params)
             }
             ctrl_ext7::CMD_DEV_1104 | CMD_GR_INFO if gpu.is_gv100() => {
                 let Some(entries) = gr_info_list(params, self.nested) else {
