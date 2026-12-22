@@ -678,6 +678,16 @@ pub fn clear_pgraph_exceptions(
 pub trait FatalFaultSink {
     fn can_accept(&mut self) -> bool;
     fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32);
+
+    /// Pascal MMU fault units pending in `NV_PFIFO_INTR_MMU_FAULT_ID` (`0x259c`).
+    /// Called before the register is acknowledged: queue every unit that can be
+    /// accepted (Pascal: the `queue_pascal_mmu_faults` RC capture) and return the mask
+    /// of units actually captured. Only those units are W1C-cleared; the rest stay
+    /// pending for the next service. The default acknowledges all units, preserving
+    /// the GV100 path where no capture sink is attached.
+    fn capture_pascal_mmu_faults<R: RegisterIo>(&mut self, _io: &mut R, units: u32) -> u32 {
+        units
+    }
 }
 
 impl FatalFaultSink for () {
@@ -1275,10 +1285,21 @@ impl StormGuardedServicer {
             }
             // Match stock `_nv028230rm` (`0x54a8a0`) + `_nv028072rm` (`0x554310`):
             // read detail status registers before W1C on `PFIFO_INTR_0`.
+            // On Pascal the pending units must be captured for RC before their W1C;
+            // ack only the units the sink actually captured and defer the rest.
+            let mut defer_mmu = false;
             if (fifo & PFIFO_INTR_0_MMU_FAULT) != 0 {
                 let fault_id = io.read32(PFIFO_INTR_MMU_FAULT_ID)?;
                 if fault_id != 0 && fault_id != u32::MAX {
-                    io.write32(PFIFO_INTR_MMU_FAULT_ID, fault_id)?;
+                    let captured = sink.capture_pascal_mmu_faults(io, fault_id);
+                    let clear = fault_id & captured;
+                    if clear != 0 {
+                        io.write32(PFIFO_INTR_MMU_FAULT_ID, clear)?;
+                    }
+                    if (fault_id & !captured) != 0 {
+                        defer_mmu = true;
+                        deferred_for_batch = true;
+                    }
                 }
             }
             if (fifo & 0x0000_0001) != 0 {
@@ -1333,7 +1354,7 @@ impl StormGuardedServicer {
                 io.write32(PFIFO_INTR_0, other_fifo)?;
             }
             outcome.pfifo_serviced |= fifo;
-            if defer_sched_bit || defer_pbdma {
+            if defer_sched_bit || defer_pbdma || defer_mmu {
                 break;
             }
         }
@@ -3626,5 +3647,128 @@ mod tests {
             summary2.fatal_xid_code(),
             Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
         );
+    }
+
+    struct MmuFaultGpu {
+        units: u32,
+        pfifo: u32,
+        order: std::rc::Rc<std::cell::RefCell<std::vec::Vec<(&'static str, u32)>>>,
+    }
+
+    impl MmuFaultGpu {
+        fn new(units: u32) -> Self {
+            Self {
+                units,
+                pfifo: PFIFO_INTR_0_MMU_FAULT,
+                order: std::rc::Rc::new(std::cell::RefCell::new(std::vec::Vec::new())),
+            }
+        }
+    }
+
+    impl RegisterIo for MmuFaultGpu {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                PFIFO_INTR_0 => self.pfifo,
+                PFIFO_INTR_MMU_FAULT_ID => self.units,
+                PMC_INTR_0 => {
+                    if self.pfifo != 0 {
+                        PMC_BIT_PFIFO
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            })
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                PFIFO_INTR_0 => {
+                    self.order.borrow_mut().push(("fifo", value));
+                    self.pfifo &= !value;
+                }
+                PFIFO_INTR_MMU_FAULT_ID => {
+                    self.order.borrow_mut().push(("w1c", value));
+                    self.units &= !value;
+                    if self.units == 0 {
+                        self.pfifo &= !PFIFO_INTR_0_MMU_FAULT;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct CaptureSink {
+        order: std::rc::Rc<std::cell::RefCell<std::vec::Vec<(&'static str, u32)>>>,
+        accept: u32,
+    }
+
+    impl FatalFaultSink for CaptureSink {
+        fn can_accept(&mut self) -> bool {
+            true
+        }
+        fn record(&mut self, _summary: PgraphExceptionSummary, _xid_code: u32) {}
+        fn capture_pascal_mmu_faults<R: RegisterIo>(&mut self, _io: &mut R, units: u32) -> u32 {
+            self.order.borrow_mut().push(("capture", units));
+            units & self.accept
+        }
+    }
+
+    #[test]
+    fn pascal_mmu_fault_units_are_captured_before_w1c() {
+        let mut gpu = MmuFaultGpu::new(0b0101);
+        let mut sink = CaptureSink {
+            order: gpu.order.clone(),
+            accept: 0b0001,
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO);
+        let mut out = ServiceOutcome::default();
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .expect("service succeeds");
+        let log = gpu.order.borrow().clone();
+        assert_eq!(
+            log,
+            std::vec![("capture", 0b0101), ("w1c", 0b0001)],
+            "W1C must follow capture and clear only captured units"
+        );
+        assert_eq!(gpu.units, 0b0100, "uncaptured unit stays pending");
+        assert_eq!(svc.active_mask, PMC_BIT_PFIFO);
+        assert_eq!(
+            svc.stuck_mask, 0,
+            "deferred MMU fault must not quarantine PFIFO"
+        );
+    }
+
+    #[test]
+    fn pascal_mmu_fault_units_stay_pending_when_capture_is_full() {
+        let mut gpu = MmuFaultGpu::new(0b1000);
+        let mut sink = CaptureSink {
+            order: gpu.order.clone(),
+            accept: 0,
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO);
+        let mut out = ServiceOutcome::default();
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .expect("service succeeds");
+        let log = gpu.order.borrow().clone();
+        assert_eq!(log, std::vec![("capture", 0b1000)]);
+        assert_eq!(gpu.units, 0b1000, "no unit is W1C-cleared without capture");
+        assert_eq!(gpu.pfifo, PFIFO_INTR_0_MMU_FAULT);
+        assert_eq!(svc.active_mask, PMC_BIT_PFIFO);
+        assert_eq!(svc.stuck_mask, 0);
+    }
+
+    #[test]
+    fn default_fault_sink_preserves_gv100_mmu_clear_behavior() {
+        let mut gpu = MmuFaultGpu::new(0b1010);
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO);
+        let out = svc.thread_service(&mut gpu).expect("service succeeds");
+        let log = gpu.order.borrow().clone();
+        assert_eq!(log, std::vec![("w1c", 0b1010)]);
+        assert_eq!(gpu.units, 0);
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(svc.active_mask, PMC_BIT_PFIFO);
     }
 }
