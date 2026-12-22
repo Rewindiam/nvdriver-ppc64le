@@ -675,13 +675,12 @@ fn gpu_016c(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x00801707` (`_nv022185rm` -> `_nv022186rm`): `u32@0 == 0` -> `INVALID_ADDRESS`,
-/// `0xffffffff` -> `INVALID_ARGUMENT`. Otherwise the stock 580 handler clears `u32@4`/`u32@8`
-/// and returns `OK` (it fills them with maxima over the GPU engines; with no legacy engine
-/// children they stay 0). libnvidia-eglcore sends `u32@0 = 8` while setting up the GR engine;
-/// the earlier GV100-REA `NOT_SUPPORTED` left `ctx->0x564` without bit `0x02000000` (no object
-/// from `a75a90`), so `glBufferData` returned GL_OUT_OF_MEMORY (0x505) and `glDrawArrays`
-/// crashed on a NULL vertex base.
+/// `0x00801707` `NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES` (`_nv022185rm` ->
+/// `_nv022186rm`): in `engineId` (bits 4:0), out `alignment@4`, `size@8`.
+/// Stock 580.178.04 `_nv032909rm` gives GRAPHICS_ZCULL (8) alignment 0x1000 and the ZCULL
+/// context size from `_nv033155rm`; eglcore rejects a zero size before allocating the ZCULL
+/// context buffer (`a35890`: `cmpq $0, struct+0x30`). Other engines keep 0. `u32@0 == 0` ->
+/// `INVALID_ADDRESS`, `0xffffffff` -> `INVALID_ARGUMENT`.
 #[inline(never)]
 fn dev_fifo_1707(params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
@@ -690,9 +689,14 @@ fn dev_fifo_1707(params: &mut [u8]) -> NvStatus {
     match get_u32(params, 0) {
         0 => status::INVALID_ADDRESS,
         0xffff_ffff => status::INVALID_ARGUMENT,
-        _ => {
-            put_u32(params, 4, 0);
-            put_u32(params, 8, 0);
+        engine => {
+            let (alignment, size) = if engine & 0x1f == 8 {
+                (0x1000, 0x4000)
+            } else {
+                (0, 0)
+            };
+            put_u32(params, 4, alignment);
+            put_u32(params, 8, size);
             status::OK
         }
     }
