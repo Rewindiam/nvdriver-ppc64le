@@ -3969,6 +3969,16 @@ impl LiveEngine {
             self.vram_cursor = saved_cursor;
             return None;
         }
+        // The saved golden GR context (used by a native channel without a private MAIN
+        // clone) reads the three global GR buffers at their global VAs; map them into
+        // this space root as well, or the first GR work faults (Xid 31, VA limit).
+        if self.gp107_graphics.is_some()
+            && self.uses_mmu_v2()
+            && self.map_global_ctx_in_pdb(root).is_err()
+        {
+            self.vram_cursor = saved_cursor;
+            return None;
+        }
         if self.native_space_pdbs.push((space_id, root)).is_none() {
             self.vram_cursor = saved_cursor;
             return None;
@@ -6809,11 +6819,13 @@ impl LiveEngine {
     }
 
     /// Maps the 3 global GR circular buffers (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`)
-    /// referenced by the saved golden context image into a stock-UVM-owned VRAM V2 page
-    /// directory (`pde3`), walking existing PDEs via PRAMIN without clobbering any
-    /// UVM-created entries, then flushes the bus and invalidates the GV100 MMU TLB.
+    /// referenced by the saved golden context image into a VRAM V2 page directory
+    /// (`pde3`), walking existing PDEs via PRAMIN without clobbering any entries.
+    /// A native (non-UVM) graphics channel has no other way to reach them: the saved
+    /// golden context names their VAs and FECS loads it for a channel without a private
+    /// MAIN clone, so every native graphics VA space needs these mappings.
     #[inline(never)]
-    pub fn uvm_map_global_ctx_in_pde3(&mut self, pde3: u64) -> Result<(), NvStatus> {
+    fn map_global_ctx_in_pdb(&mut self, pde3: u64) -> Result<(), NvStatus> {
         use nv_rs_core::uvm::mmu_v2;
         use nv_rs_core::uvm::va_space::Protection;
 
@@ -6856,8 +6868,17 @@ impl LiveEngine {
         Ok(())
     }
 
+    /// Maps the 3 global GR circular buffers (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`)
+    /// referenced by the saved golden context image into a stock-UVM-owned VRAM V2 page
+    /// directory (`pde3`), walking existing PDEs via PRAMIN without clobbering any
+    /// UVM-created entries, then flushes the bus and invalidates the GV100 MMU TLB.
+    #[inline(never)]
+    pub fn uvm_map_global_ctx_in_pde3(&mut self, pde3: u64) -> Result<(), NvStatus> {
+        self.map_global_ctx_in_pdb(pde3)
+    }
+
     /// Whether mapping `globals` below `pde3` needs any new directory or table: a read-only
-    /// walk of the existing entries (the same reads `uvm_map_global_ctx_in_pde3` does).
+    /// walk of the existing entries (the same reads `map_global_ctx_in_pdb` does).
     fn global_ctx_needs_tables(&self, pde3: u64, globals: &[(u64, u64, u64); 3]) -> bool {
         use nv_rs_core::uvm::mmu_v2;
         let entry = |engine: &Self, addr: u64| {
