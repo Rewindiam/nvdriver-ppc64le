@@ -13589,23 +13589,33 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 //   NV_ERR_NOT_SUPPORTED (+0x8b6), with either set it leaves the gate
                 //   (`jne +0x7ac`) [D];
                 // - before that (+0x767), when no unit record is enabled it returns
-                //   NV_ERR_NOT_SUPPORTED if GPU+0x22e0 is null or the InfoROM object 0xf
-                //   lookup (`_nv037256rm`) fails [D]. That path is not modelled here: a board
-                //   with ECC off and no gate still gets the all-zero OK reply below.
+                //   NV_ERR_NOT_SUPPORTED if GPU+0x22e0 (the InfoROM store) is null or the
+                //   InfoROM object 0xf lookup (`_nv037256rm`) fails [D]. A board with the
+                //   InfoROM present and a valid `EEN` object passes the lookup and gets the
+                //   all-zero OK reply below: on the Tesla P100 02:00.0 the `EEN` parity
+                //   disables ECC (`ecc_enabled == false`) yet libnvidia-ml's
+                //   `nvmlDeviceGetEccMode` (`0x82d00` -> `0xc8190` -> `0xc7f50` ->
+                //   `0x2080012f`) maps a NOT_SUPPORTED here to NVML_ERROR_NOT_SUPPORTED
+                //   (N/A), while OK + zero unit records yields Disabled/Disabled, matching
+                //   stock 580.196.07. The same EEN-less reply stays NOT_SUPPORTED on
+                //   boards without a valid `EEN` (GA10x consumer, etc.).
                 // GSP-RM is asked first (gsp_route::pre). This local fallback
                 // runs only when GSP-RM itself returned NOT_SUPPORTED, so
                 // `ecc_enabled` here is the pre-GSP/fallback signal, not a
                 // default for a live GSP reply. A GSP reply carrying enabled
                 // units never reaches this branch.
+                let gp100_een_valid = gpu.gp100_pcie_16gb_inforom().is_some_and(|ir| ir.een_valid);
                 if !gpu.props.is_virtual
                     && !gpu.props.simulation[3]
                     && !gpu.props.simulation[4]
-                    && (gpu.vbios_ecc_capable == Some(false) || !gpu.ecc_enabled)
+                    && (gpu.vbios_ecc_capable == Some(false)
+                        || (!gpu.ecc_enabled && !gp100_een_valid))
                 {
-                    // No ECC unit record is enabled (or the VBIOS gate says the
-                    // board is not ECC-capable): stock answers NOT_SUPPORTED
-                    // before filling any unit status. This is the GA10x consumer
-                    // reply too, not just the pre-GSP path.
+                    // The VBIOS gate says the board is not ECC-capable, or no ECC
+                    // unit record is enabled and the InfoROM `EEN` lookup fails:
+                    // stock answers NOT_SUPPORTED before filling any unit status.
+                    // This is the GA10x consumer reply too, not just the pre-GSP
+                    // path.
                     return status::NOT_SUPPORTED;
                 }
                 let p100_pcie_16gb = gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8;

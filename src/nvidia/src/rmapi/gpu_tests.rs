@@ -3679,8 +3679,9 @@ fn ecc_status_not_supported_when_vbios_ecc_gate_is_clear() {
 /// (`Some(true)`), or the GPU is virtual, the prior reply is kept.
 #[test]
 fn ecc_status_not_supported_when_ecc_is_disabled() {
-    // GA102 consumer board: ECC not enabled and the VBIOS gate is not a
-    // positive capability. Stock answers 0x56, not an all-zero OK.
+    // GA102 consumer board: ECC not enabled, the VBIOS gate is not a positive
+    // capability and there is no InfoROM `EEN` object (the `_nv037256rm` lookup
+    // fails): stock answers 0x56, not an all-zero OK.
     let (st, reply) = ecc_status_reply(0x1720_00a1, 0x2204, |f| {
         f.ecc_enabled = false;
         f.vbios_ecc_capable = None;
@@ -3737,8 +3738,10 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
 
 /// `0x2080012f` on the Tesla P100 PCIe 16 GB (10de:15f8) with ECC on: stock 580.178.04 flags
 /// the unit records 0, 1, 3, 7 and 8 and nothing else in the 1464-byte reply [O]. With ECC
-/// off nothing is flagged; the 12 GB board (10de:15f7, not observed) and GV100 keep the
-/// six records 0, 1, 3, 4, 5, 6.
+/// off and no InfoROM `EEN` object (the lookup fails) nothing is flagged and stock answers
+/// 0x56; a valid `EEN` whose parity disables ECC answers all-zero OK, see
+/// `gp100_ecc_status_with_een_disabled_answers_ok_zero_records`. The 12 GB board
+/// (10de:15f7, not observed) and GV100 keep the six records 0, 1, 3, 4, 5, 6.
 #[test]
 fn gp100_pcie_16gb_ecc_status_flags_units_0_1_3_7_8() {
     let flagged = |reply: &[u8]| {
@@ -3771,6 +3774,54 @@ fn gp100_pcie_16gb_ecc_status_flags_units_0_1_3_7_8() {
     let (st, reply) = ecc_status_reply(0x1400_00a1, 0x1db5, |f| f.ecc_enabled = true);
     assert_eq!(st, 0);
     assert_eq!(flagged(&reply), prior);
+}
+
+/// `0x2080012f` on the Tesla P100 PCIe 16 GB (10de:15f8) with the InfoROM `EEN` parity
+/// disabling ECC (card 02:00.0: `ecc_enabled=false`, VBIOS gate set): stock `_nv031075rm`
+/// passes the `_nv037256rm` lookup and returns OK with every unit record clear. libnvidia-ml
+/// `nvmlDeviceGetEccMode` (`0xc8190` -> `0xc7f50` -> `0x2080012f`) maps 0x56 to
+/// NVML_ERROR_NOT_SUPPORTED (N/A) and only this OK reply to Disabled/Disabled, as stock
+/// 580.196.07 shows on 02:00.0. Without the `EEN` object the reply stays 0x56.
+#[test]
+fn gp100_ecc_status_with_een_disabled_answers_ok_zero_records() {
+    let een_off: &'static crate::gpu::gp100_inforom::Gp100InfoRom = std::boxed::Box::leak(
+        std::boxed::Box::new(crate::gpu::gp100_inforom::Gp100InfoRom {
+            een_valid: true,
+            een_ecc_enabled: false,
+            ..crate::gpu::gp100_inforom::Gp100InfoRom::EMPTY
+        }),
+    );
+    let (st, reply) = ecc_status_reply(0x1300_00a1, 0x15f8, |f| {
+        f.ecc_enabled = false;
+        f.vbios_ecc_capable = Some(true);
+        f.gp100_inforom = Some(een_off);
+    });
+    assert_eq!(st, 0);
+    assert!(reply.iter().all(|&b| b == 0));
+    // No InfoROM `EEN` object: the lookup fails, stock answers 0x56.
+    let (st, reply) = ecc_status_reply(0x1300_00a1, 0x15f8, |f| {
+        f.ecc_enabled = false;
+        f.vbios_ecc_capable = Some(true);
+    });
+    assert_eq!(st, status::NOT_SUPPORTED.0);
+    assert!(reply.iter().all(|&b| b == 0));
+    // A valid `EEN` whose parity enables ECC still flags the P100 units.
+    let een_on: &'static crate::gpu::gp100_inforom::Gp100InfoRom = std::boxed::Box::leak(
+        std::boxed::Box::new(crate::gpu::gp100_inforom::Gp100InfoRom {
+            een_valid: true,
+            een_ecc_enabled: true,
+            ..crate::gpu::gp100_inforom::Gp100InfoRom::EMPTY
+        }),
+    );
+    let (st, reply) = ecc_status_reply(0x1300_00a1, 0x15f8, |f| {
+        f.ecc_enabled = true;
+        f.vbios_ecc_capable = Some(true);
+        f.gp100_inforom = Some(een_on);
+    });
+    assert_eq!(st, 0);
+    for off in [0x00usize, 0x28, 0x78, 0x118, 0x140] {
+        assert_eq!(word(&reply, off), 0x0001_0101, "P100 unit at {off:#x}");
+    }
 }
 
 #[test]
