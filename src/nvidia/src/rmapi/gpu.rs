@@ -9415,6 +9415,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
                         // writes `vaspaceGetVaLimit` of it at 0x208, so on a version 1 chip the
                         // limit is 40 bits for both selectors.
                         space: device_default_space(self.gpus, &device),
+                        space_id: device.default_space_id,
                         directory: None,
                     })
                 }
@@ -9457,6 +9458,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             space: match entry.space {
                 Constructed::New(space) | Constructed::DeviceDefault(space) => space,
             },
+            space_id: entry.space_id,
             directory: entry.directory,
         })
     }
@@ -12338,6 +12340,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let space_pdb_opt = match resolved_dir {
                         Ok(Some((_, dir))) if dir.sysmem => None,
                         Ok(Some((_, dir))) => Some(dir.address),
+                        // Destroy has no engine handle to allocate/query a native per-space
+                        // root; sparse virtual reservations are still recorded under the
+                        // default-key `(gpu, 0)` stamp, so cleanup matches allocation.
                         Ok(None) => Some(0),
                         Err(_) => None,
                     };
