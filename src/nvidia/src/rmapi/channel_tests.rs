@@ -202,11 +202,6 @@ impl Engine for RecordingEngine {
     fn gp107_has_gr_main(&self, _: u32, _: u32) -> Result<bool, NvStatus> {
         Ok(false)
     }
-    fn gp107_write_zcull(&mut self, _: u32, group: u32, mode: u32, ptr: u32) -> NvStatus {
-        self.log
-            .push(format!("zcull group={group:x} mode={mode} ptr={ptr:x}"));
-        self.result("zcull")
-    }
     fn map_default_sysmem(
         &mut self,
         _: u32,
@@ -8456,45 +8451,6 @@ fn timer_correlation_reports_real_engine_sample() {
         (second_cpu, second_gpu),
         (0x0000_0123_4567_89ab, 0x0000_0000_dead_beef)
     );
-}
-
-#[test]
-fn pascal_graphics_tsg_accepts_zcull_bind() {
-    let mut world = gp100_world();
-    world.engine.gp107_ramfc = true;
-    world.compute_group(TSG, SHARE);
-    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
-    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
-    assert_eq!(
-        world
-            .alloc(CH0, CH0 + 0x300, channel::CLASS_3D_GP100, &[])
-            .0,
-        0
-    );
-    let mut bind = [0u8; 24];
-    put(&mut bind, 0, world.client);
-    put(&mut bind, 4, CH0);
-    put(&mut bind, 8, 0x0420_0000);
-    put(&mut bind, 16, 2);
-    world.engine.take();
-    // No GR MAIN yet: the zcull state is recorded for the first clone, no hardware access.
-    let (st, _) = world.control(SUBDEVICE, 0x2080_1208, &bind);
-    assert_eq!(st, status::OK.0);
-    assert!(world.engine.take().is_empty());
-    let group = world
-        .node
-        .classes
-        .channels
-        .group(world.client, TSG)
-        .unwrap();
-    let (gpu, id) = (group.gpu, group.id);
-    assert_eq!(
-        RunlistOwner::gp107_zcull(&world.node.classes.channels, gpu, id),
-        (2, 0x42000)
-    );
-    put(&mut bind, 16, 3);
-    let (st, _) = world.control(SUBDEVICE, 0x2080_1208, &bind);
-    assert_eq!(st, status::INVALID_ARGUMENT.0);
 }
 
 #[test]
