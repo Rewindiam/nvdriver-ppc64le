@@ -6674,9 +6674,11 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
             .0,
         0
     );
+    // 0xc097 is the GP100 3D class (a GR engine class); the GV11B class database
+    // does not own it, so object_alloc refuses it as an invalid class.
     assert_eq!(
-        world.alloc(CH0, obj_bad, 0xc097, &[]).0,
-        status::NOT_SUPPORTED.0
+        world.alloc(CH0, obj_bad, channel::CLASS_3D_GP100, &[]).0,
+        status::INVALID_CLASS.0
     );
 
     let gr_allocs: Vec<bool> = world
