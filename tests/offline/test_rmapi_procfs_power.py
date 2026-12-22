@@ -190,6 +190,7 @@ int main(void)
     laptop_tgp_snap.allow_override = 0;
     laptop_tgp_snap.target_mw = 0;
     nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING, 0, 0x65, 2, 0, 0, true);
+    show(node);
     /* 17: opt-in RTD3 enabled on live GPU */
     nv_rs_rmapi_set_rtd3_enabled(0x100, true);
     show(node);

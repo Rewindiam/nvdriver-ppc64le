@@ -27,6 +27,7 @@
 #include <linux/lockdep.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
+#include <linux/kconfig.h>
 #include <linux/mm.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
 #include <linux/shrinker.h>
@@ -80,6 +81,7 @@
 #include "ioctl_policy.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
+#include "pci_driver.h"
 #include "procfs_params.h"
 #include "registry_adapter.h"
 #include "rmapi_node.h"
@@ -2349,6 +2351,121 @@ static const struct proc_ops nv_rs_proc_gpu_prio_ops = {
     .proc_release = single_release,
 };
 
+#ifdef CONFIG_PM
+/* /proc/driver/nvidia/suspend and /proc/driver/nvidia/suspend_depth (stock 580.196.07
+ * nv-procfs.c nv_procfs_{show,write}_{suspend,suspend_depth}). The write handler drives the
+ * same global suspend/resume pass as stock nv_set_system_power_state so the stock systemd
+ * units (nvidia-suspend/hibernate/resume.service -> /usr/bin/nvidia-sleep.sh) work. */
+static u32 nv_rs_proc_suspend_depth = NV_RS_SYSTEM_PM_DEPTH_DEFAULT;
+
+static int nv_rs_proc_show_suspend(struct seq_file *m, void *v)
+{
+    (void)v;
+    seq_puts(m, "suspend hibernate resume\n");
+    return 0;
+}
+
+static ssize_t nv_rs_proc_write_suspend(struct file *file, const char __user *buf,
+                                        size_t count, loff_t *pos)
+{
+    char kbuf[sizeof("hibernate\n")];
+    size_t i;
+    int status;
+    (void)file;
+    (void)pos;
+
+    if (!capable(CAP_SYS_ADMIN))
+        return -EPERM;
+    if (count < strlen("resume") || count > sizeof(kbuf))
+        return -EINVAL;
+    if (copy_from_user(kbuf, buf, count))
+        return -EFAULT;
+    count = min(count, sizeof(kbuf) - 1);
+    for (i = 0; i < count && isalpha(kbuf[i]); i++)
+        ;
+    kbuf[i] = '\0';
+
+    if (strcasecmp(kbuf, "suspend") == 0)
+        status = nv_rs_system_pm_suspend(NV_RS_SYSTEM_PM_ACTION_STANDBY,
+                                         READ_ONCE(nv_rs_proc_suspend_depth));
+    else if (strcasecmp(kbuf, "hibernate") == 0)
+        status = nv_rs_system_pm_suspend(NV_RS_SYSTEM_PM_ACTION_HIBERNATE,
+                                         READ_ONCE(nv_rs_proc_suspend_depth));
+    else if (strcasecmp(kbuf, "resume") == 0)
+        status = nv_rs_system_pm_resume();
+    else
+        return -EINVAL;
+
+    return status ? -EIO : (ssize_t)count;
+}
+
+static int nv_rs_proc_open_suspend(struct inode *inode, struct file *file)
+{
+    (void)inode;
+    return single_open(file, nv_rs_proc_show_suspend, NULL);
+}
+
+static const struct proc_ops nv_rs_proc_suspend_ops = {
+    .proc_open    = nv_rs_proc_open_suspend,
+    .proc_read    = seq_read,
+    .proc_write   = nv_rs_proc_write_suspend,
+    .proc_lseek   = seq_lseek,
+    .proc_release = single_release,
+};
+
+static int nv_rs_proc_show_suspend_depth(struct seq_file *m, void *v)
+{
+    (void)v;
+    seq_puts(m, "default modeset uvm\n");
+    return 0;
+}
+
+static ssize_t nv_rs_proc_write_suspend_depth(struct file *file, const char __user *buf,
+                                              size_t count, loff_t *pos)
+{
+    char kbuf[sizeof("modeset\n")];
+    size_t i;
+    (void)file;
+    (void)pos;
+
+    if (!capable(CAP_SYS_ADMIN))
+        return -EPERM;
+    if (count < strlen("uvm") || count > sizeof(kbuf))
+        return -EINVAL;
+    if (copy_from_user(kbuf, buf, count))
+        return -EFAULT;
+    count = min(count, sizeof(kbuf) - 1);
+    for (i = 0; i < count && isalpha(kbuf[i]); i++)
+        ;
+    kbuf[i] = '\0';
+
+    if (strcasecmp(kbuf, "uvm") == 0)
+        WRITE_ONCE(nv_rs_proc_suspend_depth, NV_RS_SYSTEM_PM_DEPTH_UVM);
+    else if (strcasecmp(kbuf, "modeset") == 0)
+        WRITE_ONCE(nv_rs_proc_suspend_depth, NV_RS_SYSTEM_PM_DEPTH_MODESET);
+    else if (strcasecmp(kbuf, "default") == 0)
+        WRITE_ONCE(nv_rs_proc_suspend_depth, NV_RS_SYSTEM_PM_DEPTH_DEFAULT);
+    else
+        return -EINVAL;
+
+    return (ssize_t)count;
+}
+
+static int nv_rs_proc_open_suspend_depth(struct inode *inode, struct file *file)
+{
+    (void)inode;
+    return single_open(file, nv_rs_proc_show_suspend_depth, NULL);
+}
+
+static const struct proc_ops nv_rs_proc_suspend_depth_ops = {
+    .proc_open    = nv_rs_proc_open_suspend_depth,
+    .proc_read    = seq_read,
+    .proc_write   = nv_rs_proc_write_suspend_depth,
+    .proc_lseek   = seq_lseek,
+    .proc_release = single_release,
+};
+#endif
+
 static void nv_rs_proc_init(void)
 {
     struct path existing;
@@ -2366,6 +2483,10 @@ static void nv_rs_proc_init(void)
         return;
     proc_create_single("params", 0444, nv_rs_proc_nvidia, nv_rs_proc_params_show);
     proc_create_single("registry", 0444, nv_rs_proc_nvidia, nv_rs_proc_registry_show);
+#ifdef CONFIG_PM
+    proc_create("suspend_depth", 0644, nv_rs_proc_nvidia, &nv_rs_proc_suspend_depth_ops);
+    proc_create("suspend", 0644, nv_rs_proc_nvidia, &nv_rs_proc_suspend_ops);
+#endif
     dir = proc_mkdir("warnings", nv_rs_proc_nvidia);
     if (dir)
         proc_create_single_data("README", 0444, dir, nv_rs_proc_text_show,
