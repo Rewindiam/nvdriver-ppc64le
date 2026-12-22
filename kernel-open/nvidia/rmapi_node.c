@@ -13762,6 +13762,8 @@ static bool nv_rs_rmapi_node_start_idle(int minor)
 #ifndef NV_RS_PCI_TEST_EDU
 static void nv_rs_pgraph_rc_drain_gpu(u32 gpu_id, bool flush);
 #endif
+/* uvm_node.c: detaches the UVM DMA records of dev, unmapping them only when dma_quiesced. */
+void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced);
 
 /* pdev is NULL for a platform GPU, which exports no dma-buf (it has no GSP-RM). */
 static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct pci_dev *pdev)
@@ -13882,6 +13884,20 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_lock_acquire();
         nv_rs_rmapi_hbm_slot_reclaim(nv_rs_rmapi_state, remove_gpu_id);
         mutex_unlock(&nv_rs_rmapi_lock);
+    }
+    /* The signed Pascal runtime (GP107, GP100): bus mastering is stopped once the worker is
+     * gone. A runtime that did not retire keeps its firmware quarantined, and that may still
+     * use the DMA mappings; when bus mastering could not be stopped either, the records leave
+     * the registries with nothing unmapped, so the allocations and their DMA backing stay
+     * until reboot and no later teardown of this device (below, nv_rs_rmapi_unmap_pci_dma,
+     * nv_rs_rmapi_retire_pci_dma) finds one to unmap. Every other GPU reads as retired. */
+    retired = nv_rs_gpu_owner_gp107_runtime_retired(owner);
+    if (nv_rs_gpu_owner_is_gp107(owner))
+        dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
+    if (dev && !retired && !dma_quiesced) {
+        nv_rs_rmapi_allocs_retire_dev(dev, false);
+        nv_rs_uvm_retire_gpu_dma(dev, false);
+        dev_err(dev, "nvidia_rs: retaining DMA backing until reboot\n");
     }
     if (dev) {
 #ifndef NV_RS_PCI_TEST_EDU
