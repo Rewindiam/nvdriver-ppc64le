@@ -235,6 +235,20 @@ struct nv_rs_gpu_owner { int x; };
 #define NV_RS_MAX_PM_DEVICES 32
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define dev_warn(dev, fmt, ...) ((void)(dev), (void)sizeof(fmt))
+#define pr_warn(fmt, ...) ((void)sizeof(fmt))
+#define NV_RS_GATE_DRAIN_MS 12000u
+static int gate_closed;
+static int nv_rs_gate_close(const void *closer, unsigned int timeout_ms)
+{
+    (void)closer; (void)timeout_ms;
+    gate_closed = 1;
+    return 0;
+}
+static void nv_rs_gate_open(const void *closer)
+{
+    (void)closer;
+    gate_closed = 0;
+}
 
 /* pci_driver.h constants */
 #define NV_RS_SYSTEM_PM_ACTION_HIBERNATE 0u
@@ -250,6 +264,7 @@ struct nv_rs_gpu_owner { int x; };
 static DEFINE_MUTEX(nv_rs_system_power_state_lock);
 static u32 nv_rs_system_power_state = NV_RS_POWER_STATE_RUNNING;
 static u32 nv_rs_system_pm_active_depth = NV_RS_SYSTEM_PM_DEPTH_DEFAULT;
+static const char nv_rs_procfs_suspend_closer;
 
 static struct pci_dev fake_devs[2];
 static struct nv_rs_gpu_owner fake_owners[2];
@@ -508,6 +523,23 @@ class ProcfsSuspendTest(unittest.TestCase):
         self.assertIn('proc_create("suspend", 0644, nv_rs_proc_nvidia, &nv_rs_proc_suspend_ops);', rmapi)
         # procfs power reports opt-in RTD3 arming.
         self.assertIn("Enabled (fine-grained)", function(rmapi, "nv_rs_proc_gpu_power_show"))
+
+    def test_procfs_suspend_closes_entry_gate(self):
+        pci = PCI.read_text()
+        rmapi = RMAPI.read_text()
+        suspend = function(pci, "nv_rs_system_pm_suspend")
+        resume = function(pci, "nv_rs_system_pm_resume")
+        self.assertIn("nv_rs_gate_close(&nv_rs_procfs_suspend_closer, NV_RS_GATE_DRAIN_MS)", suspend)
+        self.assertIn("nv_rs_gate_open(&nv_rs_procfs_suspend_closer)", suspend)
+        self.assertIn("nv_rs_gate_open(&nv_rs_procfs_suspend_closer)", resume)
+        # system sleep callbacks close the gate per device and reopen on resume/thaw/restore.
+        sys_susp = function(pci, "nv_rs_pm_system_suspend")
+        self.assertIn("nv_rs_gate_close(dev, NV_RS_GATE_DRAIN_MS)", sys_susp)
+        self.assertIn("nv_rs_gate_open(dev)", function(pci, "nv_rs_pm_system_resume"))
+        self.assertIn("nv_rs_gate_open(dev)", function(pci, "nv_rs_pmops_thaw"))
+        # file operations enter the gate.
+        self.assertIn("nv_rs_gate_enter()", function(rmapi, "nv_rs_rmapi_ioctl_entry"))
+        self.assertIn("nv_rs_gate_enter_release()", function(rmapi, "nv_rs_rmapi_release_entry"))
 
 
 if __name__ == "__main__":

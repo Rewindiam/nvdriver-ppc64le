@@ -1976,6 +1976,7 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
             return 6;
         owner->runtime_park_due = jiffies + msecs_to_jiffies(1000);
         return 2;
+    }
     if (owner->runtime_pm_parked) {
         nv_rs_pci_power_get_noresume(pci);
         owner->runtime_pm_parked = false;
