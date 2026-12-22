@@ -636,6 +636,50 @@ fn the_override_value_found_is_put_back() {
 }
 
 #[test]
+fn a_failed_restore_or_stop_on_a_successful_read_is_an_io_error() {
+    let mut ok = fake();
+    ok.devs[0].regs[0x03] = 0x1234;
+    assert_eq!(rd(&mut ok, 0x40, 0x03), Ok(0x1234));
+    let writes = ok.writes.clone();
+    // The last write is the override restore, the one before it the final STOP step.
+    assert_eq!(writes.last(), Some(&(0xd054, 0)));
+    let stop_at = writes.len() - 2;
+    let restore_at = writes.len() - 1;
+    struct FailAt<'a> {
+        inner: &'a mut Fake,
+        at: usize,
+        seen: usize,
+    }
+    impl RegisterIo for FailAt<'_> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            let index = self.seen;
+            self.seen += 1;
+            if index == self.at {
+                return Err(NvStatus(0));
+            }
+            self.inner.write32(offset, value)
+        }
+    }
+    for at in [restore_at, stop_at] {
+        let mut f = fake();
+        f.devs[0].regs[0x03] = 0x1234;
+        let mut failing = FailAt {
+            inner: &mut f,
+            at,
+            seen: 0,
+        };
+        assert_eq!(
+            rd(&mut failing, 0x40, 0x03),
+            Err(BusError::Io),
+            "write {at}"
+        );
+    }
+}
+
+#[test]
 fn pointers_addresses_and_ports_outside_the_lists_put_nothing_on_the_bus() {
     let mut f = fake();
     for (port, addr, reg) in [

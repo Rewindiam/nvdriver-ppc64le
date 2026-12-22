@@ -520,6 +520,9 @@ impl<S: PmaStorage> PmaRanges<S> {
 struct RegisteredGpu {
     desc: UvmGpuDescriptor,
     refcount: u32,
+    /// False after the GPU was released (deactivated/removed): the slot is freed once its
+    /// refcount reaches 0, or reclaimed earlier when no UVM reference remains.
+    live: bool,
     pma_floor: u64,
     pma_next_phys: u64,
     /// End of the PMA frame window (`set_gpu_pma_window`): `pma_alloc_pages` hands out no frame
@@ -1119,6 +1122,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if let Some(idx) = self.find_gpu_index(&desc.uuid) {
             if let Some(slot) = self.gpus[idx].as_mut() {
                 slot.desc = desc;
+                slot.live = true;
                 return Ok(idx);
             }
         }
@@ -1127,6 +1131,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 *slot = Some(RegisteredGpu {
                     desc,
                     refcount: 0,
+                    live: true,
                     pma_floor: self.pma_floor,
                     pma_next_phys: self.pma_floor,
                     pma_limit: u64::MAX,
@@ -1134,7 +1139,39 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 return Ok(idx);
             }
         }
+        // A slot released while still referenced by UVM and later dereferenced may have
+        // been left behind by an early release: reclaim the first such slot.
+        if let Some(idx) = self
+            .gpus
+            .iter()
+            .position(|slot| matches!(slot, Some(gpu) if !gpu.live && gpu.refcount == 0))
+        {
+            self.gpus[idx] = Some(RegisteredGpu {
+                desc,
+                refcount: 0,
+                live: true,
+                pma_floor: self.pma_floor,
+                pma_next_phys: self.pma_floor,
+                pma_limit: u64::MAX,
+            });
+            return Ok(idx);
+        }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
+    }
+
+    /// Releases the probed entry of a deactivated/removed GPU: with no UVM reference left the
+    /// slot is freed at once; otherwise it is freed by the last `unregister_gpu`.
+    pub fn release_probed_gpu(&mut self, uuid: &[u8; 16]) {
+        if let Some(idx) = self.find_gpu_index(uuid) {
+            let mut free = false;
+            if let Some(gpu) = self.gpus[idx].as_mut() {
+                gpu.live = false;
+                free = gpu.refcount == 0;
+            }
+            if free {
+                self.gpus[idx] = None;
+            }
+        }
     }
 
     fn find_gpu_index(&self, uuid: &[u8; 16]) -> Option<usize> {
@@ -1184,8 +1221,13 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     /// `nvUvmInterfaceUnregisterGpu` (`nv_uvm_interface.c:189-196`).
     pub fn unregister_gpu(&mut self, uuid: &[u8; 16]) {
         if let Some(idx) = self.find_gpu_index(uuid) {
+            let mut free = false;
             if let Some(gpu) = self.gpus[idx].as_mut() {
                 gpu.refcount = gpu.refcount.saturating_sub(1);
+                free = gpu.refcount == 0 && !gpu.live;
+            }
+            if free {
+                self.gpus[idx] = None;
             }
         }
     }
@@ -4310,6 +4352,55 @@ mod tests {
 
     use super::*;
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
+
+    #[test]
+    fn released_gpu_slot_is_reusable_and_a_referenced_one_is_not() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        for i in 0..MAX_UVM_GPUS as u8 {
+            let uuid = [i + 1; 16];
+            let desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+            assert_eq!(reg.add_probed_gpu(desc), Ok(usize::from(i)));
+        }
+        let seventeenth = [0xee; 16];
+        assert_eq!(
+            reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(seventeenth)),
+            Err(NV_ERR_INSUFFICIENT_RESOURCES)
+        );
+        // Updating an existing UUID succeeds even with every slot occupied.
+        let first = [1u8; 16];
+        assert_eq!(
+            reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(first)),
+            Ok(0)
+        );
+        // A released slot with no UVM reference is reusable by the next GPU.
+        reg.release_probed_gpu(&[2u8; 16]);
+        assert_eq!(
+            reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100(
+                seventeenth,
+                0x1db1 << 16,
+                16 << 30
+            )),
+            Ok(1)
+        );
+        // A slot still referenced by UVM survives release until its last unregister.
+        let referenced = [3u8; 16];
+        reg.register_gpu(&referenced).unwrap();
+        reg.release_probed_gpu(&referenced);
+        assert_eq!(reg.gpu_refcount(&referenced), 1);
+        assert_eq!(
+            reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb([0xef; 16])),
+            Err(NV_ERR_INSUFFICIENT_RESOURCES)
+        );
+        reg.unregister_gpu(&referenced);
+        assert_eq!(reg.find_gpu_index(&referenced), None);
+        assert_eq!(
+            reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb([0xef; 16])),
+            Ok(2)
+        );
+        // Re-adding a released UUID brings the entry back live.
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb([4u8; 16]))
+            .unwrap();
+    }
 
     #[test]
     fn duped_memory_rechecks_user_handles_and_returns_its_pin() {

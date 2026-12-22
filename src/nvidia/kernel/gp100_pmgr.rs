@@ -124,6 +124,12 @@ pub(super) fn start(
     }
 }
 
+/// Whether a guard halt must drop PMGR for the module's life: some request was answered
+/// (`sent`, advanced state) or at least posted (`issued`, before its answer).
+fn pmgr_was_issued(sent: bool, issued: bool) -> bool {
+    sent || issued
+}
+
 /// `note::PMGR_PORT`: the moment, then the port words (reads only).
 fn note_port(pci: *mut c_void, guard: &mut LockedGpuRegisters, moment: u32) {
     note(pci, note::PMGR_PORT, moment);
@@ -167,6 +173,9 @@ impl Rtos {
             moves: request.stock != pg::STATUS.stock,
         };
         let scratch = usize::from(request.scratch);
+        // Recorded before posting: a guard latch while the request is out still drops PMGR
+        // for the module's life, even if its answer never moves `pmgr` on.
+        self.pmgr_issued = true;
         let status = self.query_on(aperture, transport, bytes, scratch, &mut summary, plain)?;
         let stopped = status == 0 && summary.stopped;
         let status = if stopped { pg::STATUS_TRANSPORT_STOPPED } else { status };
@@ -202,7 +211,7 @@ impl Rtos {
     /// tripped it, in `phase`. Once a PMGR request went out, PMGR is dropped for the module's
     /// life, so the retry of the bring-up comes up without it; the port words are noted.
     pub(super) fn pmgr_halted(&mut self, guard: &mut LockedGpuRegisters, latched: u32, phase: u32) {
-        if !self.pmgr.sent() {
+        if !pmgr_was_issued(self.pmgr.sent(), self.pmgr_issued) {
             return;
         }
         let loaded = u32::from(self.pmgr.loaded());
@@ -492,5 +501,18 @@ impl Rtos {
             log(self.pci, kind.1, power, mask, first);
         }
         Ok(reading)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pmgr_was_issued;
+
+    #[test]
+    fn a_posted_pmgr_request_counts_as_issued_before_its_answer() {
+        assert!(!pmgr_was_issued(false, false));
+        assert!(pmgr_was_issued(false, true));
+        assert!(pmgr_was_issued(true, false));
+        assert!(pmgr_was_issued(true, true));
     }
 }

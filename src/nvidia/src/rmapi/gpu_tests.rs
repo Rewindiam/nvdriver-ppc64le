@@ -13904,6 +13904,59 @@ fn gp100_virtual_pstate_answer_ignores_vbios_clocks_and_live_mclk() {
 }
 
 #[test]
+fn gp100_virtual_pstate_direct_index_matches_the_returned_index_row() {
+    let mut p100 = Gp100Subdevice::new();
+    let query = |p100: &mut Gp100Subdevice, vp: u32, index: u8| {
+        let mut virt = std::vec![0u8; 532];
+        virt[0..4].copy_from_slice(&vp.to_le_bytes());
+        virt[4] = index;
+        virt[16..20].copy_from_slice(&1u32.to_le_bytes());
+        virt[20..24].copy_from_slice(&0x1000u32.to_le_bytes()); // GPC2CLK
+        assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut virt), 0);
+        (word(&virt, 4), word(&virt, 28))
+    };
+    // The index 0x400 returns (2) queries the same boost row directly.
+    assert_eq!(query(&mut p100, 0x400, 0), (2, 2_657_000));
+    assert_eq!(query(&mut p100, 0, 2), (2, 2_657_000));
+    // The base selector 0x800 keeps its base GPC2CLK even though it also shows index 2.
+    assert_eq!(query(&mut p100, 0x800, 0), (2, 2_379_000));
+}
+
+#[test]
+fn p2000_mobile_per_engine_copy_caps_use_the_same_topology() {
+    let mut sub = Gp100Subdevice::with_chip(0x1370_00a1, 0x1cba_10de);
+    let mut caps = std::vec![0u8; 136];
+    assert_eq!(sub.control(CMD_CE_ALL_CAPS, &mut caps), 0);
+    assert_eq!(word(&caps, 0), 0x03e3_03e3);
+    assert_eq!(word(&caps, 4), 0x03e0_03e0);
+    assert_eq!(word(&caps, 0x80), 0x0f);
+    for (eng, expected, st) in [
+        (9u32, [0xe3u8, 0x03], 0u32),
+        (10, [0xe3, 0x03], 0),
+        (11, [0xe0, 0x03], 0),
+        (12, [0xe0, 0x03], 0),
+        (13, [0, 0], status::NOT_SUPPORTED.0),
+    ] {
+        let mut p = std::vec![0xa5u8; 8];
+        p[..4].copy_from_slice(&eng.to_le_bytes());
+        assert_eq!(sub.control(0x2080_2a03, &mut p), st, "engine {eng}");
+        if st == 0 {
+            assert_eq!(&p[4..6], &expected, "engine {eng}");
+        }
+    }
+    // An invalidated CE topology is not advertised as usable by the P2000 override.
+    sub.facts().ce = CeState::Invalidated;
+    let mut caps = std::vec![0u8; 136];
+    assert_eq!(
+        sub.control(CMD_CE_ALL_CAPS, &mut caps),
+        status::INVALID_STATE.0
+    );
+    let mut p = std::vec![0u8; 8];
+    p[..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(sub.control(0x2080_2a03, &mut p), status::INVALID_STATE.0);
+}
+
+#[test]
 fn gp100_clock_samples_are_na_gv100_keeps_invalid_state() {
     let mut p100 = Gp100Subdevice::new();
     let mut params = std::vec![0u8; 4808];

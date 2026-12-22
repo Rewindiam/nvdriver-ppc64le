@@ -147,7 +147,11 @@ impl Watch {
             self.low = self.low.min(khz);
             self.high = self.high.max(khz);
         }
-        if khz != 0 && self.arrival.feed(clock, khz, elapsed) {
+        // Feed every sample, including a zero: a zero is not a reading and restarts the
+        // stable stretch (`Arrival::feed` clears it), while a zero itself never arrives
+        // (open-loop rungs accept any sample at or below 1.001x, which a zero satisfies).
+        let reached = self.arrival.feed(clock, khz, elapsed);
+        if khz != 0 && reached {
             self.at = elapsed;
             return Step::Arrived;
         }

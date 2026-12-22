@@ -15,8 +15,11 @@
 //! - the mean of the last `WINDOW` readings, taken with the card settled at one rung (a rung
 //!   change or a move in its watch starts the window again, so the governor acts at most once
 //!   per `WINDOW` seconds after the card arrived);
-//! - mean above the cap: the ceiling one rung below the rung held; at the floor rung, hold and
-//!   warn once;
+//! - mean above the cap: the ceiling one rung below the rung held; while the card still holds a
+//!   rung above the ceiling (the requested move has not landed), the window restarts once and
+//!   the ceiling is not lowered again; a second full window at the higher rung is a refused
+//!   move and steps the ceiling one below the effective rung. At the floor rung, hold and warn
+//!   once per stay (the warning is reset when the card leaves the floor);
 //! - mean below the cap by `UP_MARGIN_MW` for `UP_HOLD_S` seconds with the card at the
 //!   ceiling: one rung up (`UP_HOLD_BACK_S` into the rung the governor last left for being
 //!   over: no hunting between two rungs); up to the rung held without the cap: released;
@@ -119,6 +122,9 @@ pub struct Governor {
     next: u8,
     lost_warned: bool,
     floor_warned: bool,
+    /// One over-cap window already waited for the card to reach the ceiling (a second full
+    /// window at a higher rung is a refused move).
+    waited: bool,
 }
 
 impl Default for Governor {
@@ -140,6 +146,7 @@ impl Governor {
         next: 0,
         lost_warned: false,
         floor_warned: false,
+        waited: false,
     };
 
     /// The governor's ceiling (None: released).
@@ -180,6 +187,7 @@ impl Governor {
             self.restart();
             self.over_rung = NONE;
             self.floor_warned = false;
+            self.waited = false;
         }
         let Some(reading) = input.reading_mw else {
             self.restart();
@@ -199,12 +207,18 @@ impl Governor {
         if !input.settled || input.held < input.floor {
             self.restart();
             self.held = NONE;
+            self.waited = false;
             return Decision::None;
         }
         let held = compact(input.held);
         if held != self.held {
             self.restart();
             self.held = held;
+            self.waited = false;
+        }
+        // A warning belongs to one stay at the floor: leaving the floor resets it.
+        if input.held != input.floor {
+            self.floor_warned = false;
         }
         self.window[usize::from(self.next)] = reading;
         self.next = ((usize::from(self.next) + 1) % WINDOW) as u8;
@@ -214,7 +228,21 @@ impl Governor {
         }
         let mean = self.mean();
         let effective = self.apply(input.free);
-        let base = input.held.min(effective);
+        let base = if input.held > effective {
+            // The card still holds a rung above the ceiling (the move down has not landed).
+            // Wait one full window for it before stepping from the unapplied ceiling; if the
+            // card stays there for a second full window the move was refused and the ceiling
+            // steps one below the effective one.
+            if mean > cap && !self.waited {
+                self.waited = true;
+                self.restart();
+                return Decision::None;
+            }
+            effective
+        } else {
+            self.waited = false;
+            input.held
+        };
         if mean > cap {
             self.below_s = 0;
             if base <= input.floor {
@@ -230,6 +258,7 @@ impl Governor {
             let to = base - 1;
             self.ceiling = compact(to);
             self.over_rung = compact(base);
+            self.waited = false;
             self.restart();
             return Decision::Down {
                 from: base,
@@ -254,6 +283,7 @@ impl Governor {
         let to = effective + 1;
         self.restart();
         self.floor_warned = false;
+        self.waited = false;
         if to >= input.free {
             self.ceiling = NONE;
             return Decision::Released { mean_mw: mean };
