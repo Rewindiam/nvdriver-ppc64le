@@ -14174,11 +14174,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 match source {
                     1 | 2 => {
-                        clear(&mut params[8..8 + 16 * usize::from(count)]);
+                        let pairs = usize::from(count);
+                        clear(&mut params[8..8 + 16 * pairs]);
+                        for i in 0..pairs {
+                            if let Some((cpu, gpu_ns)) =
+                                self.engine.time_correlation(entry.gpu_id, source)
+                            {
+                                let o = 8 + 16 * i;
+                                params[o..o + 8].copy_from_slice(&cpu.to_le_bytes());
+                                params[o + 8..o + 16].copy_from_slice(&gpu_ns.to_le_bytes());
+                            }
+                        }
                         status::OK
                     }
                     3 => {
                         clear(&mut params[8..24]);
+                        if let Some((cpu, gpu_ns)) = self.engine.time_correlation(entry.gpu_id, 3) {
+                            params[8..16].copy_from_slice(&cpu.to_le_bytes());
+                            params[16..24].copy_from_slice(&gpu_ns.to_le_bytes());
+                        }
                         status::OK
                     }
                     _ => status::NOT_SUPPORTED,

@@ -51,6 +51,8 @@ pub(super) struct RecordingEngine {
     pub kernel: KernelIds,
     pub policy: RamfcPolicy,
     pub time: u64,
+    /// Sample `time_correlation` answers with (None: the trait default zeros).
+    pub time_corr: Option<(u64, u64)>,
     pub log: Vec<String>,
     /// Words of each instance block, by (address, offset).
     pub words: BTreeMap<(u64, u32), u32>,
@@ -132,6 +134,7 @@ impl Default for RecordingEngine {
                 subdevice: 0,
             },
             time: 0x1122_3344_5566_7788,
+            time_corr: None,
             log: Vec::new(),
             words: BTreeMap::new(),
             buffers: Vec::new(),
@@ -192,6 +195,12 @@ impl Engine for RecordingEngine {
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
+    }
+    fn time_correlation(&mut self, _: u32, _: u8) -> Option<(u64, u64)> {
+        self.time_corr
+    }
+    fn gp107_has_gr_main(&self, _: u32, _: u32) -> Result<bool, NvStatus> {
+        Ok(false)
     }
     fn map_default_sysmem(
         &mut self,
@@ -8415,4 +8424,59 @@ fn pascal_userd_block_availability_uses_caller_file_owner() {
         .map(|c| c.id)
         .collect();
     assert_eq!(ids, vec![0, 1]);
+}
+
+#[test]
+fn timer_correlation_reports_real_engine_sample() {
+    let mut world = World::new();
+    world.engine.time_corr = Some((0x0000_0123_4567_89ab, 0x0000_0000_dead_beef));
+    let mut params = vec![0u8; 264];
+    params[0] = 1;
+    params[1] = 2;
+    let (st, reply) = world.control(
+        SUBDEVICE,
+        gpu::CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO,
+        &params,
+    );
+    assert_eq!(st, status::OK.0);
+    let first_cpu = u64::from_le_bytes(reply[8..16].try_into().unwrap());
+    let first_gpu = u64::from_le_bytes(reply[16..24].try_into().unwrap());
+    let second_cpu = u64::from_le_bytes(reply[24..32].try_into().unwrap());
+    let second_gpu = u64::from_le_bytes(reply[32..40].try_into().unwrap());
+    assert_eq!(
+        (first_cpu, first_gpu),
+        (0x0000_0123_4567_89ab, 0x0000_0000_dead_beef)
+    );
+    assert_eq!(
+        (second_cpu, second_gpu),
+        (0x0000_0123_4567_89ab, 0x0000_0000_dead_beef)
+    );
+}
+
+#[test]
+fn pascal_graphics_tsg_accepts_compute_preemption_mode() {
+    let mut world = gp100_world();
+    world.engine.gp107_ramfc = true;
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    assert_eq!(
+        world
+            .alloc(CH0, CH0 + 0x300, channel::CLASS_3D_GP100, &[])
+            .0,
+        0
+    );
+    let mut mode = [0u8; 32];
+    put(&mut mode, 0, 1);
+    put(&mut mode, 4, TSG);
+    put(&mut mode, 12, 1);
+    world.engine.take();
+    let (st, _) = world.control(SUBDEVICE, gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE, &mode);
+    assert_eq!(st, status::OK.0);
+    // No GR MAIN yet: the accepted mode is only recorded, no hardware access.
+    assert!(world.engine.take().is_empty());
+    // A mode past CILP is still refused.
+    put(&mut mode, 12, 3);
+    let (st, _) = world.control(SUBDEVICE, gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE, &mode);
+    assert_eq!(st, status::INVALID_ARGUMENT.0);
 }
