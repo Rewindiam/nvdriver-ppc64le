@@ -162,6 +162,79 @@ static bool nv_rs_sriov_teardown_pending(const struct pci_dev *pdev)
 }
 #endif
 
+#ifdef CONFIG_PM
+#define NV_RS_POWER_STATE_IN_HIBERNATE 0u
+#define NV_RS_POWER_STATE_IN_STANDBY   1u
+#define NV_RS_POWER_STATE_RUNNING      2u
+#define NV_RS_MAX_PM_DEVICES 32
+
+/* Devices bound to this driver, in probe order, for the stock /proc/driver/nvidia/suspend
+ * global suspend/resume pass (nv.c nv_suspend_devices / nv_resume_devices). */
+struct nv_rs_pm_device {
+    struct list_head node;
+    struct pci_dev *pdev;
+};
+static LIST_HEAD(nv_rs_pm_devices);
+static DEFINE_MUTEX(nv_rs_pm_devices_lock);
+static DEFINE_MUTEX(nv_rs_system_power_state_lock);
+static u32 nv_rs_system_power_state = NV_RS_POWER_STATE_RUNNING;
+static u32 nv_rs_system_pm_active_depth = NV_RS_SYSTEM_PM_DEPTH_DEFAULT;
+/* Entry-gate closer for a procfs suspend; held until the procfs resume. */
+static const char nv_rs_procfs_suspend_closer;
+
+static int nv_rs_pm_device_add(struct pci_dev *pdev)
+{
+    struct nv_rs_pm_device *entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+
+    if (!entry)
+        return -ENOMEM;
+    entry->pdev = pci_dev_get(pdev);
+    mutex_lock(&nv_rs_pm_devices_lock);
+    list_add_tail(&entry->node, &nv_rs_pm_devices);
+    mutex_unlock(&nv_rs_pm_devices_lock);
+    return 0;
+}
+
+static void nv_rs_pm_device_remove(struct pci_dev *pdev)
+{
+    struct nv_rs_pm_device *entry, *tmp;
+
+    mutex_lock(&nv_rs_pm_devices_lock);
+    list_for_each_entry_safe(entry, tmp, &nv_rs_pm_devices, node) {
+        if (entry->pdev == pdev) {
+            list_del(&entry->node);
+            pci_dev_put(entry->pdev);
+            kfree(entry);
+            break;
+        }
+    }
+    mutex_unlock(&nv_rs_pm_devices_lock);
+}
+
+static int nv_rs_pm_snapshot_devices(struct pci_dev **out, int max)
+{
+    struct nv_rs_pm_device *entry;
+    int n = 0;
+
+    mutex_lock(&nv_rs_pm_devices_lock);
+    list_for_each_entry(entry, &nv_rs_pm_devices, node) {
+        if (n >= max)
+            break;
+        out[n++] = pci_dev_get(entry->pdev);
+    }
+    mutex_unlock(&nv_rs_pm_devices_lock);
+    return n;
+}
+
+static void nv_rs_pm_snapshot_put(struct pci_dev **devs, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+        pci_dev_put(devs[i]);
+}
+#endif
+
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
@@ -328,77 +401,6 @@ static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
            ((u32)pdev->bus->number << 8) |
            (u32)PCI_SLOT(pdev->devfn);
 }
-
-#ifdef CONFIG_PM
-#define NV_RS_POWER_STATE_IN_HIBERNATE 0u
-#define NV_RS_POWER_STATE_IN_STANDBY   1u
-#define NV_RS_POWER_STATE_RUNNING      2u
-#define NV_RS_MAX_PM_DEVICES 32
-
-/* Devices bound to this driver, in probe order, for the stock /proc/driver/nvidia/suspend
- * global suspend/resume pass (nv.c nv_suspend_devices / nv_resume_devices). */
-struct nv_rs_pm_device {
-    struct list_head node;
-    struct pci_dev *pdev;
-};
-static LIST_HEAD(nv_rs_pm_devices);
-static DEFINE_MUTEX(nv_rs_pm_devices_lock);
-static DEFINE_MUTEX(nv_rs_system_power_state_lock);
-static u32 nv_rs_system_power_state = NV_RS_POWER_STATE_RUNNING;
-static u32 nv_rs_system_pm_active_depth = NV_RS_SYSTEM_PM_DEPTH_DEFAULT;
-
-static int nv_rs_pm_device_add(struct pci_dev *pdev)
-{
-    struct nv_rs_pm_device *entry = kzalloc(sizeof(*entry), GFP_KERNEL);
-
-    if (!entry)
-        return -ENOMEM;
-    entry->pdev = pci_dev_get(pdev);
-    mutex_lock(&nv_rs_pm_devices_lock);
-    list_add_tail(&entry->node, &nv_rs_pm_devices);
-    mutex_unlock(&nv_rs_pm_devices_lock);
-    return 0;
-}
-
-static void nv_rs_pm_device_remove(struct pci_dev *pdev)
-{
-    struct nv_rs_pm_device *entry, *tmp;
-
-    mutex_lock(&nv_rs_pm_devices_lock);
-    list_for_each_entry_safe(entry, tmp, &nv_rs_pm_devices, node) {
-        if (entry->pdev == pdev) {
-            list_del(&entry->node);
-            pci_dev_put(entry->pdev);
-            kfree(entry);
-            break;
-        }
-    }
-    mutex_unlock(&nv_rs_pm_devices_lock);
-}
-
-static int nv_rs_pm_snapshot_devices(struct pci_dev **out, int max)
-{
-    struct nv_rs_pm_device *entry;
-    int n = 0;
-
-    mutex_lock(&nv_rs_pm_devices_lock);
-    list_for_each_entry(entry, &nv_rs_pm_devices, node) {
-        if (n >= max)
-            break;
-        out[n++] = pci_dev_get(entry->pdev);
-    }
-    mutex_unlock(&nv_rs_pm_devices_lock);
-    return n;
-}
-
-static void nv_rs_pm_snapshot_put(struct pci_dev **devs, int n)
-{
-    int i;
-
-    for (i = 0; i < n; i++)
-        pci_dev_put(devs[i]);
-}
-#endif
 
 static void nv_rs_remove(struct pci_dev *pdev)
 {
@@ -1146,10 +1148,20 @@ int nv_rs_system_pm_suspend(u32 action, u32 depth)
         status = -EINVAL;
         goto done;
     }
+    /* Stop new RM API / UVM entries and let in-flight calls finish before the GPU goes
+     * down (stock holds nv_system_pm_lock for writing; the gate wait is bounded). */
+    status = nv_rs_gate_close(&nv_rs_procfs_suspend_closer, NV_RS_GATE_DRAIN_MS);
+    if (status) {
+        pr_warn("nvidia_rs: procfs suspend refused: a call into the driver did not finish in %u ms (%d)\n",
+                NV_RS_GATE_DRAIN_MS, status);
+        goto done;
+    }
     nv_rs_system_pm_active_depth = depth;
     status = nv_rs_system_pm_suspend_depth(action, depth);
     if (status == 0)
         nv_rs_system_power_state = state;
+    else
+        nv_rs_gate_open(&nv_rs_procfs_suspend_closer);
 done:
     mutex_unlock(&nv_rs_system_power_state_lock);
     return status;
@@ -1165,6 +1177,9 @@ int nv_rs_system_pm_resume(void)
         goto done;
     }
     status = nv_rs_system_pm_resume_depth(nv_rs_system_pm_active_depth);
+    /* Release waiters whatever the resume returned so calls fail on the device as it is
+     * instead of sleeping forever; a failed resume leaves the state suspended for retry. */
+    nv_rs_gate_open(&nv_rs_procfs_suspend_closer);
     if (status == 0)
         nv_rs_system_power_state = NV_RS_POWER_STATE_RUNNING;
 done:
