@@ -616,6 +616,16 @@ pub(crate) fn start(pci: *mut c_void) {
             ns::pack_source_enables(io.rd(ns::GR_NONSTALL_ENABLE), ce),
         );
     }
+    // The signed Pascal runtime does not run the RM FIFO StateLoad: enable the PFIFO and PBDMA
+    // interrupt sources here so `NV_PFIFO_INTR_0` can raise `NV_PMC_INTR_0_PFIFO` (bit 8).
+    if e.owned_stall & ns::PFIFO_STALL_BIT != 0 {
+        let (pfifo_before, pfifo_after, pbdma_before) = ns::enable_pfifo_interrupts(&mut io);
+        unsafe {
+            nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_BEFORE, pfifo_before);
+            nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_AFTER, pfifo_after);
+            nv_rs_bringup_note(pci, note::PBDMA0_INTR_EN_BEFORE, pbdma_before);
+        }
+    }
     if e.owned_nonstall | e.owned_stall == 0 {
         unsafe { nv_rs_bringup_note(pci, note::START, 2) };
         release(e);

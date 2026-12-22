@@ -58,6 +58,22 @@ pub const NONSTALL_BIT: u32 = 2;
 /// It rolls up `NV_PFIFO_INTR_0`, including PBDMA `DEVICE` traps (`NV_PPBDMA_INTR_0_DEVICE`): a
 /// channel host-class method stalls the PBDMA until the host clears the `NV_PPBDMA_METHOD` slots.
 pub const PFIFO_STALL_BIT: u32 = 1 << 8;
+/// `NV_PFIFO_INTR_0` (`0x2100`), `NV_PFIFO_INTR_EN_0` (`0x2140`) and
+/// `NV_PFIFO_PBDMA_ENABLE` (`0x204`, low byte = PBDMA count). The signed Pascal runtime never
+/// ran the RM FIFO StateLoad that enables these, so PFIFO never asserted its PMC bit.
+pub const PFIFO_INTR_0: u32 = 0x2100;
+pub const PFIFO_INTR_EN_0: u32 = 0x2140;
+pub const PFIFO_SCHEDULER_REG: u32 = 0x2528;
+pub const PFIFO_PBDMA_ENABLE: u32 = 0x204;
+/// `NV_PFIFO_INTR_PBDMA_ID_STATUS__SIZE_1`: PBDMAs of the GP100-class FIFO (14).
+pub const PFIFO_MAX_PBDMAS: u8 = 14;
+/// What the original's FIFO StateLoad writes (`_nv027984rm` -> `fifo::init::initialize_interrupts`):
+/// every PFIFO interrupt except the non-stall bit 31 (`PDB_PROP_GPU_ALTERNATE_TREE_ENABLED`
+/// policy), and the scheduler mask.
+pub const PFIFO_INTR_ENABLE_MASK: u32 = 0x7fff_ffff;
+pub const PFIFO_SCHEDULER_MASK: u32 = 0x8000_0000;
+/// `NV_PPBDMA_INTR_EN_0(0)` (`0x4010c`, stride `0x2000`).
+pub const PBDMA_INTR_EN_0: u32 = 0x4_010c;
 /// LCEs decoded from PTOP (GP100 has 6; the decoder is the GV100 one).
 pub const MAX_LCE: usize = 9;
 
@@ -156,6 +172,15 @@ pub mod note {
     /// At each park (diagnostic, the first [`EVERY_NOTE_CAP`] of a module load): the
     /// [`FIRST_PARK`] word, bits 15:0 the stall services so far, bit 16 the RM API lock was busy.
     pub const PARK: u32 = 0x4c47_03f6;
+    /// At GP100 start: `NV_PFIFO_INTR_EN_0` (`0x2140`) before and after the runtime restores
+    /// the FIFO interrupt enables (`enable_pfifo_interrupts`).
+    pub const PFIFO_INTR_EN_BEFORE: u32 = 0x4c47_03e6;
+    pub const PFIFO_INTR_EN_AFTER: u32 = 0x4c47_03e7;
+    /// At GP100 start: `NV_PPBDMA_INTR_EN_0(0)` (`0x4010c`) before that restore.
+    pub const PBDMA0_INTR_EN_BEFORE: u32 = 0x4c47_03fe;
+    /// At the first PBDMA `DEVICE` services of this module load: bits 31:24 the PBDMA index,
+    /// bits 23:0 its `NV_PPBDMA_INTR_0` (`0x40108`, bit 23 = `DEVICE`).
+    pub const PBDMA_DEVICE: u32 = 0x4c47_03ff;
 }
 
 pub mod flags {
@@ -170,6 +195,48 @@ pub mod flags {
 pub trait Bar0 {
     fn rd(&mut self, offset: u32) -> u32;
     fn wr(&mut self, offset: u32, value: u32);
+}
+
+/// P100 (GP100) signed runtime: enable the PFIFO/PBDMA interrupt sources the boot path left
+/// unprogrammed. That path never runs the RM FIFO StateLoad (`_nv028308rm`), so
+/// `NV_PFIFO_INTR_EN_0` (`0x2140`), the scheduler mask (`0x2528`) and the PBDMA interrupt
+/// enables (`0x4010c`) keep their reset values; without them `NV_PFIFO_INTR_0` (`0x2100`)
+/// never raises its PMC bit (`NV_PMC_INTR_0_PFIFO`, bit 8), whatever the PMC stall enable says.
+///
+/// Runs the same leaves as the load (`fifo::init::initialize_interrupts`,
+/// `initialize_pbdma_interrupts`) with the `PDB_PROP_GPU_ALTERNATE_TREE_ENABLED` mask policy and
+/// the PBDMA count from `0x204` (clamped to 14). Returns `(0x2140 before, 0x2140 after,
+/// 0x4010c(0) before)` for the start notes.
+pub fn enable_pfifo_interrupts(io: &mut impl Bar0) -> (u32, u32, u32) {
+    use crate::fifo::init::{self, InterruptMasks};
+    use crate::gpu::registers::RegisterIo;
+    use nv_rs_abi::NvStatus;
+
+    struct BarIo<'a, B: Bar0>(&'a mut B);
+    impl<B: Bar0> RegisterIo for BarIo<'_, B> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(self.0.rd(offset))
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.0.wr(offset, value);
+            Ok(())
+        }
+    }
+
+    let before_en = io.rd(PFIFO_INTR_EN_0);
+    let before_pbdma = io.rd(PBDMA_INTR_EN_0);
+    let pbdmas = (io.rd(PFIFO_PBDMA_ENABLE) & 0xff).min(u32::from(PFIFO_MAX_PBDMAS)) as u8;
+    let mut bar = BarIo(io);
+    let masks = InterruptMasks {
+        fifo: PFIFO_INTR_ENABLE_MASK,
+        scheduler: PFIFO_SCHEDULER_MASK,
+    };
+    // Same order as the load: scheduler mask, pending FIFO W1C, enable, then the PBDMAs.
+    if init::initialize_interrupts(&mut bar, masks).is_ok() && pbdmas != 0 {
+        let _ = init::initialize_pbdma_interrupts(&mut bar, pbdmas);
+    }
+    let after_en = bar.0.rd(PFIFO_INTR_EN_0);
+    (before_en, after_en, before_pbdma)
 }
 
 /// PMC bits of GR and the LCEs. `u32::MAX` = not decoded.
