@@ -75,6 +75,7 @@ fn ptop_decodes_gr_and_present_lces_only() {
     assert!(r.ce_bit[3..].iter().all(|&b| b == u32::MAX));
     assert_eq!(r.nonstall_mask(), 1 << 12 | 1 << 5 | 1 << 6 | 1 << 7);
     assert_eq!(r.gr_stall_mask(), 1 << 12);
+    assert_eq!(r.stall_mask(), 1 << 12 | PFIFO_STALL_BIT);
 }
 
 #[test]
@@ -83,6 +84,7 @@ fn ptop_all_ones_or_empty_decodes_nothing() {
     assert_eq!(r, Routing::NONE);
     assert_eq!(r.nonstall_mask(), 0);
     assert_eq!(r.gr_stall_mask(), 0);
+    assert_eq!(r.stall_mask(), PFIFO_STALL_BIT);
     let r = Routing::from_ptop(|_| 0, 0x07);
     assert_eq!(r, Routing::NONE);
 }
@@ -133,15 +135,29 @@ fn top_ignores_bits_outside_the_mask_and_unclaimed_interrupts() {
 }
 
 #[test]
-fn top_masks_our_stall_bit_for_the_thread_and_foreign_ones_for_good() {
+fn top_masks_our_stall_bits_for_the_thread_and_foreign_ones_for_good() {
     let r = routing();
     let mut m = Mock::default();
-    m.set(PMC_INTR_STALL, 1 << 12 | 1 << 8 | 1 << 24);
-    m.set(PMC_INTR_EN_STALL, 1 << 12 | 1 << 8);
-    let t = top(&mut m, &r, r.nonstall_mask(), r.gr_stall_mask());
+    m.set(PMC_INTR_STALL, 1 << 12 | PFIFO_STALL_BIT | 1 << 24);
+    m.set(PMC_INTR_EN_STALL, 1 << 12 | PFIFO_STALL_BIT | 1 << 24);
+    let t = top(&mut m, &r, r.nonstall_mask(), r.stall_mask());
     assert!(t.claimed && t.stall);
-    assert_eq!(t.foreign, 1 << 8);
-    assert_eq!(m.wrote(PMC_INTR_EN_CLEAR_STALL), [1 << 12, 1 << 8]);
+    assert_eq!(t.foreign, 1 << 24);
+    assert_eq!(
+        m.wrote(PMC_INTR_EN_CLEAR_STALL),
+        [1 << 12 | PFIFO_STALL_BIT, 1 << 24]
+    );
+}
+
+#[test]
+fn top_services_a_pfifo_only_stall_without_pgraph() {
+    let r = routing();
+    let mut m = Mock::default();
+    m.set(PMC_INTR_STALL, PFIFO_STALL_BIT);
+    let t = top(&mut m, &r, 0, r.stall_mask());
+    assert!(t.claimed && t.stall);
+    assert_eq!(t.foreign, 0);
+    assert_eq!(m.wrote(PMC_INTR_EN_CLEAR_STALL), [r.stall_mask()]);
 }
 
 #[test]
@@ -325,7 +341,7 @@ fn rearm_gives_up_masked_after_the_round_limit() {
 
 #[test]
 fn rearm_ignores_other_pending_stall_bits() {
-    let mut io = Script::new(&[1 << 8 | 1 << 30]);
+    let mut io = Script::new(&[1 << 5 | 1 << 30]);
     let r = service_and_rearm(&mut io, GR, STALL_REARM_ROUNDS, |_| {});
     assert!(r.enabled);
     assert_eq!((r.services, r.races), (1, 0));
