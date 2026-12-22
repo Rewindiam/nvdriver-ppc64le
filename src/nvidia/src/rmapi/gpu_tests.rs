@@ -28647,3 +28647,43 @@ fn passthru_virtualization_mode_matches_580_rm() {
         assert!(!node.gpus.facts(0xb300).unwrap().ecc_enabled);
     }
 }
+
+#[test]
+fn subdev_0301_event_set_notification_accepts_fifo_event() {
+    use super::ctrl_ext7;
+    // Vulkan ICD: event 0x23 (FIFO_EVENT_MTHD), action 2 (repeat), 20 B.
+    let mut p = [0u8; 20];
+    p[0..4].copy_from_slice(&0x23u32.to_le_bytes());
+    p[4..8].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext7::dispatch(ctrl_ext7::CMD_SUBDEV_0301, &mut p),
+        Some(status::OK)
+    );
+    // Reset (0) and single (1) are accepted; bad action / event are rejected.
+    p[4..8].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext7::dispatch(ctrl_ext7::CMD_SUBDEV_0301, &mut p),
+        Some(status::OK)
+    );
+    p[4..8].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext7::dispatch(ctrl_ext7::CMD_SUBDEV_0301, &mut p),
+        Some(status::INVALID_ARGUMENT)
+    );
+    p[4..8].copy_from_slice(&2u32.to_le_bytes());
+    p[0..4].copy_from_slice(&0x0bu32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext7::dispatch(ctrl_ext7::CMD_SUBDEV_0301, &mut p),
+        Some(status::INVALID_ARGUMENT)
+    );
+    p[0..4].copy_from_slice(&0xc6u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext7::dispatch(ctrl_ext7::CMD_SUBDEV_0301, &mut p),
+        Some(status::INVALID_ARGUMENT)
+    );
+    let mut short = [0u8; 8];
+    assert_eq!(
+        ctrl_ext7::dispatch(ctrl_ext7::CMD_SUBDEV_0301, &mut short),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+}
