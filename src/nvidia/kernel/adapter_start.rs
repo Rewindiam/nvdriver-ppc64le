@@ -3812,7 +3812,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 };
                 crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
-                nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+                // Stage 3, except on a GP100: it is here only after its signed runtime fell
+                // back, and gets its own stage value and one warning instead.
+                note_legacy_runtime_up(lease, profile);
                 loop {
                     match nv_rs_runtime_park_wait(pci) {
                         0 => break,
