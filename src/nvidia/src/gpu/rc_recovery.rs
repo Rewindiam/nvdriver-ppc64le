@@ -1088,6 +1088,10 @@ pub mod gp100_polled {
     pub const FIFO_MMU_FAULT: u32 = 0x1000_0000;
     /// `NV_PFIFO_INTR_0` PBDMA (`0x20000000`): pending PBDMAs in `0x25a0`.
     pub const FIFO_PBDMA: u32 = 0x2000_0000;
+    /// `NV_PPBDMA_INTR_0_DEVICE` (`0x00800000`): a host-class software-method trap. Routine: the
+    /// GL/GLES channel host class issues these (SET_NOTIFY/SEMAPHORE on subchannel 6) and PBDMA
+    /// stalls until the host clears the method slots. Not an Xid-like fault.
+    pub const PBDMA_DEVICE: u32 = 0x0080_0000;
     /// PIO_ERROR, SCHED_ERROR, CHSW_ERROR, FB_FLUSH_TIMEOUT, LB_ERROR, DROPPED_MMU_FAULT.
     pub const FIFO_ERROR_BITS: u32 = 0x0981_0110;
     /// `NV_PFIFO_INTR_0` SCHED_ERROR (`0x100`, nouveau `gk104_fifo_intr` ->
@@ -1113,6 +1117,16 @@ pub mod gp100_polled {
             0
         } else {
             v
+        }
+    }
+
+    /// The PBDMA interrupt bits worth an Xid-like line: everything except the routine
+    /// software-method `DEVICE` trap (`intr1` has no DEVICE bit).
+    pub const fn pbdma_error_bits(intr0: u32) -> u32 {
+        if intr0 == u32::MAX {
+            0
+        } else {
+            intr0 & !PBDMA_DEVICE
         }
     }
 
@@ -1366,6 +1380,12 @@ mod tests {
             0
         );
         assert_eq!(fifo_error_bits(0x0080_0001), 0x0080_0000); // FB_FLUSH_TIMEOUT
+                                                               // PBDMA DEVICE (host-class SW method) alone is routine, not an Xid-like fault.
+        assert_eq!(pbdma_error_bits(PBDMA_DEVICE), 0);
+        assert_eq!(pbdma_error_bits(0), 0);
+        assert_eq!(pbdma_error_bits(PBDMA_DEVICE | 0x0000_0100), 0x0000_0100);
+        assert_eq!(pbdma_error_bits(0x0020_0000), 0x0020_0000); // METHOD
+        assert_eq!(pbdma_error_bits(u32::MAX), 0);
         assert_eq!(fifo_error_bits(0x4000_0100), FIFO_SCHED_ERROR); // keeps the generic line
         assert_eq!(fifo_error_bits(u32::MAX), 0);
         assert_eq!(valid_mask(0xbadf_1100), 0);
