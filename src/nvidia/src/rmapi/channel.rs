@@ -3445,7 +3445,10 @@ impl<A: RmAlloc> Table<A> {
         let dummy = engine.dummy_page(gpu);
         // Resolve per-space native roots for other context shares before the closures below
         // borrow `engine` for `apply`: `space_of` cannot call `engine.native_space_pdb`.
-        let mut native_dirs: DynVec<(u32, PageDir)> = DynVec::new();
+        // Use the table allocator `A` explicitly: `DefaultAlloc` is `NoAlloc` outside tests
+        // (`EmptyVec::try_push` always fails), so a bare `DynVec<(u32, PageDir)>` made every
+        // channel in a native explicit space fail with NO_MEMORY (0x51, P0-3 regression).
+        let mut native_dirs: DynVec<(u32, PageDir), A> = DynVec::new();
         for share in shares.iter().flatten() {
             if share.client != physical.client
                 || share.group != group.handle
