@@ -16737,6 +16737,18 @@ mod tests {
     }
 
     #[test]
+    fn cloned_context_header_clears_second_va_fields() {
+        let header = crate::gp107_firmware::CLONED_CONTEXT_HEADER;
+        assert_eq!(header.len(), 11);
+        assert!(header.contains(&(0xa4, 0)));
+        assert!(header.contains(&(0xa8, 0)));
+        for (i, &(field, _)) in header.iter().enumerate() {
+            assert!(field % 4 == 0 && field + 4 <= 0x100);
+            assert!(header[..i].iter().all(|&(other, _)| other != field));
+        }
+    }
+
+    #[test]
     fn gp107_pramin_verifies_zero_and_rejects_failed_transactions() {
         let saved_window = 2;
         let selected_window = 1;
