@@ -9279,9 +9279,8 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
-        /* Do not create an identity-window mapping before or after BAR1 takeover. */
-        status = 0x56; /* NV_ERR_NOT_SUPPORTED */
+    /* Pascal framebuffer identity mappings outside the PFIFO USERD span are accepted
+     * here; bar1_window_offset (Rust) rejects the USERD span itself. */
     } else if (nv_rs_dyn_bar1_file_busy(context)) {
         status = NV_RS_STATUS_STATE_IN_USE;
     } else if (!nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,

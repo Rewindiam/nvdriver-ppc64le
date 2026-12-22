@@ -313,9 +313,18 @@ pub struct KernelOs;
 fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
-            // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
+        if super::bar1_identity_unmapped(gpu) {
+            // Failed runtime BAR1 setup has no framebuffer identity mapping.
             return Err(status::NOT_SUPPORTED);
+        }
+        if let Some((userd_va, userd_bytes)) = super::pascal_userd_bar1_span(gpu) {
+            // PFIFO's Pascal BAR1 root maps [userd_va, userd_va + userd_bytes) to the
+            // driver-owned USERD pool, not to VRAM: refuse only that overlap instead of
+            // blocking every framebuffer mapping (S-EGL P0-3c: 0x4e MAPPING_DIRECT -> 0x56).
+            let end = offset.checked_add(length).ok_or(status::INVALID_ADDRESS)?;
+            if offset < userd_va.saturating_add(userd_bytes) && end > userd_va {
+                return Err(status::NOT_SUPPORTED);
+            }
         }
         let bar1_base = super::bar1_identity_base(gpu);
         let id_bytes = super::bar1_identity_bytes(gpu);
@@ -378,10 +387,12 @@ fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Res
     let mut address = 0u64;
     let mut owner = 0u64;
     #[cfg(not(nv_rs_edu_guest))]
-    if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
-        // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
+    if super::bar1_identity_unmapped(gpu) {
+        // Failed runtime BAR1 setup has no framebuffer identity mapping.
         return Err(status::NOT_SUPPORTED);
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    let userd_span = super::pascal_userd_bar1_span(gpu);
     #[cfg(not(nv_rs_edu_guest))]
     let bar1_base = super::bar1_identity_base(gpu);
     #[cfg(not(nv_rs_edu_guest))]
@@ -406,6 +417,12 @@ fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Res
                     .is_none_or(|end| end > gsp_bar1_len)
             {
                 return Err(status::NOT_SUPPORTED);
+            }
+            if let Some((userd_va, userd_bytes)) = userd_span {
+                let end = ext.base.checked_add(seg_len).ok_or(status::INVALID_ADDRESS)?;
+                if ext.base < userd_va.saturating_add(userd_bytes) && end > userd_va {
+                    return Err(status::NOT_SUPPORTED);
+                }
             }
             let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
                 ext.base, seg_len, bar1_base, id_bytes,
