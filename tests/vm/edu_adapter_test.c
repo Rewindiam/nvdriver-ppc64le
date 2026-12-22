@@ -36,6 +36,7 @@
 #else
 #include <asm/unaligned.h>
 #endif
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
 void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
 {
     (void)dev;
