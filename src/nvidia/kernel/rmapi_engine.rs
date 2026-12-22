@@ -2242,6 +2242,10 @@ pub struct LiveEngine {
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
     pub rm_default_pdb: u64,
+    /// Per-VA-space native root page directories (`(space_id, pdb_phys)`) allocated lazily for
+    /// explicit `Constructed::New` spaces on pre-GSP GPUs. Stock keeps one root per VA space;
+    /// P0-3 isolates clients at equal VAs instead of sharing `rm_default_pdb`.
+    pub native_space_pdbs: KernelVec<(u64, u64)>,
     /// True if the most recent failed default-space map could not confirm rollback of written PTEs.
     pub last_map_unconfirmed: bool,
     /// True if the most recent failed default-space map wrote at least one PTE before failing
@@ -2529,6 +2533,7 @@ impl LiveEngine {
             vram_end: 0x8_0000_0000,
             dummy_page: 0,
             rm_default_pdb: 0,
+            native_space_pdbs: KernelVec::new(),
             last_map_unconfirmed: false,
             last_map_touched_ptes: false,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
@@ -2725,6 +2730,7 @@ impl LiveEngine {
         self.failed_pte_restores_overflow = false;
         self.unresolved_pd_migrations.clear_and_free();
         self.external_pd_roots.clear_and_free();
+        self.native_space_pdbs.clear_and_free();
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -3932,6 +3938,41 @@ impl LiveEngine {
             self.rm_default_pdb = root;
         }
         Some(self.rm_default_pdb)
+    }
+
+    /// Lazily allocates the root page directory (`PDE3`) for one explicit native VA space
+    /// (`space_id != 0`) on a pre-GSP GPU. Stock keeps one root per VA space, so two spaces
+    /// cannot collide at the same VA (S-VULKAN / S-EGL P0-3: 0x51 NO_MEMORY in default root).
+    #[inline(never)]
+    pub fn ensure_native_space_pdb(&mut self, space_id: u64) -> Option<u64> {
+        if space_id == 0 || !self.active || self.pci.is_null() {
+            return None;
+        }
+        if let Some(&(_, pdb)) = self
+            .native_space_pdbs
+            .iter()
+            .find(|&&(id, _)| id == space_id)
+        {
+            return Some(pdb);
+        }
+        let root_bytes = if self.arch_mode.is_maxwell() {
+            0x4000
+        } else {
+            0x1000
+        };
+        let saved_cursor = self.vram_cursor;
+        let root = self.alloc_vram(root_bytes, 0x1000)?;
+        if self.pramin_zero_checked(root, root_bytes).is_err()
+            || self.flush_bus_checked().is_err()
+        {
+            self.vram_cursor = saved_cursor;
+            return None;
+        }
+        if self.native_space_pdbs.push((space_id, root)).is_none() {
+            self.vram_cursor = saved_cursor;
+            return None;
+        }
+        Some(root)
     }
 
     fn is_default_pdb(&self, pde3: u64) -> bool {
@@ -7146,6 +7187,7 @@ impl LiveEngine {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
+        self.native_space_pdbs.clear_and_free();
         for slot in self.p2p_peers.iter_mut() {
             unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
         }
@@ -8799,6 +8841,7 @@ impl LiveEngine {
             self.bar1_identity_bytes = 0;
         }
         self.rm_default_pdb = 0;
+        self.native_space_pdbs.clear_and_free();
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         if !self.runtime_bar1_reserved && !self.has_retirement_work() {
@@ -9872,6 +9915,7 @@ impl LiveEngine {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
+        self.native_space_pdbs.clear_and_free();
         self.active = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
@@ -11372,6 +11416,10 @@ impl Engine for LiveEngine {
 
     fn default_page_dir(&mut self, _gpu: u32) -> Option<u64> {
         self.ensure_rm_default_pdb()
+    }
+
+    fn native_space_pdb(&mut self, _gpu: u32, space_id: u64) -> Option<u64> {
+        self.ensure_native_space_pdb(space_id)
     }
 
     fn map_default_sysmem(
@@ -15129,6 +15177,11 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu).and_then(|e| e.default_page_dir(gpu))
     }
 
+    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Option<u64> {
+        self.by_gpu_mut(gpu)
+            .and_then(|e| e.ensure_native_space_pdb(space_id))
+    }
+
     fn map_default_sysmem(
         &mut self,
         gpu: u32,
@@ -16435,6 +16488,38 @@ mod tests {
                 }
             }
         }
+        engine.clear_and_free();
+    }
+
+    #[test]
+    fn native_space_pdbs_are_allocated_per_space_and_cached() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut engine = LiveEngine::new();
+        engine.active = true;
+        engine.pci = mock.pci();
+        engine.arch_mode = EngineArchMode::VoltaGv100;
+        engine.vram_floor = floor;
+        engine.vram_cursor = cursor;
+        let default_pdb = engine.ensure_rm_default_pdb().unwrap();
+        assert_eq!(engine.ensure_native_space_pdb(0), None, "space_id 0 is not per-space");
+        let pdb_a = engine.ensure_native_space_pdb(11).unwrap();
+        let pdb_b = engine.ensure_native_space_pdb(12).unwrap();
+        assert_ne!(pdb_a, 0);
+        assert_ne!(pdb_b, 0);
+        assert_ne!(pdb_a, pdb_b, "distinct native spaces need distinct roots");
+        assert_ne!(pdb_a, default_pdb);
+        assert_ne!(pdb_b, default_pdb);
+        assert_eq!(engine.ensure_native_space_pdb(11), Some(pdb_a), "cached root");
+        assert_eq!(engine.ensure_native_space_pdb(12), Some(pdb_b));
+        assert_eq!(engine.native_space_pdbs.len(), 2);
+        // Deactivate/clear drops the cache; the space gets a freshly allocated root.
+        engine.clear_and_free();
+        engine.rm_default_pdb = 0;
+        assert!(engine.native_space_pdbs.is_empty());
+        let pdb_a2 = engine.ensure_native_space_pdb(11).unwrap();
+        assert_ne!(pdb_a2, 0);
+        assert_eq!(engine.native_space_pdbs.len(), 1);
         engine.clear_and_free();
     }
 
