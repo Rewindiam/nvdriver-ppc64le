@@ -8207,12 +8207,18 @@ impl LiveEngine {
         mapping_bytes: u64,
         runlists: &dyn RunlistOwner,
         compute_preemption: Option<ComputePreemptMode>,
+        zcull: (u32, u32),
     ) -> bool {
         if let Some(mode) = compute_preemption {
             if self.copy_gp107_pramin(address, self.gr_ctx_vram, image_bytes).is_err() {
                 return false;
             }
             for &(offset, value) in &crate::gp107_firmware::CLONED_CONTEXT_HEADER {
+                let value = match offset as u64 {
+                    nv_rs_core::rmapi::channel_image::MAIN_ZCULL_MODE_OFFSET => zcull.0,
+                    nv_rs_core::rmapi::channel_image::MAIN_ZCULL_PTR_OFFSET => zcull.1,
+                    _ => value,
+                };
                 if !write_pramin_word_verified(
                     address + offset as u64,
                     value,
@@ -8275,6 +8281,7 @@ impl LiveEngine {
         } else {
             None
         };
+        let zcull = runlists.gp107_zcull(self.gpu_id, group_id);
         // Resolve any already-pending CE retirement BEFORE selecting an inactive cached slot
         // or allocating fresh VRAM from the monotonic internal arena.
         if self.scrub_ce.retire_pending && !self.stop_scrub_ce(runlists) {
@@ -8294,7 +8301,14 @@ impl LiveEngine {
                 }
             };
             if compute_preemption.is_some() {
-                if !self.copy_gr_context(vram, main_sz, mapping_size, runlists, compute_preemption) {
+                if !self.copy_gr_context(
+                    vram,
+                    main_sz,
+                    mapping_size,
+                    runlists,
+                    compute_preemption,
+                    zcull,
+                ) {
                     // PRAMIN copies are synchronous. Keep the slot inactive for a complete rewrite.
                     self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
                     return Err(NvStatus(0x65));
@@ -8333,7 +8347,14 @@ impl LiveEngine {
             None => return Err(status::NO_MEMORY),
         };
         if compute_preemption.is_some() {
-            if !self.copy_gr_context(vram, main_sz, mapping_size, runlists, compute_preemption) {
+            if !self.copy_gr_context(
+                vram,
+                main_sz,
+                mapping_size,
+                runlists,
+                compute_preemption,
+                zcull,
+            ) {
                 let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
                     active: false,
                     group_id: 0,
@@ -12533,7 +12554,9 @@ impl Engine for LiveEngine {
         // channel VAS and commits its VA to instance+0x210/0x214 itself. Without
         // that pointer FECS runs the first GR work without the cloned golden
         // context. Use a fixed high VA range reserved for this internal mapping.
-        struct NativeGrOwner;
+        struct NativeGrOwner {
+            zcull: (u32, u32),
+        }
         impl RunlistOwner for NativeGrOwner {
             fn submit_runlist(&self, _: &mut dyn Engine, _: u32, _: u32) -> NvStatus {
                 status::NOT_SUPPORTED
@@ -12541,8 +12564,14 @@ impl Engine for LiveEngine {
             fn gp107_compute_preemption(&self, _: u32, _: u32) -> Option<ComputePreemptMode> {
                 Some(ComputePreemptMode::Wfi)
             }
+            fn gp107_zcull(&self, _: u32, _: u32) -> (u32, u32) {
+                self.zcull
+            }
         }
-        let (vram, size) = match self.gr_context_buffer_for_group(object.group, &NativeGrOwner) {
+        let owner = NativeGrOwner {
+            zcull: (object.zcull_mode, object.zcull_ptr),
+        };
+        let (vram, size) = match self.gr_context_buffer_for_group(object.group, &owner) {
             Ok(pair) => pair,
             Err(st) => return st,
         };
@@ -12589,6 +12618,51 @@ impl Engine for LiveEngine {
             .tsg_gr_ctxs
             .iter()
             .any(|ctx| ctx.active && ctx.group_id == group))
+    }
+
+    fn gr_object_alloc_needs_bracket(&self, _gpu: u32) -> bool {
+        self.active
+            && !self.pci.is_null()
+            && self.has_gp107_graphics()
+            && self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100)
+    }
+
+    fn gp107_write_zcull(&mut self, gpu: u32, group: u32, mode: u32, ptr: u32) -> NvStatus {
+        if !self.present(gpu) || !self.has_gp107_graphics() {
+            return status::NOT_SUPPORTED;
+        }
+        if mode > 2 {
+            return status::INVALID_ARGUMENT;
+        }
+        let mut vram = None;
+        for ctx in self.tsg_gr_ctxs.iter() {
+            if ctx.active && ctx.group_id == group {
+                vram = Some(ctx.vram);
+                break;
+            }
+        }
+        let Some(vram) = vram else {
+            return status::INVALID_STATE;
+        };
+        let write = |offset: u64, value: u32| {
+            write_pramin_word_verified(
+                vram + offset,
+                value,
+                |reg| self.read_pci_checked(reg),
+                |reg, value| self.write_pascal_register(reg, value).is_ok(),
+                || self.flush_pascal_bar1().is_ok(),
+            )
+        };
+        if !write(
+            nv_rs_core::rmapi::channel_image::MAIN_ZCULL_MODE_OFFSET,
+            mode,
+        ) || !write(
+            nv_rs_core::rmapi::channel_image::MAIN_ZCULL_PTR_OFFSET,
+            ptr,
+        ) {
+            return status::INVALID_STATE;
+        }
+        status::OK
     }
 
     fn gp100_cilp(&self, gpu: u32) -> bool {
@@ -15064,6 +15138,18 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu)
             .map_or(status::INVALID_STATE, |engine| {
                 engine.gp107_write_compute_preemption(gpu, group, mode)
+            })
+    }
+
+    fn gr_object_alloc_needs_bracket(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|engine| engine.gr_object_alloc_needs_bracket(gpu))
+    }
+
+    fn gp107_write_zcull(&mut self, gpu: u32, group: u32, mode: u32, ptr: u32) -> NvStatus {
+        self.by_gpu_mut(gpu)
+            .map_or(status::INVALID_STATE, |engine| {
+                engine.gp107_write_zcull(gpu, group, mode, ptr)
             })
     }
 

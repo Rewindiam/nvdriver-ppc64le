@@ -28,6 +28,12 @@ pub const RAMIN_SC_PDB_VALID: u32 = 0x298;
 pub const RAMIN_SC_PAGE_DIR_BASE: u32 = 0x2a0;
 /// RAMFC word that holds the VEID in bits 5:0 beyond the zeroed range.
 pub const RAMFC_VEID_WORD: u32 = 0x218;
+/// GP107/GP100 GR MAIN context header: `zcullMode` (0 GLOBAL, 1 NO_CTXSW, 2 SEPARATE_BUFFER).
+pub const MAIN_ZCULL_MODE_OFFSET: u64 = 0x1c;
+/// GR MAIN header: ZCULL save-buffer pointer, `vMemPtr >> 8`.
+pub const MAIN_ZCULL_PTR_OFFSET: u64 = 0x20;
+/// Initial zcull mode of a cloned golden MAIN (`CLONED_CONTEXT_HEADER`).
+pub const DEFAULT_ZCULL_MODE: u32 = 1;
 
 const PDB_TARGET_SYS_COHERENT: u32 = 2;
 const PDB_VOLATILE: u32 = 1 << 2;
