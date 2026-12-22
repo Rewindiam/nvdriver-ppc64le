@@ -241,7 +241,11 @@ fn prom_bit_token(
             continue;
         }
         let size = u16::from_le_bytes([rd_u8(p + 2)?, rd_u8(p + 3)?]);
-        let data = u32::from(u16::from_le_bytes([rd_u8(p + 4)?, rd_u8(p + 5)?]));
+        let data = if token >= 8 {
+            u32::from_le_bytes([rd_u8(p + 4)?, rd_u8(p + 5)?, rd_u8(p + 6)?, rd_u8(p + 7)?])
+        } else {
+            u32::from(u16::from_le_bytes([rd_u8(p + 4)?, rd_u8(p + 5)?]))
+        };
         return Some((data, size));
     }
     None
@@ -5292,6 +5296,29 @@ mod tests {
         prom[0x400 + 0x43] = 0x01;
         prom[0x500 + 0x43] = 0xfe;
         prom
+    }
+
+    /// `prom_bit_token` decodes a 32-bit pointer for 8-byte tokens and a 16-bit one for
+    /// shorter tokens.
+    #[test]
+    fn prom_bit_token_uses_the_token_width_for_its_pointer() {
+        let mut rom = std::vec![0u8; 0x1_0300];
+        rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        rom[0x108] = 12;
+        rom[0x109] = 8;
+        rom[0x10a] = 1;
+        rom[0x10c..0x114].copy_from_slice(&[b'P', 2, 0x9c, 0, 0x00, 0x02, 0x01, 0x00]);
+        let mut rd = |off: u32| rom.get(off as usize).copied();
+        assert_eq!(prom_bit_token(&mut rd, b'P', 2), Some((0x10200, 0x9c)));
+
+        let mut rom = std::vec![0u8; 0x600];
+        rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        rom[0x108] = 12;
+        rom[0x109] = 6;
+        rom[0x10a] = 1;
+        rom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x9c, 0, 0x00, 0x01]);
+        let mut rd = |off: u32| rom.get(off as usize).copied();
+        assert_eq!(prom_bit_token(&mut rd, b'P', 2), Some((0x100, 0x9c)));
     }
 
     /// 8-byte entries carry 32-bit pointers; an `'i'` token after other tokens is found;

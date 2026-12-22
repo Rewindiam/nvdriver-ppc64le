@@ -146,7 +146,9 @@ impl<'a> BaseClocks<'a> {
         if count == 0 || usize::from(count) > MAX_BASE_CLOCKS {
             return Err(Error::Header(table));
         }
-        let header = &data[..usize::from(header_size)];
+        let Some(header) = data.get(..usize::from(header_size)) else {
+            return Err(Error::Truncated(table));
+        };
         if header[6..]
             .iter()
             .any(|&index| index != SKIP && index >= count)
@@ -729,6 +731,21 @@ pub(super) mod tests {
             let thermal = Thermal::from_rom(&rom).unwrap();
             assert_eq!((thermal.gpu_devices(), thermal.enabled_channels()), (1, 2));
         }
+    }
+
+    #[test]
+    fn gp100_perf_tables_truncated_base_clock_header_does_not_panic() {
+        let mut image = Image::new();
+        install(&mut image, 0x10);
+        let at = image.rom.len() - 6;
+        image.rom[at..].copy_from_slice(&[0x20, 0x10, 1, 1, 4, 10]);
+        image.perf_pointer(0x38, at);
+        let rom = Gp100Rom::new(&image.rom).unwrap();
+        let pstates = Pstates::from_rom(&rom).unwrap();
+        assert_eq!(
+            BaseClocks::from_rom(&rom, &pstates).err(),
+            Some(Error::Truncated(Table::BaseClocks))
+        );
     }
 
     fn pointer(image: &Image, at: usize) -> usize {

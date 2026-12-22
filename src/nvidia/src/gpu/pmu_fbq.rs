@@ -1522,6 +1522,8 @@ impl Transport {
         request: &mut [u8],
         scratch_bytes: usize,
     ) -> Result<NvStatus, NvStatus> {
+        // A refused request publishes nothing: do not leave an earlier request's flag set.
+        self.last_execute_published = false;
         if request.len() < 0x10 || request[0] & 3 != 2 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }

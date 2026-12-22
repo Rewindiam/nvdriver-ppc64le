@@ -561,19 +561,27 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     o.u32(0, 0x02 | 0x03 << 8 | 0x1b << 16)?; // E255; byte 1 = 3 here [O]
                                               // [O] entries whose type byte is 0xff are absent (GP100: 7 of 10 present, all first)
     let mut valid = 0usize;
+    let mut mask = [0u8; 32];
     {
         let mut r = t + hs;
         let mut i = 0;
         while i < n {
             if vb.b(r)? != 0xff {
                 valid += 1;
+                mask[i / 8] |= 1 << (i % 8);
             }
             r += es + ss * sn;
             i += 1;
         }
     }
     o.u32(4, valid as u32)?;
-    o.mask_bits(8, valid)?;
+    // The presence mask follows the source entry indices, not the count of valid entries
+    // (a sparse table with absent slots in the middle keeps its bits at those slots).
+    let mut k = 0;
+    while k < (n + 7) / 8 {
+        o.u8(8 + k, mask[k])?;
+        k += 1;
+    }
     // [O] AMBIGUOUS named-vpstate array (16 x u8 at +0x28, 0xff = unset), see the tool.
     let mut k = 0;
     while k < 16 {

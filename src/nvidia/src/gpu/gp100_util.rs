@@ -303,6 +303,7 @@ pub fn gpumon_samples(ring: &Ring, params: &mut [u8]) -> bool {
             };
             put32(params, at, util);
             put32(params, at + 8, PID_INVALID);
+            put32(params, at + 12, PID_INVALID);
         }
     }
     true
