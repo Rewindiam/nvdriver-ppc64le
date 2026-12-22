@@ -1220,48 +1220,55 @@ unsafe fn modeset_open_gpu_inner(gpu_id: u32, external_client: bool, out_epoch: 
         if !out_epoch.is_null() {
             *out_epoch = 0;
         }
+        // The registration open is taken first: while it is held the GPU cannot be
+        // removed (nv_rs_modeset_retire_gpu waits for in_use), so the RM API node
+        // opened below, and released on failure or at close, is this registration's.
         let expected_epoch = {
             let _guard = LockGuard::acquire();
-            match track_modeset_open_preflight(gpu_id) {
+            let epoch = match track_modeset_open_preflight(gpu_id) {
                 Ok(epoch) => epoch,
                 Err(errno) => return errno,
+            };
+            if let Err(errno) = reg_mut().open_gpu(gpu_id) {
+                return errno;
             }
+            epoch
         };
         let mut token: u64 = 0;
         let rc = nv_rs_rmapi_kernel_open_gpu_instance(gpu_id, external_client, &mut token);
         if rc != 0 {
+            let _guard = LockGuard::acquire();
+            let _ = reg_mut().close_gpu(gpu_id);
+            let _ = reg_mut().close_done(gpu_id);
             return rc;
         }
-        let open_res = {
+        let commit_res = {
             let _guard = LockGuard::acquire();
             match track_modeset_open_preflight(gpu_id) {
-                Ok(epoch) if epoch == expected_epoch => match reg_mut().open_gpu(gpu_id) {
-                    Ok(_) => match track_modeset_open_commit(gpu_id, expected_epoch, token) {
-                        Ok(()) => Ok(()),
-                        Err(errno) => {
-                            let _ = reg_mut().close_gpu(gpu_id);
-                            let _ = reg_mut().close_done(gpu_id);
-                            Err(errno)
-                        }
-                    },
-                    Err(errno) => Err(errno),
-                },
+                Ok(epoch) if epoch == expected_epoch => {
+                    track_modeset_open_commit(gpu_id, expected_epoch, token)
+                }
                 Ok(_) => Err(-19),
                 Err(errno) => Err(errno),
             }
         };
-        match open_res {
-            Ok(()) => {
-                if !out_epoch.is_null() {
-                    *out_epoch = expected_epoch;
-                }
-                0
+        if let Err(errno) = commit_res {
+            // Keep the registration busy (closing) until the RM API node open is released.
+            {
+                let _guard = LockGuard::acquire();
+                let _ = reg_mut().close_gpu(gpu_id);
             }
-            Err(errno) => {
-                let _ = nv_rs_rmapi_kernel_close_gpu_instance(token, external_client);
-                errno
+            let _ = nv_rs_rmapi_kernel_close_gpu_instance(token, external_client);
+            {
+                let _guard = LockGuard::acquire();
+                reg_mut().close_done(gpu_id);
             }
+            return errno;
         }
+        if !out_epoch.is_null() {
+            *out_epoch = expected_epoch;
+        }
+        0
     }
 }
 
