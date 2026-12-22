@@ -22,7 +22,32 @@
 //!
 //! A held-low move does not start the failed-moves-up count again (`UpFailures::arrived_up`
 //! is for a clock that arrived), so `MAX_UP_FAILURES` stays a hard stop.
+//!
+//! The plan's stage 1 on a warm card (`Stage`). What was seen (2026-12-22): card 0a, loaded
+//! warm (67 C at the start, 60 to 63 C at the climb), was moved by the plan from rung 0 to
+//! stage 1 (rung 0x2e, 2531000 kHz, 762.5 mV). Every request answered 0 and both rails read
+//! 762500 µV, but once the boot value had left the counter it read a steady 2505991..2506035
+//! kHz to the end of the 8 s watch (a second run: 2505933..2505943): rung 0x2d's clock again,
+//! the same value as at 73 to 76 C in report 52. The climb ended the plan there, and the card
+//! ran at its boot clocks until the module was loaded again. Loaded cool (35 to 47 C) the
+//! same build arrives every time.
+//!
+//! Rung 0x2d is rung 0x2e's twin (`twins`): the same recorded voltage on both regulators and
+//! the same three other clocks; only the GPC clock is one step lower (card 09's stage 1, rung
+//! 0x2b, has the same twin below it; the three-rung ladders have none). So a card that was
+//! sent stage 1 and holds the twin's clock is at a point NVIDIA's driver sent to this card,
+//! at that point's own voltage. The rule (`stage_held_low`), for the plan's move up to stage
+//! 1 only: the rung below is the stage's twin, every request and every sample answered 0,
+//! no sample read 0, the watch ran its full time, and its last samples, at least
+//! `MIN_SAMPLES` of them with none other after them, are all within 0.2 % of the twin's
+//! clock and steady (within 0.2 % of each other). The caller also requires both rails to
+//! read back the stage's targets and the guard not to have tripped. Then stage 1 counts as
+//! held, held low: the card stays at stage 1's voltage with the clock the firmware gives,
+//! and the plan does not go on to stage 2 (`gp100_ladder::Left::HeldLow`). A clock anywhere
+//! else (lower, between the two rungs, not steady, the boot value) is not arrived, as
+//! before. Nothing is requested that the plan does not request on a cool card.
 
+use super::gp100_ladder::{Plan, Rung};
 use super::gp100_operating_point::{Point, RAILS};
 
 /// Samples a watch needs before it may end held low: 8 s at 100 ms is about 75, and the
@@ -125,6 +150,107 @@ pub fn held_low(origin: u32, target: u32, span: &Span) -> bool {
     let high = target.saturating_sub(tolerance(target));
     let steady = span.max - span.min <= tolerance(origin);
     steady && span.min >= low && span.max < high
+}
+
+/// The plan's move up to stage 1 as a held-low candidate (`Rtos::pending`; see the module
+/// documentation): the clock it may hold instead, and the samples that say so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage {
+    /// The GPC clock of the stage rung's twin, the rung below it (kHz, doubled; 0: the move
+    /// is not a candidate).
+    pub twin_clock: u32,
+    /// The last run of samples within 0.2 % of `twin_clock`: any other sample, or a 0, starts
+    /// it again, so it always reaches the latest sample.
+    pub run: Span,
+}
+
+impl Stage {
+    pub const NONE: Self = Self {
+        twin_clock: 0,
+        run: Span::NEW,
+    };
+
+    /// A move of the plan up to rung `to` (`MoveCheck::Plan`): a candidate when `to` is the
+    /// plan's stage 1 and the rung below it is its twin (`twin_clock`).
+    pub fn begin(plan: &Plan, to: usize) -> Self {
+        Self {
+            twin_clock: twin_clock(plan, to),
+            run: Span::NEW,
+        }
+    }
+
+    /// One sample of the watch (`khz`, 0: no reading).
+    pub fn feed(&mut self, khz: u32) {
+        let twin = self.twin_clock;
+        if twin == 0 {
+            return;
+        }
+        if khz != 0 && khz.abs_diff(twin) <= tolerance(twin) {
+            self.run.feed(khz);
+        } else {
+            self.run = Span::NEW;
+        }
+    }
+
+    /// The watch of the move to the stage (`stage_clock`, kHz) ended not arrived after its
+    /// full time: `stage_held_low` for this move. `span`: every sample of the watch
+    /// (`Low::span`). `rails`: the voltage request went out before the clocks, and the
+    /// firmware's two rail readings and the host's VID and PWM readings all equal the stage's
+    /// targets (`Rtos::point_rails`).
+    pub fn holds(&self, stage_clock: u32, span: &Span, rails: bool) -> bool {
+        rails && stage_held_low(self.twin_clock, stage_clock, span, &self.run)
+    }
+}
+
+/// `lower` is `stage` but for a lower GPC clock: the same three other clocks, and on both
+/// regulators the same voltage from NVIDIA's driver (`stock_uv`) and in the table
+/// (`target_uv`). Card 0a rungs 0x2d and 0x2e, card 09 rungs 0x2a and 0x2b.
+pub fn twins(lower: &Rung, stage: &Rung) -> bool {
+    lower.clocks[0] < stage.clocks[0]
+        && same_other_clocks(lower, stage)
+        && same_voltages(lower, stage)
+}
+
+/// The three clocks after the GPC clock are the same. Out of line, as `same_voltages` is, so
+/// that the compiler cannot join the comparisons of both into one `memcmp` call (28 bytes),
+/// which the kernel object must not have.
+#[inline(never)]
+fn same_other_clocks(a: &Rung, b: &Rung) -> bool {
+    (1..a.clocks.len()).all(|domain| a.clocks[domain] == b.clocks[domain])
+}
+
+/// Both regulators have the same voltage from NVIDIA's driver and in the table.
+#[inline(never)]
+fn same_voltages(a: &Rung, b: &Rung) -> bool {
+    a.stock_uv == b.stock_uv && a.target_uv == b.target_uv
+}
+
+/// The GPC clock (kHz, doubled) a move of the plan up to rung `to` may hold instead of the
+/// rung's own: the clock of the rung below, when `to` is the plan's stage 1 and that rung is
+/// its twin (`twins`); 0 for any other rung (rung 0, stage 2, a stage 1 without a twin).
+pub fn twin_clock(plan: &Plan, to: usize) -> u32 {
+    if to == 0 || to != plan.top {
+        return 0;
+    }
+    match (plan.rungs.get(to - 1), plan.rungs.get(to)) {
+        (Some(lower), Some(stage)) if twins(lower, stage) => lower.clocks[0],
+        _ => 0,
+    }
+}
+
+/// The stage rule on the samples of a watch that ended not arrived (see the module
+/// documentation): `twin` the GPC clock of the stage rung's twin (0: none), `stage` the
+/// stage's own (kHz, doubled), `span` every sample of the watch, `run` its last run of
+/// samples within 0.2 % of `twin` (`Stage::run`). No sample request was refused and no sample
+/// read 0 in the whole watch; the run is judged by `held_low` with the twin as the origin (at
+/// least `MIN_SAMPLES`, steady, under the stage's own 0.2 %) and may not pass the twin's
+/// clock by more than 0.2 %.
+pub fn stage_held_low(twin: u32, stage: u32, span: &Span, run: &Span) -> bool {
+    twin != 0
+        && !span.refused
+        && span.zeros == 0
+        && run.max <= twin.saturating_add(tolerance(twin))
+        && held_low(twin, stage, run)
 }
 
 #[cfg(test)]

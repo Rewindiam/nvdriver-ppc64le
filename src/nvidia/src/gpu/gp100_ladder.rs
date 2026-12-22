@@ -32,7 +32,8 @@
 //! outer limit (`outer_limit_uv`, NVIDIA's own regulator maximum) above everything. Stage 3.8
 //! (report 18n): from stage 1 a second move to stock's top (`PLAN_STAGE2_KHZ`), each target at
 //! most the outer limit; if it does not arrive the plan goes back to stage 1 and holds it
-//! (`AfterStage2`). `gp100_pmu_plan_top=1` keeps stage 1 only.
+//! (`AfterStage2`). `gp100_pmu_plan_top=1` keeps stage 1 only. A stage 1 that a warm card holds
+//! at the clock of the rung below it is held as it is, without stage 2 (`gp100_held_low::Stage`).
 
 use super::gp100_operating_point::{order, Order, Point, Rail, CLOCK_CEILING_KHZ, RAILS, STEP_UV};
 
@@ -714,6 +715,9 @@ pub enum Left {
     Rails = 2,
     /// Nothing of stage 2 was set: the card is still at stage 1.
     NotSent = 3,
+    /// Stage 2 was not tried: stage 1 is held low (`gp100_held_low::Stage`; the code of
+    /// `gp100_move_watch::HELD_LOW_CODE`).
+    HeldLow = 5,
 }
 
 /// What follows a move from stage 1 to stage 2.
@@ -1105,6 +1109,9 @@ pub enum CtrlRefused {
     Parameter = 3,
     /// The firmware's transport is not ready.
     Transport = 4,
+    /// The stage is held low (`gp100_held_low::Stage`): its clock is below the stage's own, so
+    /// the controllers would raise the voltage above the stage's.
+    HeldLow = 5,
 }
 
 /// Whether the controllers may be switched on: `ctrl` asks for them, there is a plan, and the
