@@ -8874,11 +8874,7 @@ mod tests {
                 "pm_runtime_mark_last_busy(",
                 1,
             ),
-            (
-                "kernel-open/nvidia/pci_driver.c",
-                "pm_runtime_allow(",
-                1,
-            ),
+            ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow(", 1),
             (
                 "kernel-open/nvidia/pci_driver.c",
                 "pm_runtime_put_autosuspend(",
