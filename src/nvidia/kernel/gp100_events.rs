@@ -7,10 +7,10 @@
 //! runtime's deactivation (`adapter_start.rs` `serve_gp107_runtime`, GP100 only):
 //! - takes one MSI vector (`nv_rs_irq_prepare`, as the GA10x event code does);
 //! - enables the PMC non-stall bits of GR and LCE0..2 (`0x164`) and, with `gp100_events` bit 1,
-//!   the PMC stall bit of GR (`0x160`);
-//! - in hard IRQ clears the non-stall sources and masks the stall bit (`gp100_nonstall::top`),
+//!   the PMC stall bits of GR and PFIFO (`0x160`);
+//! - in hard IRQ clears the non-stall sources and masks the stall bits (`gp100_nonstall::top`),
 //!   then re-arms the MSI (`0x88704 = 0`);
-//! - in the IRQ thread services GR's stall interrupt with the same code `MC_SERVICE_INTERRUPTS`
+//! - in the IRQ thread services the stall bank (PGRAPH and PFIFO/PBDMA) with the same code `MC_SERVICE_INTERRUPTS`
 //!   runs (`rmapi_node::service_gpu_interrupts`, RM API node lock only tried), enables the stall
 //!   bit again, and posts the non-stall slots as RM events (`nv_rs_rmapi_engine_events` ->
 //!   `gsp_route.rs` `nv_rs_gpu_events`, the GV100 / GA10x path: every OS-event file registered
@@ -186,7 +186,7 @@ impl Entry {
         }
     }
 
-    /// Thread: GR's stall interrupt fired and is masked. The RM API node lock is only tried. With
+    /// Thread: a stall-bank interrupt (PGRAPH or PFIFO) fired and is masked. The RM API node lock is only tried. With
     /// it held, [`Entry::service_and_rearm_locked`] runs the service `MC_SERVICE_INTERRUPTS` runs
     /// and enables the bit again, servicing again a trap that arrived meanwhile. A bit that stays
     /// masked (busy lock, round limit) is parked; libcuda's `MC_SERVICE_INTERRUPTS` services it
@@ -598,7 +598,7 @@ pub(crate) fn start(pci: *mut c_void) {
         0
     };
     e.owned_stall = if want & mode::GR_STALL != 0 {
-        e.routing.gr_stall_mask()
+        e.routing.stall_mask()
     } else {
         0
     };
@@ -645,7 +645,7 @@ pub(crate) fn start(pci: *mut c_void) {
     unsafe { nv_rs_bringup_note(pci, note::START, 0) };
     ga10x_gsp::note(
         pci,
-        b"gp100 events: on (GPU, non-stall mask, GR stall mask, PMC_INTR_EN(0) before)\0",
+        b"gp100 events: on (GPU, non-stall mask, stall mask, PMC_INTR_EN(0) before)\0",
         u64::from(gpu),
         u64::from(e.owned_nonstall),
         u64::from(e.owned_stall),
