@@ -163,9 +163,10 @@ pub struct VaSpace {
     /// Channels of the space run with replayable faults enabled.
     pub fault_capable: bool,
     /// Explicit `GPU_NEW` space created on a pre-GSP native GPU (no GSP-RM, e.g. Pascal
-    /// P100). This emulation allocates no per-space native PDB, so DMA mapping resolves
-    /// through the GPU's native default directory (`pdb == 0`). GSP-RM SplitVAS spaces
-    /// keep this false and still require a registered page directory.
+    /// P100). DMA mapping and channels lazily allocate a per-space root page directory
+    /// (`Engine::native_space_pdb` / `LiveEngine::ensure_native_space_pdb`), matching stock's
+    /// one root per VA space. GSP-RM SplitVAS spaces keep this false and still require a
+    /// registered page directory.
     pub native_default_root: bool,
 }
 
