@@ -14370,6 +14370,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .unwrap_or_else(|| gr_global_sm_order_for_arch(gpu.arch(), fs, params)),
                 None => status::NOT_SUPPORTED,
             },
+            ctrl_ext6::CMD_GR_1208
+                if entry.kind == Kind::Subdevice
+                    && self.engine.uses_pascal_runtime_ramfc(entry.gpu_id) =>
+            {
+                self.classes.channels.set_gp107_zcull_bind(
+                    &mut *self.engine,
+                    entry.gpu_id,
+                    object.client,
+                    params,
+                )
+            }
             CMD_GR_SET_CTXSW_PREEMPTION_MODE
                 if entry.kind == Kind::Subdevice
                     && self.engine.uses_pascal_runtime_ramfc(entry.gpu_id) =>
