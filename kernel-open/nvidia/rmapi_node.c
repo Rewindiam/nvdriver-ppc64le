@@ -10908,7 +10908,9 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     u64 t_locked, t_closed, t_unlocked;
     (void)inode;
     nv_rs_rmapi_lock_acquire();
-    nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
+    t_locked = ktime_get_ns();
+    freed = nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
+    t_closed = ktime_get_ns();
     if (context->gpu >= 0 &&
         nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
@@ -10928,6 +10930,16 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
             nv_rs_rmapi_alloc_put(removed.alloc_ptr);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
+    t_unlocked = ktime_get_ns();
+    if (nv_rs_hold_note(gpu, NV_RS_NOTE_RELEASE_HOLD, gpu >= 0 ? 2 : 1, t_unlocked - t_locked))
+        nv_rs_hold_note_print(gpu, NV_RS_NOTE_RELEASE_FREED, (u32)freed);
+    if (div_u64(t_unlocked - t_locked, NSEC_PER_MSEC) >= NV_RS_CLOSE_TAIL_NOTE_MIN_MS &&
+        atomic_add_unless(&nv_rs_close_tail_notes, 1, NV_RS_CLOSE_TAIL_NOTE_CAP)) {
+        u64 tail_ms = div_u64(t_unlocked - t_closed, NSEC_PER_MSEC);
+
+        nv_rs_hold_note_print(-1, NV_RS_NOTE_CLOSE_STEP_MS,
+                              (6u << 24) | (u32)min_t(u64, tail_ms, 0xffffffu));
+    }
     nv_rs_rmapi_dyn_bar1_release_file(context);
     nv_rs_rmapi_plat_io_release_file(file);
     nv_rs_rmapi_fast_nonstall_purge_owner(context->owner);
