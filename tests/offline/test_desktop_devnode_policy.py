@@ -1,8 +1,10 @@
 """Offline tests for desktop boot/reload device-node policy helpers (PR B of #1970 split)."""
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -823,7 +825,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
         parts = installer.split("\n{\n    cat <<'EOF'\n#!/usr/bin/env bash\n", 1)
         self.assertEqual(len(parts), 2)
         renderer = "{\n    cat <<'EOF'\n#!/usr/bin/env bash\n" + parts[1]
-        renderer = renderer.split("\n} > /usr/local/sbin/nvidia-rs-boot.sh\n", 1)[0] + "\n}\n"
+        renderer = renderer.split('\n} > "$(nv_rs_staged /usr/local/sbin/nvidia-rs-boot.sh)"\n', 1)[0] + "\n}\n"
         render_script = f'. {shlex.quote(str(DESKTOP_RELEASE))}\nPCI_BDF=0000:01:00.0\nNV_RS_FORM=580\n' + renderer
         rendered = subprocess.run(
             ["bash", "-c", render_script],
@@ -860,9 +862,21 @@ class DesktopDevnodePolicy(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 rfile = Path(td) / "72-nvidia-rs.rules"
                 rfile.write_text(rules_body, encoding="utf-8")
-                v = subprocess.run(["udevadm", "verify", str(rfile)], capture_output=True, text=True, timeout=5)
-                if v.returncode != 0 and "Unknown command" not in v.stderr:
-                    self.fail(f"udevadm verify failed: {v.stdout}\n{v.stderr}")
+                version = subprocess.run(
+                    ["udevadm", "--version"], capture_output=True, text=True, timeout=5
+                )
+                match = re.match(r"\s*(\d+)", version.stdout) if version.returncode == 0 else None
+                if match and int(match.group(1)) < 254:
+                    print(
+                        f"udevadm verify unavailable (systemd {match.group(1)}); "
+                        "skipping rules verification",
+                        file=sys.stderr,
+                    )
+                else:
+                    v = subprocess.run(
+                        ["udevadm", "verify", str(rfile)], capture_output=True, text=True, timeout=5
+                    )
+                    self.assertEqual(v.returncode, 0, f"udevadm verify failed: {v.stdout}\n{v.stderr}")
 
     def test_reload_restore_module_returns_2_on_modeset_policy_error(self):
         reload_src = RELOAD_STAGE1.read_text(encoding="utf-8")
