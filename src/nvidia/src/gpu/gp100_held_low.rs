@@ -27,15 +27,20 @@
 //! warm (67 C at the start, 60 to 63 C at the climb), was moved by the plan from rung 0 to
 //! stage 1 (rung 0x2e, 2531000 kHz, 762.5 mV). Every request answered 0 and both rails read
 //! 762500 µV, but once the boot value had left the counter it read a steady 2505991..2506035
-//! kHz to the end of the 8 s watch (a second run: 2505933..2505943): rung 0x2d's clock again,
-//! the same value as at 73 to 76 C in report 52. The climb ended the plan there, and the card
-//! ran at its boot clocks until the module was loaded again. Loaded cool (35 to 47 C) the
-//! same build arrives every time.
+//! kHz to the end of the 8 s watch (a second run: 2505933..2505943; a third, 59 C at the
+//! climb: 2505935..2505945): rung 0x2d's clock again, the same value as at 73 to 76 C in
+//! report 52. The climb ended the plan there, and the card ran at its boot clocks until the
+//! module was loaded again. Loaded cooler the same build arrives every time (at 54 to 55 C at
+//! the climb the counter read 2531245 kHz after 3.1 s, and stage 2 followed), so the edge is
+//! between about 55 and 59 C.
 //!
 //! Rung 0x2d is rung 0x2e's twin (`twins`): the same recorded voltage on both regulators and
 //! the same three other clocks; only the GPC clock is one step lower (card 09's stage 1, rung
-//! 0x2b, has the same twin below it; the three-rung ladders have none). So a card that was
-//! sent stage 1 and holds the twin's clock is at a point NVIDIA's driver sent to this card,
+//! 0x2b, has the same twin below it; the three-rung ladders have none). The step is the
+//! counter's: the values above sit on whole multiples of 25312.5 kHz (2505937.5 is 99 of
+//! them, 2531250 is 100), and every GPC clock of the ladders above 810000 kHz is such a
+//! multiple cut to whole MHz; the warm card is one step, 1 %, under the stage. So a card that
+//! was sent stage 1 and holds the twin's clock is at a point NVIDIA's driver sent to this card,
 //! at that point's own voltage. The rule (`stage_held_low`), for the plan's move up to stage
 //! 1 only: the rung below is the stage's twin, every request and every sample answered 0,
 //! no sample read 0, the watch ran its full time, and its last samples, at least

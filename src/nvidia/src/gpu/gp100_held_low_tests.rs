@@ -178,6 +178,10 @@ fn stage_1_has_a_twin_below_on_cards_0a_and_09_only() {
     let rungs = plan.rungs;
     assert_eq!((plan.top, plan.high), (0x2e, Some(0x31)));
     assert!(twins(&rungs[0x2d], &rungs[0x2e]));
+    // One step of the counter apart: 99 and 100 times 25312.5 kHz, cut to whole MHz.
+    let steps = |count: u32| count * 50_625 / 2 / 1000 * 1000;
+    assert_eq!(steps(99), rungs[0x2d].clocks[0]);
+    assert_eq!(steps(100), rungs[0x2e].clocks[0]);
     // Not the other way round, not with itself, not with higher rails above.
     assert!(!twins(&rungs[0x2e], &rungs[0x2d]));
     assert!(!twins(&rungs[0x2e], &rungs[0x2e]));
