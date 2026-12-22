@@ -13443,8 +13443,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ),
             CMD_INFOROM_BBX_GET_FLUSH_INFO => NvStatus(0x55),
             // Tesla P100 PCIe: the controls of the 0xc0e0 / 0xc0e1 ECC objects. Configuration
-            // words and the four count blocks with stock 580.178.04 headers and zero counters
-            // (no live GP100 ECC counter source), see `nvml_ctrl::gp100_ecc_object_control`.
+            // words and the four count blocks with stock 580.178.04 headers; the aggregate FB
+            // block (0xc0e10105) carries the InfoROM ECC v4.1 counters when one was read and
+            // the volatile blocks stay zero, see `nvml_ctrl::gp100_ecc_object_control`.
             ctrl_ext10::CMD_CLS_C0E0_0101
             | ctrl_ext10::CMD_CLS_C0E0_0102
             | ctrl_ext10::CMD_CLS_C0E0_0103
@@ -13453,7 +13454,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | ctrl_ext10::CMD_CLS_C0E1_0108
                 if is_gp100_recorded_board(gpu) =>
             {
-                crate::rmapi::nvml_ctrl::gp100_ecc_object_control(object.class, method.id, params)
+                crate::rmapi::nvml_ctrl::gp100_ecc_object_control(
+                    gpu.gp100_pcie_16gb_inforom(),
+                    object.class,
+                    method.id,
+                    params,
+                )
             }
             CMD_GR_ECC_GET_ERRORS => {
                 clear(params);

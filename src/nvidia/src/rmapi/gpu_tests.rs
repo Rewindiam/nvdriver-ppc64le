@@ -12539,12 +12539,51 @@ fn gp100_ecc_objects_answer_configuration_and_zero_count_blocks() {
         status::INVALID_ARGUMENT.0
     );
     assert_eq!(
-        crate::rmapi::nvml_ctrl::gp100_ecc_object_control(0xc0e0, 0xc0e0_0101, &mut short),
+        crate::rmapi::nvml_ctrl::gp100_ecc_object_control(None, 0xc0e0, 0xc0e0_0101, &mut short),
         status::INVALID_PARAM_STRUCT
     );
     let mut cfg = std::vec![0u8; 4];
     assert_ne!(p100.control_on(fb, 0xc0e0_0103, &mut cfg), 0);
     assert_eq!(word(&cfg, 0), 0);
+}
+
+/// The aggregate FB block `0xc0e10105` on a Tesla P100 takes its 16 x 96-byte partition
+/// records from the decoded InfoROM `ECC` v4.1 object (`ltc0/ltc1` at +0x00..+0x1f, `fb0/fb1`
+/// at +0x40..+0x5f; each pair `{u64 sbe, u64 dbe}`), and stays zero without one.
+#[test]
+fn gp100_fb_aggregate_counts_come_from_inforom_ecc_v41() {
+    use crate::gpu::gp100_inforom::Gp100InfoRom;
+    let mut p100 = Gp100Subdevice::new();
+    let (rc, fb) = alloc(&mut p100.node, &p100.who, p100.subdevice, 0xc0e1, &[]);
+    assert_eq!(rc, 0);
+    let mut ir = Gp100InfoRom::EMPTY;
+    ir.ecc_v41_valid = true;
+    ir.ecc_v41[1] = [7, 1, 2, 3, 4, 5, 6, 0];
+    ir.ecc_v41[10] = [0, 0, 0, 0, 0, 0, 33, 102];
+    p100.facts().gp100_inforom = Some(Box::leak(Box::new(ir)));
+    let mut block = std::vec![0xa5u8; 2112];
+    assert_eq!(p100.control_on(fb, 0xc0e1_0105, &mut block), 0);
+    let u64_at = |buf: &[u8], off: usize| u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+    let p1 = 0x60;
+    assert_eq!(u64_at(&block, p1), 7);
+    assert_eq!(u64_at(&block, p1 + 0x08), 1);
+    assert_eq!(u64_at(&block, p1 + 0x10), 2);
+    assert_eq!(u64_at(&block, p1 + 0x18), 3);
+    assert_eq!(u64_at(&block, p1 + 0x40), 4);
+    assert_eq!(u64_at(&block, p1 + 0x48), 5);
+    assert_eq!(u64_at(&block, p1 + 0x50), 6);
+    assert_eq!(u64_at(&block, p1 + 0x58), 0);
+    let p10 = 10 * 0x60;
+    assert_eq!(u64_at(&block, p10 + 0x50), 33);
+    assert_eq!(u64_at(&block, p10 + 0x58), 102);
+    // Header zero and every other field zero.
+    assert_eq!(&block[..12], &[0u8; 12]);
+    for p in 0..16usize {
+        if p == 1 || p == 10 {
+            continue;
+        }
+        assert!(block[p * 0x60..(p + 1) * 0x60].iter().all(|&b| b == 0));
+    }
 }
 
 /// `0x20803002` on a Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers with no
