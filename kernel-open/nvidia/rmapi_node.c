@@ -949,20 +949,16 @@ void nv_rs_uvm_hold_note(u64 ns)
     nv_rs_hold_note(-1, NV_RS_NOTE_UVM_HOLD, 0, ns);
 }
 
-/* mutex_lock_interruptible(&nv_rs_rmapi_lock) for an ioctl of the file on minor (-1: control). */
-static int nv_rs_rmapi_lock_ioctl(int minor, u32 escape)
+/* An ioctl of the file on minor (-1: control) has taken nv_rs_rmapi_lock, for which it waited
+ * since start (ktime_get_ns()). */
+static void nv_rs_rmapi_lock_wait_note(int minor, u32 escape, u64 start)
 {
-    u64 start = ktime_get_ns();
-    u64 ms;
+    u64 ms = div_u64(ktime_get_ns() - start, NSEC_PER_MSEC);
 
-    if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
-        return -ERESTARTSYS;
-    ms = div_u64(ktime_get_ns() - start, NSEC_PER_MSEC);
     if (ms >= NV_RS_HOLD_NOTE_MIN_MS &&
         atomic_add_unless(&nv_rs_lock_wait_notes, 1, NV_RS_LOCK_WAIT_NOTE_CAP))
         nv_rs_hold_note_print(minor, NV_RS_NOTE_LOCK_WAIT,
                               ((escape & 0xffu) << 24) | (u32)min_t(u64, ms, 0xffffffu));
-    return 0;
 }
 
 #define NV_RS_NV_MAJOR 195
@@ -4748,6 +4744,11 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
          * They are never pinned records themselves, so this does not recurse further. */
         nv_rs_rmapi_put_sources(alloc->sources, alloc->source_count);
         nv_rs_rmapi_shared_release(alloc->extent);
+    } else if (alloc->l2_evict_failed) {
+        /* GPU L2 eviction failed while releasing GPU-cacheable system memory: pages may still
+         * be dirty in GPU L2 and are leaked (never pooled, never returned to the page allocator). */
+        pr_warn_ratelimited("nvidia_rs: leaking %llu pages after GPU L2 eviction failure\n",
+                            alloc->count);
     } else {
         struct nv_rs_ho_pool *ho_pool = NULL;
         u64 leftover = alloc->count;
@@ -8852,6 +8853,7 @@ retry_lookup:
         INIT_LIST_HEAD(&dm->pending_unmap_node);
         dm->dev = dev;
         dm->dir = nv_rs_rmapi_alloc_dma_dir(alloc);
+        dm->alloc = alloc;
         dm->alloc_token = alloc->token;
         dm->gpu_id = gpu_id;
         dm->user_pinned = user_pinned;
@@ -9383,6 +9385,7 @@ retry_lookup:
         INIT_LIST_HEAD(&dm->pending_unmap_node);
         dm->dev = dev;
         dm->dir = nv_rs_rmapi_alloc_dma_dir(alloc);
+        dm->alloc = alloc;
         dm->alloc_token = alloc->token;
         dm->gpu_id = gpu_id;
         dm->user_pinned = user_pinned;
@@ -11106,7 +11109,9 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     u64 t_locked, t_closed, t_unlocked;
     (void)inode;
     nv_rs_rmapi_lock_acquire();
-    nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
+    t_locked = ktime_get_ns();
+    freed = nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
+    t_closed = ktime_get_ns();
     if (context->gpu >= 0 &&
         nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
@@ -11126,6 +11131,16 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
             nv_rs_rmapi_alloc_put(removed.alloc_ptr);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
+    t_unlocked = ktime_get_ns();
+    if (nv_rs_hold_note(gpu, NV_RS_NOTE_RELEASE_HOLD, gpu >= 0 ? 2 : 1, t_unlocked - t_locked))
+        nv_rs_hold_note_print(gpu, NV_RS_NOTE_RELEASE_FREED, (u32)freed);
+    if (div_u64(t_unlocked - t_locked, NSEC_PER_MSEC) >= NV_RS_CLOSE_TAIL_NOTE_MIN_MS &&
+        atomic_add_unless(&nv_rs_close_tail_notes, 1, NV_RS_CLOSE_TAIL_NOTE_CAP)) {
+        u64 tail_ms = div_u64(t_unlocked - t_closed, NSEC_PER_MSEC);
+
+        nv_rs_hold_note_print(-1, NV_RS_NOTE_CLOSE_STEP_MS,
+                              (6u << 24) | (u32)min_t(u64, tail_ms, 0xffffffu));
+    }
     nv_rs_rmapi_dyn_bar1_release_file(context);
     nv_rs_rmapi_plat_io_release_file(file);
     nv_rs_rmapi_fast_nonstall_purge_owner(context->owner);
@@ -11720,13 +11735,15 @@ static int nv_rs_rmapi_ctrl_prepare_fallback(struct nv_rs_rmapi_file *context,
                                              const struct nv_rs_request *request,
                                              u8 *top, int *result)
 {
-    u64 addr = 0;
+    u64 addr = 0, lock_start;
     size_t len = 0;
     u32 gpu_access;
     int step;
 
+    lock_start = ktime_get_ns();
     if (nv_rs_rmapi_lock_acquire_interruptible())
         return -ERESTARTSYS;
+    nv_rs_rmapi_lock_wait_note(context->gpu, request->command, lock_start);
     if (context->control)
         owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
     gpu_access = nv_rs_rmapi_gpu_access(access);
@@ -11881,7 +11898,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     u8 params_buf[192];
     u8 *top = NULL, *params = NULL, *nested = NULL;
     u64 address = 0, owner = context->owner, file_owner = context->owner;
-    u64 nested_in = 0, nested_out = 0;
+    u64 nested_in = 0, nested_out = 0, lock_start;
     size_t length = 0, nested_len = 0;
     u32 write_count = 0, index, build_major = 0;
     bool reply_copied = true;
@@ -12024,10 +12041,12 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             goto out;
         }
         if (length == 368u) {
+            lock_start = ktime_get_ns();
             if (nv_rs_rmapi_lock_acquire_interruptible()) {
                 result = -ERESTARTSYS;
                 goto out;
             }
+            nv_rs_rmapi_lock_wait_note(context->gpu, request.command, lock_start);
             if (context->control)
                 owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
             owner_resolved = true;
@@ -12133,10 +12152,12 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     result = nv_rs_rmapi_hint_for_build_version(file_owner, request.command, top, request.size);
     if (result)
         goto out;
+    lock_start = ktime_get_ns();
     if (nv_rs_rmapi_lock_acquire_interruptible()) {
         result = -ERESTARTSYS;
         goto out;
     }
+    nv_rs_rmapi_lock_wait_note(context->gpu, request.command, lock_start);
     /* Keep the owner selected during prepare() when prepare() ran under lock
      * (RM_CONTROL or channel RM_ALLOC) so a concurrent REGISTER_FD between
      * prepare and execute cannot split preflight and execution across two
@@ -14432,6 +14453,8 @@ static bool nv_rs_rmapi_node_start_idle(int minor)
 #ifndef NV_RS_PCI_TEST_EDU
 static void nv_rs_pgraph_rc_drain_gpu(u32 gpu_id, bool flush);
 #endif
+/* uvm_node.c: detaches the UVM DMA records of dev, unmapping them only when dma_quiesced. */
+void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced);
 
 /* pdev is NULL for a platform GPU, which exports no dma-buf (it has no GSP-RM). */
 static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct pci_dev *pdev)
@@ -14562,6 +14585,20 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_lock_acquire();
         nv_rs_rmapi_hbm_slot_reclaim(nv_rs_rmapi_state, remove_gpu_id);
         mutex_unlock(&nv_rs_rmapi_lock);
+    }
+    /* The signed Pascal runtime (GP107, GP100): bus mastering is stopped once the worker is
+     * gone. A runtime that did not retire keeps its firmware quarantined, and that may still
+     * use the DMA mappings; when bus mastering could not be stopped either, the records leave
+     * the registries with nothing unmapped, so the allocations and their DMA backing stay
+     * until reboot and no later teardown of this device (below, nv_rs_rmapi_unmap_pci_dma,
+     * nv_rs_rmapi_retire_pci_dma) finds one to unmap. Every other GPU reads as retired. */
+    retired = nv_rs_gpu_owner_gp107_runtime_retired(owner);
+    if (nv_rs_gpu_owner_is_gp107(owner))
+        dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
+    if (dev && !retired && !dma_quiesced) {
+        nv_rs_rmapi_allocs_retire_dev(dev, false);
+        nv_rs_uvm_retire_gpu_dma(dev, false);
+        dev_err(dev, "nvidia_rs: retaining DMA backing until reboot\n");
     }
     if (dev) {
 #ifndef NV_RS_PCI_TEST_EDU

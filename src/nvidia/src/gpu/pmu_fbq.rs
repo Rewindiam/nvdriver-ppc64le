@@ -699,6 +699,9 @@ pub struct Transport {
     execute_irregular: bool,
     /// Private authoritative GV100 fan cooling record bound to this transport.
     fan_cooling: TransportFanCooling,
+    /// Set by `stop_after_lost_reply`: a published command whose reply did
+    /// not arrive also fails the transport.
+    lost_reply_fails: bool,
 }
 
 impl Default for Transport {
@@ -753,6 +756,9 @@ impl Transport {
             last_execute_published: false,
             execute_irregular: false,
             fan_cooling: TransportFanCooling::default(),
+            // Opaque like the zeros above, so the constant fill next to it
+            // stays as long as it was.
+            lost_reply_fails: core::hint::black_box(false),
         }
     }
 
@@ -784,6 +790,18 @@ impl Transport {
     /// commands to a dead PMU.
     pub fn mark_failed(&mut self) {
         self.failed = true;
+    }
+
+    /// From here on a published command whose reply does not arrive (a 0x65
+    /// reply wait, or an `Err` from the wait with the reply outstanding) also
+    /// fails the transport: the next `execute*` returns `Err(INVALID_STATE)`
+    /// before it allocates or publishes. The sequence is cancelled first, as
+    /// on every transport. For a session that must not go on sending to a PMU
+    /// that lost a reply: GP100's RTOS requests set the core voltage and the
+    /// clocks, and its hold and teardown paths stop on `has_failed`. No other
+    /// transport sets it.
+    pub fn stop_after_lost_reply(&mut self) {
+        self.lost_reply_fails = true;
     }
 
     /// Returns whether the most recent `execute*` call completed its queue-head
@@ -1359,6 +1377,9 @@ impl Transport {
             *reply_copy = pending.reply_copy;
             if !pending.done {
                 self.cancel_published(pending);
+                // `stop_after_lost_reply`: the reply is outstanding, so
+                // nothing more is sent on this transport.
+                self.failed |= self.lost_reply_fails;
             }
         }
         let status = waited?;

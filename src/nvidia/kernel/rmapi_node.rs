@@ -4239,6 +4239,19 @@ pub(crate) unsafe fn activate_legacy_runtime(
         )?;
         let (_legacy_cursor, legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
+        // GP100: the user heap ends right below the arena the engine really uses
+        // (`gp100_vram_reserve` moves that floor up; with setting 0 it is the window's floor
+        // above). Other chips keep the window's floor.
+        let (legacy_floor, legacy_video_last) =
+            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+                (&*ptr::addr_of!(LIVE_ENGINES))
+                    .by_gpu(gpu_id)
+                    .map_or((legacy_floor, legacy_video_last), |engine| {
+                        (engine.vram_floor, engine.vram_floor.saturating_sub(1))
+                    })
+            } else {
+                (legacy_floor, legacy_video_last)
+            };
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
         let (legacy_video_last, legacy_pma_base, legacy_pma_limit) =
             nv_rs_core::mmu::vram::uvm_pma_layout(
@@ -9518,6 +9531,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                             // client/object/class/param validation succeeded in `execute_full`,
                             // quiescing any live IRQ handle so polling never aliases the IRQ thread.
                             nv_rs_rmapi_service_interrupts_for_gpu(gid);
+                            // a GP100 GR stall bit left masked goes on again (report 34)
+                            crate::gp100_events::kick_parked();
                         } else if cmd == 0x2080_e61e {
                             if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
                                 set_gpu_power_limit_request_mw(gid, f.power_limit_request_mw);

@@ -351,7 +351,7 @@ unsigned int nv_rs_gp100_pmu_margin(void) { return gp100_pmu_margin; }
 
 static unsigned int gp100_pmu_perf = NV_RS_GP100_PMU_AUTO;
 module_param(gp100_pmu_perf, uint, 0400);
-MODULE_PARM_DESC(gp100_pmu_perf, "With gp100_pmu_step=15 only, each card's built-in plan instead of gp100_pmu_point: rung 0, then NVIDIA's under-load point (graphics clock 2531000 kHz) in one move (and NVIDIA's top point after it, see gp100_pmu_plan_top), voltage first, at NVIDIA's highest voltage for it plus two 6.25 mV steps (card 0a 762.5 mV, card 09 806.25 mV), and back to rung 0 in one move, clocks first; the guard window is computed per card from the highest stage's targets and never passes the card's outer limit (0a 800 mV, 09 850 mV; gp100_pmu_pwm_cap and gp100_pmu_vid_floor can only tighten it); a top that does not arrive goes straight back to rung 0. 0 = off (the ladder); 1 = the plan, held until unbind, remove, suspend or shutdown; 2 = the plan, held for gp100_pmu_hold_s; other values are refused and nothing is sent; a card without a plan sends nothing. Default: auto, which on a plain load (none of gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub given) means 4, 15, 1, 1 on a card whose private per-card image nvidia-rs/gp100-replay-<bus>.bin is installed and passes its checks, and 0, 0, 0, 0 (boot clocks) on any other; once any of the four is given, every one not given is 0 (gp100_pmu_rtos=0 alone switches the plan off)");
+MODULE_PARM_DESC(gp100_pmu_perf, "With gp100_pmu_step=15 only, each card's built-in plan instead of gp100_pmu_point: rung 0, then NVIDIA's under-load point (graphics clock 2531000 kHz) in one move (and NVIDIA's top point after it, see gp100_pmu_plan_top), voltage first, at NVIDIA's highest voltage for it plus two 6.25 mV steps (card 0a 762.5 mV, card 09 806.25 mV), and back to rung 0 in one move, clocks first; the guard window is computed per card from the highest stage's targets and never passes the card's outer limit (0a 800 mV, 09 850 mV; gp100_pmu_pwm_cap and gp100_pmu_vid_floor can only tighten it); a top that does not arrive goes straight back to rung 0, except a first point that a card warm at load holds at the clock of the point below it with both regulators at the first point's voltage, which is held as it is, without NVIDIA's top point. 0 = off (the ladder); 1 = the plan, held until unbind, remove, suspend or shutdown; 2 = the plan, held for gp100_pmu_hold_s; other values are refused and nothing is sent; a card without a plan sends nothing. Default: auto, which on a plain load (none of gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub given) means 4, 15, 1, 1 on a card whose private per-card image nvidia-rs/gp100-replay-<bus>.bin is installed and passes its checks, and 0, 0, 0, 0 (boot clocks) on any other; once any of the four is given, every one not given is 0 (gp100_pmu_rtos=0 alone switches the plan off)");
 unsigned int nv_rs_gp100_pmu_perf(void) { return gp100_pmu_perf; }
 
 static unsigned int gp100_pmu_plan_top;
@@ -1913,6 +1913,7 @@ static void nv_rs_runtime_publish_ready_cb(void *ctx)
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    unsigned int park_ms = 200;
     bool stopping;
     /* Only the dedicated nvidia_rs_rtN kthread may park here. A direct VFS
      * open (/dev/nvidia-rs-<bdf>) holds misc_mtx and nv_rs_rm_api_lock and
@@ -1944,12 +1945,18 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
      * live power-cap enforcement (#853) converges within <= 2 s while idle
-     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks. */
+     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks.
+     * GP100 parks for a second, or for the shorter period its park loop asked for
+     * (nv_rs_runtime_set_park_ms): that loop takes wake 2 as its once-a-second tick.
+     * A pending clock request (nv_rs_runtime_request_clock) ends the park at once. */
+    if (owner->gp100)
+        park_ms = READ_ONCE(owner->runtime_park_ms) ?: 1000;
     wait_event_idle_timeout(owner->runtime_wq,
                             READ_ONCE(owner->runtime_stop_req) ||
                                 atomic_read(&owner->runtime_gr_reset_state) == 1 ||
-                                READ_ONCE(owner->runtime_hshub_req),
-                            msecs_to_jiffies(200));
+                                READ_ONCE(owner->runtime_hshub_req) ||
+                                READ_ONCE(owner->runtime_clock_pending),
+                            msecs_to_jiffies(park_ms));
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
@@ -2244,6 +2251,9 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     int rc;
     if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
+    smp_rmb();
+    if (READ_ONCE(owner->runtime_refuse_requests))
+        return -EOPNOTSUPP;
     if (!mutex_trylock(&owner->runtime_gr_reset_lock))
         return -EBUSY;
     /* Reserve state 3 (preparing) under runtime_gr_reset_spin so the worker
@@ -3111,6 +3121,14 @@ void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c
         dev_warn(device, "GP100 clock plan: GPU temperature %u C, 5 C or more under the thermal threshold %u C for 30 s; the thermal ceiling is released (it held for %u s)\n",
                  a, b, c);
         break;
+    case 11:
+        if (c == U32_MAX)
+            dev_warn(device, "GP100 clock plan: the card holds %u MHz where the plan's first stage asks for %u MHz, with both regulators at that stage's voltage (seen on a card that is warm when the module loads); the stage is held as it is and the plan's top stage is not tried until the module is reloaded\n",
+                     b, a);
+        else
+            dev_warn(device, "GP100 clock plan: the card holds %u MHz where the plan's first stage asks for %u MHz, with both regulators at that stage's voltage, at %u C (seen on a card that is warm when the module loads); the stage is held as it is and the plan's top stage is not tried until the module is reloaded\n",
+                     b, a, c);
+        break;
     default:
         dev_warn(device, "GP100 clock plan: limit move event %u (%u, %u, %u MHz)\n", event, a, b, c);
         break;
@@ -3231,6 +3249,9 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->diagnostic_open);
     init_waitqueue_head(&owner->diagnostic_wait);
     mutex_init(&owner->runtime_lock);
+    mutex_init(&owner->diagnostic_open_lock);
+    mutex_init(&owner->runtime_clock_lock);
+    init_completion(&owner->runtime_clock_done);
     mutex_init(&owner->runtime_gr_reset_lock);
     spin_lock_init(&owner->runtime_gr_reset_spin);
     atomic_set(&owner->runtime_gr_reset_state, 0);

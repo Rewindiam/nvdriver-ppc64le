@@ -4222,13 +4222,15 @@ fn legacy_caps_table<'a>(params: &[u8], nested: &'a mut [u8], size: usize) -> Op
 /// `count * 8` nested list of `(index, data)` pairs).
 #[inline(never)]
 pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
-    bus_info_v1_for_family(gpu_id, None, None, params, nested)
+    bus_info_v1_for_family(gpu_id, None, None, None, params, nested)
 }
 
+/// `link`: GP100's live link words, as in `bus_info_v2_for_family`.
 #[inline(never)]
 fn bus_info_v1_for_family(
     gpu_id: u32,
     family: Option<ArchFamily>,
+    link: Option<&crate::gpu::pcie_bif::PcieLinkWords>,
     link_caps: Option<cpu_rm_info::LinkCaps>,
     params: &[u8],
     nested: &mut [u8],
@@ -4239,7 +4241,7 @@ fn bus_info_v1_for_family(
     };
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        let Some(val) = bus_info_lookup(gpu_id, family, None, link_caps, idx) else {
+        let Some(val) = bus_info_lookup(gpu_id, family, link, link_caps, idx) else {
             return status::NOT_SUPPORTED;
         };
         put(nested, 8 * i + 4, val);
@@ -13215,6 +13217,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     bus_info_v1_for_family(
                         entry.gpu_id,
                         family,
+                        gpu.pcie_link.as_ref().filter(|_| gpu.is_gp100()),
                         gpu.pcie_link_caps,
                         params,
                         self.nested,
