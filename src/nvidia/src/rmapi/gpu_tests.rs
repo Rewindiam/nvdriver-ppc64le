@@ -28909,6 +28909,14 @@ fn pre_gsp_vgx_caps_follow_attach_fuse() {
         0xbadf_5040,
         "b062000000000001000000100108001010000000048300",
     );
+    // Tesla P100 PCIe 16 GB with the fuse set: the table 580.178.04 returns on both recorded
+    // cards (`gp100_gr_caps_v2_match_stock`). With the fuse clear byte 18 would be 0.
+    verify(
+        0x1300_00a1,
+        0x15f8_10de,
+        1,
+        "b062000000000001000000100108001010008000e48000",
+    );
     // GP100 device IDs 0x15f0/0x15c1 are hard-coded clear by the stock fuse getter.
     verify(
         0x1300_00a1,

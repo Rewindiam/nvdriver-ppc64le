@@ -1701,7 +1701,23 @@ fn reclaim_finished_address_spaces(iface: &mut UvmInterfaceRegistry) {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) -> u32 {
-    unsafe { destroy_channel_scope(UvmChannelScope::AddressSpace(va_space)).0 }
+    unsafe {
+        #[cfg(not(nv_rs_edu_guest))]
+        let evict_gpu = {
+            let _guard = LockGuard::acquire();
+            iface_mut().vas_cached_sysmem_gpu(va_space)
+        };
+        let st = destroy_channel_scope(UvmChannelScope::AddressSpace(va_space));
+        // Cached system memory this VA space mapped leaves the GPU's L2 with it.
+        #[cfg(not(nv_rs_edu_guest))]
+        if st == NvStatus::OK && let Some(gpu_id) = evict_gpu {
+            let flush_st = flush_gpu_l2_sysmem_unlocked(gpu_id);
+            if flush_st != NvStatus::OK {
+                return flush_st.0;
+            }
+        }
+        st.0
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1921,10 +1937,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
 pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> u32 {
     unsafe {
         let rm_err = core::cell::Cell::new(None);
-        run_teardown(
+        #[cfg(not(nv_rs_edu_guest))]
+        let evict_gpu = core::cell::Cell::new(None);
+        let st = NvStatus(run_teardown(
             &mut TeardownLockSet,
             || {
                 let iface = iface_mut();
+                #[cfg(not(nv_rs_edu_guest))]
+                evict_gpu.set(iface.vas_cached_sysmem_gpu(va_space));
                 let gpu = iface.vas_hw_roots(va_space).map_or(0, |(id, ..)| id);
                 let mut handles = None;
                 let _ = iface.vas_user_handles_checked(va_space, |owner, client, handle| {
@@ -1995,7 +2015,18 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
                 reclaim_backings(iface, false);
                 st
             },
-        )
+        ));
+        // Cached system memory this VA space mapped leaves the GPU's L2 with its page
+        // directory. The mark stays (a teardown entry takes no API guard of its own), so
+        // `address_space_destroy` evicts once more.
+        #[cfg(not(nv_rs_edu_guest))]
+        if st == NvStatus::OK && let Some(gpu_id) = evict_gpu.get() {
+            let flush_st = flush_gpu_l2_sysmem_unlocked(gpu_id);
+            if flush_st != NvStatus::OK {
+                return flush_st.0;
+            }
+        }
+        st.0
     }
 }
 
@@ -2603,10 +2634,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
 pub unsafe extern "C" fn nv_rs_uvm_iface_free_duped_handle(device: u64, duped_handle: u32) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();
-        let (status, _pin) = iface_mut().free_duped_handle(device, duped_handle);
+        let iface = iface_mut();
+        #[cfg(not(nv_rs_edu_guest))]
+        let evict_gpu = iface.duped_handle_cached_sysmem_gpu(device, duped_handle);
+        let (status, _pin) = iface.free_duped_handle(device, duped_handle);
         #[cfg(not(nv_rs_edu_guest))]
         if status == NvStatus::OK && _pin != 0 {
             unpin_or_defer(_pin);
+        }
+        drop(_guard);
+        #[cfg(not(nv_rs_edu_guest))]
+        if status == NvStatus::OK && let Some(gpu_id) = evict_gpu {
+            let flush_st = flush_gpu_l2_sysmem_unlocked(gpu_id);
+            if flush_st != NvStatus::OK {
+                return flush_st.0;
+            }
         }
         status.0
     }
@@ -3290,6 +3332,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                         },
                     ) {
                         return st.0;
+                    }
+                    if !is_video && cached {
+                        iface.mark_cached_sysmem_mapping(va_space, duped_handle, vas_gpu_id);
+                        evict_gpu = Some(vas_gpu_id);
                     }
                 }
             }

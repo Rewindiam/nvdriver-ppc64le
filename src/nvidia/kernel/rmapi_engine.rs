@@ -8617,6 +8617,16 @@ impl LiveEngine {
         clean
     }
 
+    /// Whether every tracked channel reads back unbound (`0x800000 + 8*ch == 0`). The GP100
+    /// runtime teardown asks this after `unbind_tracked_channels`, whose writes alone do not
+    /// show a channel the hardware kept bound.
+    fn tracked_channels_read_unbound(&self) -> bool {
+        self.tracked_channels
+            .as_slice()
+            .iter()
+            .all(|&ch| self.read_pri_register((CCSR_BASE + 8 * u64::from(ch)) as u32) == Some(0))
+    }
+
     fn available(&self) -> bool {
         !self.active && !self.runtime_bar1_reserved && !self.has_retirement_work()
     }
@@ -8691,13 +8701,17 @@ impl LiveEngine {
         let mut runlist_preempt_issued = false;
         let mut recovery_ran = false;
         let mut gr_idle_clean = true;
+        // GP100: every TSG preempt and runlist update of this teardown was taken.
+        let mut gp100_drained = true;
         if self.active && !self.pci.is_null() {
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
             for &ch in self.tracked_channels.as_slice() {
                 let reg = CCSR_BASE + 4 + 8 * u64::from(ch);
                 let cur = self.rd32(reg);
-                self.wr32(reg, cur | 0x800);
+                // The same write as `wr32`; on GP100 one that failed is not drained.
+                gp100_drained &=
+                    self.write_pascal_register(reg, cur | 0x800).is_ok() && cur != u32::MAX;
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
@@ -8705,14 +8719,19 @@ impl LiveEngine {
                 if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
                     continue;
                 }
+                // Never overlap preempts (`preempt_issue_guarded`): a pending one gets the
+                // same wait first. GP100: still pending, this TSG is not written.
                 let pending = self
                     .read_pri_register(TSG_PREEMPT_REG as u32)
                     .is_some_and(|v| v != u32::MAX && (v & (1 << 20)) != 0);
-                if pending {
-                    let _ = self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20);
+                if pending && !self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20) && gp100 {
+                    gp100_drained = false;
+                    continue;
                 }
-                self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff));
-                let _ = self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20);
+                gp100_drained &= self
+                    .write_pascal_register(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff))
+                    .is_ok();
+                gp100_drained &= self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20);
             }
             // 3. Stop & drain all used runlists (`_nv028277rm` + `_nv028181rm` + `_nv028101rm`):
             //    disable scheduling (`0x2630`), submit empty runlists (`entries = 0`),
@@ -8739,6 +8758,12 @@ impl LiveEngine {
                                         .is_err()
                                 {
                                     submit_ok = false;
+                                }
+                                // GP100: the update is taken (`0x2284 + 8 * rl` bit 20 clear)
+                                // before the next runlist is written.
+                                let update_reg = 0x2284 + 8 * rl as u64;
+                                if gp100 && !self.wait_teardown_mask_clear(update_reg, 1 << 20) {
+                                    gp100_drained = false;
                                 }
                                 self.runlist_flip[rl] ^= 1;
                             }
@@ -8772,18 +8797,27 @@ impl LiveEngine {
             // keeps the preempt and runlist updates pending forever. The runtime is being torn
             // down and the ACR restore holds GR/FIFO in reset next, so reset the channel
             // hardware here instead of quarantining the card.
-            if verified && !(runlist_clean && scheduler_clean) {
+            if verified && !(runlist_clean && scheduler_clean && gp100_drained) {
                 if gp100 && self.reset_gp100_channel_hardware(1) {
                     runlist_clean = true;
                     scheduler_clean = true;
                     recovery_ran = true;
+                } else if gp100 {
+                    // The reset did not take: what stayed pending is not drained.
+                    runlist_clean = false;
                 }
             }
             // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
             if runlist_clean && scheduler_clean {
                 channels_clean = self.unbind_tracked_channels();
-                if verified && !channels_clean && gp100 && self.reset_gp100_channel_hardware(2) {
-                    channels_clean = self.unbind_tracked_channels();
+                // GP100: a channel must also read back unbound; one that does not is freed by
+                // the channel hardware reset and read again.
+                if gp100 {
+                    channels_clean = channels_clean && self.tracked_channels_read_unbound();
+                    if !channels_clean && self.reset_gp100_channel_hardware(2) {
+                        channels_clean =
+                            self.unbind_tracked_channels() && self.tracked_channels_read_unbound();
+                    }
                 }
             }
             // If a replayable MMU fault (NV_PMC_INTR_0 bit 9 = 0x200) is pending, cancel
@@ -10807,7 +10841,8 @@ impl LiveEngine {
     /// GP100 polled path: one rate-limited `Xid-like` line per PBDMA error (other than the
     /// routine `DEVICE` host-class software-method trap, which P0-3p clears and `note::PBDMA_DEVICE`
     /// counts), MMU fault unit and other PFIFO error, read before `clear_pfifo_pbdma_intrs` clears
-    /// them. Reads only.
+    /// them. With SCHED_ERROR the `fifo` line also carries 0x254c, 0x2640, 0x2634 and 0x262c.
+    /// Reads only.
     #[inline(never)]
     fn log_gp100_fifo_faults(&self, fifo: u32) {
         use nv_rs_core::gpu::rc_recovery::gp100_polled as p;
@@ -10865,7 +10900,26 @@ impl LiveEngine {
         }
         let other = p::fifo_error_bits(fifo);
         if other != 0 {
-            unsafe { nv_rs_xid_like_log(self.pci, p::KIND_FIFO, other, fifo, 0, 0, 0, 0) };
+            // SCHED_ERROR: one read each, before the ack (nouveau `gk104_fifo_intr`):
+            // 0x254c the sched error code (`gf100_fifo_intr_sched`, bits 7:0),
+            // 0x2640 the GR engine status (engine 0; `gk104_engn_status`),
+            // 0x2634 TSG_PREEMPT (pending bit 20, `gf100_runl_preempt_pending`),
+            // 0x262c the runlists the error disabled (`gk104_runl_fault_clear`).
+            let (code, gr_status, preempt, sched_off) = if (other & p::FIFO_SCHED_ERROR) != 0 {
+                (
+                    self.rd32(0x254c),
+                    self.rd32(0x2640),
+                    self.rd32(TSG_PREEMPT_REG),
+                    self.rd32(0x262c),
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
+            unsafe {
+                nv_rs_xid_like_log(
+                    self.pci, p::KIND_FIFO, other, fifo, code, gr_status, preempt, sched_off,
+                );
+            }
         }
     }
 
@@ -12292,6 +12346,16 @@ impl Engine for LiveEngine {
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        if self.has_gp107_graphics() {
+            let Some(cur) = self.read_pri_register(reg as u32) else {
+                return status::INVALID_STATE;
+            };
+            return if self.write_pascal_register(reg, cur | 0x800).is_ok() {
+                status::OK
+            } else {
+                status::INVALID_STATE
+            };
+        }
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_disable_mmio(channel, cur));
@@ -12919,8 +12983,28 @@ impl Engine for LiveEngine {
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        let _ = self.disable(gpu, channel);
-        let _ = self.preempt_group(gpu, group, true, None);
+        let disabled = self.disable(gpu, channel);
+        if self.has_gp107_graphics() && disabled != status::OK {
+            return disabled;
+        }
+        let preempted = self.preempt_group(gpu, group, true, None);
+        if self.has_gp107_graphics() {
+            if preempted != status::OK {
+                return preempted;
+            }
+            for (offset, value) in [(0x210, 4), (0x214, 0)] {
+                if !write_pramin_word_verified(
+                    instance.address + offset,
+                    value,
+                    |reg| self.read_pci_checked(reg),
+                    |reg, word| self.write_pascal_register(reg, word).is_ok(),
+                    || self.flush_pascal_bar1().is_ok(),
+                ) {
+                    return status::INVALID_STATE;
+                }
+            }
+            return status::OK;
+        }
         self.flush_bus();
         self.pramin_write32(instance.address + 0x210, 0x4);
         self.pramin_write32(instance.address + 0x214, 0);

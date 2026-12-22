@@ -361,6 +361,11 @@ struct SysmemPageTree {
     /// True once system-memory pages have been cached into this tree's page tables, so a
     /// later eviction or teardown knows there is cached sysmem state to invalidate.
     has_cached_sysmem: bool,
+    /// The span `[base, end)` that holds every external mapping of cached system memory this
+    /// tree was given (`map_external`); `end == 0`: none. It only grows. An external unmap
+    /// outside it has nothing to evict from L2 (`unmap_external_checked`).
+    cached_external_base: u64,
+    cached_external_end: u64,
     hold: TreeHold,
     token: u64,
     rm_space_id: u64,
@@ -430,6 +435,8 @@ impl SysmemPageTree {
             gsp_backed: false,
             globals_mapped: false,
             has_cached_sysmem: false,
+            cached_external_base: 0,
+            cached_external_end: 0,
             hold: TreeHold::Normal,
             token: 0,
             rm_space_id: 0,
@@ -1090,6 +1097,8 @@ impl SysmemPageTree {
         self.active = false;
         self.globals_mapped = false;
         self.has_cached_sysmem = false;
+        self.cached_external_base = 0;
+        self.cached_external_end = 0;
         self.hold = TreeHold::Normal;
     }
 
@@ -1141,6 +1150,8 @@ impl SysmemPageTree {
             });
         }
         invalidate(self.gpu_id, self.root_phys)?;
+        // the pool stays referenced, its pages allocated, until its cached lines left L2
+        self.evict_cached_sysmem()?;
         self.semaphore_pools.as_mut_slice()[slot] = None;
         pool.tree_refs -= 1;
         Ok(())
@@ -1163,7 +1174,10 @@ impl SysmemPageTree {
             self.hold = TreeHold::Kept;
         } else if root_in_use(self.rm_space_id, self.gpu_id, self.root_phys, !self.root_vid()) {
             self.hold = TreeHold::PendingRootRetirement;
-        } else if invalidate(self.gpu_id, self.root_phys).is_err() {
+        } else if invalidate(self.gpu_id, self.root_phys).is_err()
+            || self.evict_cached_sysmem().is_err()
+        {
+            // a failed L2 eviction is retried with the invalidate (`retry_detached_invalidation`)
             self.hold = TreeHold::PendingInvalidation;
         } else {
             self.destroy(pools);
@@ -1218,6 +1232,7 @@ impl SysmemPageTree {
             return Err(status::BUSY_RETRY);
         }
         invalidate(self.gpu_id, self.root_phys)?;
+        self.evict_cached_sysmem()?;
         self.destroy(pools);
         Ok(())
     }
@@ -2498,6 +2513,39 @@ impl SysmemPageTree {
         res
     }
 
+    /// Evicts cached system memory lines from the GPU's L2 (`rmapi_node::flush_gpu_l2_sysmem`)
+    /// when this tree ever mapped any (`has_cached_sysmem`), after the TLB invalidate of an
+    /// unmap or a teardown and before the backing pages can be released. The caller holds
+    /// `nv_rs_rmapi_lock`, as for [`Self::flush_tlb_checked`]. On an error the GPU may still
+    /// write such a line back: the caller keeps the pages.
+    fn evict_cached_sysmem(&self) -> Result<(), NvStatus> {
+        if !self.has_cached_sysmem {
+            return Ok(());
+        }
+        #[cfg(test)]
+        let st = status::OK;
+        #[cfg(not(test))]
+        let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(self.gpu_id) };
+        if st == status::OK { Ok(()) } else { Err(st) }
+    }
+
+    /// Widens the span of cached system memory external mappings by `[base, base + length)`.
+    fn note_cached_external(&mut self, base: u64, length: u64) {
+        let end = base.saturating_add(length);
+        if self.cached_external_end == 0 {
+            self.cached_external_base = base;
+            self.cached_external_end = end;
+        } else {
+            self.cached_external_base = self.cached_external_base.min(base);
+            self.cached_external_end = self.cached_external_end.max(end);
+        }
+    }
+
+    /// Whether `[base, base + length)` can hold an external mapping of cached system memory.
+    fn touches_cached_external(&self, base: u64, length: u64) -> bool {
+        base < self.cached_external_end && self.cached_external_base < base.saturating_add(length)
+    }
+
     fn ensure_tlb_clean(&mut self) -> Result<(), NvStatus> {
         if !self.tlb_rollback_pending {
             return Ok(());
@@ -3087,6 +3135,10 @@ fn map_external_sysmem_runs_into(
         });
     }
     let tpl = tree.sysmem_pte_template(prot, cached, kind);
+    // these PTEs do not pass `write_pte_4k` / `write_pte_2m`, which note cached system memory
+    if cached {
+        tree.has_cached_sysmem = true;
+    }
     let tree_v3 = tree.v3;
     let no_mem = |mapped_bytes| ExternalHostMapFailure {
         status: status::NO_MEMORY,
@@ -4273,6 +4325,9 @@ impl Backend for KernelUvmBackend {
         }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
+        if cached {
+            tree.note_cached_external(base, length);
+        }
         let result = map_external_sysmem_runs(
             tree,
             base,
@@ -4286,10 +4341,17 @@ impl Backend for KernelUvmBackend {
         );
         match result {
             Ok(()) => {
-                let st = finish_or_rollback_external_map(tree, base, length, None);
+                let mut st = finish_or_rollback_external_map(tree, base, length, None);
+                let mut stage = c"tlb-flush";
+                // A cacheable system memory mapping starts from an evicted L2; when the
+                // eviction fails the mapping is taken back like one whose invalidate failed.
+                if st == status::OK && cached && let Err(evict) = tree.evict_cached_sysmem() {
+                    st = finish_or_rollback_external_map(tree, base, length, Some(evict));
+                    stage = c"l2-evict";
+                }
                 if st != status::OK {
                     self.diagnostic = ExternalMapDiagnostic {
-                        stage: c"tlb-flush".as_ptr(),
+                        stage: stage.as_ptr(),
                         gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
                             .map_or(-1, |(minor, _)| i32::from(minor)),
                         mapped_bytes: length,
@@ -4304,13 +4366,19 @@ impl Backend for KernelUvmBackend {
                     failure.mapped_bytes,
                     Some(failure.status),
                 );
+                // the pages of a cacheable mapping written in part leave L2 with the rollback
+                let evicted = if cached && failure.mapped_bytes > 0 {
+                    tree.evict_cached_sysmem()
+                } else {
+                    Ok(())
+                };
                 self.diagnostic = ExternalMapDiagnostic {
                     stage: failure.stage.as_ptr(),
                     gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
                         .map_or(-1, |(minor, _)| i32::from(minor)),
                     mapped_bytes: failure.mapped_bytes,
                 };
-                Ok(failure.status)
+                Ok(evicted.err().unwrap_or(failure.status))
             }
         }
     }
@@ -4462,6 +4530,14 @@ impl Backend for KernelUvmBackend {
             }
             if let Err(st) = flushed {
                 tree.tlb_rollback_pending = true;
+                return Ok(UnmapOutcome::PostUnmapUnconfirmed(st));
+            }
+            // Cached system memory leaves the GPU's L2 before VaSpace unpins it. A failed
+            // eviction keeps the pin like an unconfirmed invalidate: the GPU may still write
+            // a line back to those pages.
+            if tree.touches_cached_external(base, length)
+                && let Err(st) = tree.evict_cached_sysmem()
+            {
                 return Ok(UnmapOutcome::PostUnmapUnconfirmed(st));
             }
         }
@@ -4733,6 +4809,10 @@ impl Backend for KernelUvmBackend {
         };
         let pool = &mut table.pools.as_mut_slice()[pool_idx];
         let tpl = tree.sysmem_pte_template(protection, cached, mmu_v2::PTE_KIND_PITCH);
+        // these PTEs do not pass `write_pte_4k`, which notes cached system memory
+        if cached {
+            tree.has_cached_sysmem = true;
+        }
         let tree_v3 = tree.v3;
         let mut cached_pt: Option<(u64, usize, u16, usize, bool)> = None;
         for index in 0..pool.pages.len() {
@@ -4772,6 +4852,15 @@ impl Backend for KernelUvmBackend {
             tree.reference_semaphore_pool(mapping_slot, pool_idx, pool);
         }
         if let Err(st) = tree.flush_tlb_checked() {
+            return Ok(st);
+        }
+        // A cacheable pool starts from an evicted L2. When the eviction fails the pool is
+        // unmapped again and the tree keeps its memory.
+        if cached && let Err(st) = tree.evict_cached_sysmem() {
+            let _ = tree.unmap_semaphore_pool(pool_idx, pool, invalidate_semaphore_tlb);
+            if tree.hold == TreeHold::Normal {
+                tree.hold = TreeHold::Unstopped;
+            }
             return Ok(st);
         }
         Ok(status::OK)
@@ -6442,9 +6531,20 @@ unsafe fn cleanup() {
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         // Evict GPU-cacheable sysmem lines from L2 before the backing pages go away.
+        let mut l2_evict_ok = true;
         for tree in trees.iter_mut() {
-            if tree.active && tree.has_cached_sysmem {
-                let _ = rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id);
+            if tree.active
+                && tree.has_cached_sysmem
+                && rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) != status::OK
+            {
+                l2_evict_ok = false;
+            }
+        }
+        // If an eviction failed, the semaphore pool pages are retained (leaked) rather than
+        // returned to Linux: forget them before the trees and the pools free what they hold.
+        if !l2_evict_ok {
+            for pool in pools.pools.iter_mut() {
+                pool.pages.clear_and_free();
             }
         }
         retire_page_trees(trees.as_mut_slice(), pools, |_| true);

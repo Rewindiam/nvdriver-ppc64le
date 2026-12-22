@@ -1666,6 +1666,84 @@ fn mark_failed_blocks_future_execute_without_consuming_command_memory() {
     assert_eq!(command_free(&transport), before);
 }
 
+/// `stop_after_lost_reply` (GP100's RTOS session): a 0x65 reply wait cancels
+/// the sequence as everywhere and also fails the transport, so the next
+/// request is refused before it allocates or publishes.
+#[test]
+fn a_reply_timeout_fails_a_transport_that_stops_after_a_lost_reply() {
+    let (mut model, mut transport) = ready();
+    transport.stop_after_lost_reply();
+    let before = command_free(&transport);
+    model.checks = vec![0x65];
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(transport.execute(&mut model, &mut request), Ok(TIMEOUT));
+    assert_eq!(transport.pending, None);
+    assert!(transport.has_failed());
+    assert!(transport.last_execute_published());
+    assert_eq!(transport.cancelled_offset(1), Some(0x100));
+    let held = command_free(&transport);
+    assert!(held < before);
+
+    let head = model.registers[&LPQ_HEAD];
+    let published = model.published_lpq.len();
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Err(INVALID_STATE));
+    assert!(!transport.last_execute_published());
+    assert_eq!(command_free(&transport), held);
+    assert_eq!(model.registers[&LPQ_HEAD], head);
+    assert_eq!(model.published_lpq.len(), published);
+}
+
+/// The same for an `Err` from the wait with the reply still outstanding.
+#[test]
+fn a_failed_wait_fails_a_transport_that_stops_after_a_lost_reply() {
+    let (model, mut transport) = ready();
+    transport.stop_after_lost_reply();
+    let mut broken = Broken(model, false);
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut broken, &mut request),
+        Err(NvStatus(0x999))
+    );
+    assert_eq!(transport.pending, None);
+    assert!(transport.has_failed());
+    assert!(transport.last_execute_published());
+    assert_eq!(
+        transport.execute(&mut broken, &mut request),
+        Err(INVALID_STATE)
+    );
+    assert!(!transport.last_execute_published());
+}
+
+/// A reply that was taken is not a lost reply: a failure after it, or before
+/// the queue-head store, leaves such a transport usable.
+#[test]
+fn only_a_lost_reply_fails_a_transport_that_stops_after_one() {
+    let (mut model, mut transport) = ready();
+    transport.stop_after_lost_reply();
+    let tail = model.registers[&MSGQ_TAIL];
+    model.fail_head_after_reply = true;
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NvStatus(0x999))
+    );
+    assert_eq!(transport.pending, None);
+    assert!(!transport.has_failed());
+
+    let (model, mut transport) = ready();
+    transport.stop_after_lost_reply();
+    let mut broken = Broken(model, true);
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut broken, &mut request),
+        Err(NvStatus(0x999))
+    );
+    assert!(!transport.last_execute_published());
+    assert!(!transport.has_failed());
+}
+
 /// Wraps `Model` with event delivery and optional `pmu_irq_service` register
 /// handling so tests can seed `self.message` with real events and verify both
 /// direct `receive` and gated `service` paths.
