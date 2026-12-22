@@ -1067,12 +1067,17 @@ pub fn gp100_pmu_loader(record: &[u8], image_bytes: u32) -> Result<Loader, Error
     let app_end = loader.app_start.checked_add(loader.app_size);
     let code_end = loader.code_offset.checked_add(loader.code_size);
     let data_end = loader.data_offset.checked_add(loader.data_size);
+    let bootloader_end = u64::from(loader.bootloader_size)
+        .checked_add(255)
+        .map(|bytes| bytes & !255)
+        .and_then(|bytes| u64::from(loader.bootloader_imem_offset).checked_add(bytes));
     let fits = loader.bootloader_size != 0
+        && loader.bootloader_size <= image_bytes
         && loader.app_size != 0
         && app_end.is_some_and(|end| end <= image_bytes)
         && code_end.is_some_and(|end| end <= loader.app_size)
         && data_end.is_some_and(|end| end <= loader.app_size)
-        && loader.bootloader_imem_offset < gp100::PMU_IMEM_BYTES;
+        && bootloader_end.is_some_and(|end| end <= u64::from(gp100::PMU_IMEM_BYTES));
     if !fits {
         return Err(Error::RecordSize(gp100::PMU_LOADER));
     }

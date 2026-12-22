@@ -85,6 +85,26 @@ fn across_wakes_the_watch_is_the_one_piece_watch() {
 }
 
 #[test]
+fn a_zero_sample_resets_the_arrival_stretch() {
+    // On target 0..600, zero at 700, on target 800..: the stable stretch restarts at 800.
+    let mut watch = Watch::new(CLOCK, 0);
+    for t in (0..=600).step_by(100) {
+        assert_eq!(watch.feed(t, CLOCK), Step::Wait, "t={t}");
+    }
+    assert_eq!(watch.feed(700, 0), Step::Wait);
+    for t in (800..=2000).step_by(100) {
+        assert_eq!(watch.feed(t, CLOCK), Step::Wait, "t={t}");
+    }
+    assert_eq!(watch.feed(2100, CLOCK), Step::Arrived);
+    // Without the zero the stretch would have completed at 1300.
+    let mut clean = Watch::new(CLOCK, 0);
+    for t in (0..1300).step_by(100) {
+        assert_eq!(clean.feed(t, CLOCK), Step::Wait, "t={t}");
+    }
+    assert_eq!(clean.feed(1300, CLOCK), Step::Arrived);
+}
+
+#[test]
 fn a_gap_longer_than_gap_max_starts_the_stable_stretch_again() {
     let start = 1_000u64;
     let mut watch = Watch::new(CLOCK, start);
