@@ -1017,6 +1017,15 @@ pub(crate) fn pascal_userd_bar1_active(gpu_id: u32) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pascal_userd_bar1_span(gpu_id: u32) -> Option<(u64, u64)> {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)?
+            .pascal_userd_bar1_span()
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn pascal_userd_offset(
     gpu_id: u32,
     address: u64,
