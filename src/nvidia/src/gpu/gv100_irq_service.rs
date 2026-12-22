@@ -618,8 +618,6 @@ pub fn service_pbdma_device_methods(
         datas[slot as usize] = io.read32(m_reg + 4)?;
     }
     let mut clear_mask = 0u8;
-    let mut slot0_unserviced_valid = false;
-    let mut slot0_already_cleared = false;
     for slot in 0..PPBDMA_METHOD_SLOTS {
         let m = methods[slot as usize];
         let d = datas[slot as usize];
@@ -627,31 +625,29 @@ pub fn service_pbdma_device_methods(
             continue;
         }
         // A slot already holding `(PPBDMA_METHOD_CLEAR_NOP, 0)` from an earlier
-        // partial pass has completed its clear; skip it without letting its NOP
-        // method (`0x0008 <= 0x80`) stop the scan before remaining slots. If DATA
-        // is still non-zero, schedule it for clearing and keep scanning.
+        // partial pass has completed its clear; skip it. If DATA is still non-zero,
+        // schedule it for clearing and keep scanning.
         if m == PPBDMA_METHOD_CLEAR_NOP {
             if d != 0 {
                 clear_mask |= 1u8 << slot;
-            } else if slot == 0 {
-                slot0_already_cleared = true;
             }
             continue;
         }
-        if slot == 0 {
-            slot0_unserviced_valid = true;
-        }
         let method = m & 0x3ffc;
         let subch = (m >> 16) & 0x7;
-        if method != 0 && method <= 0x80 {
-            break;
+        // Software (UVM SW, class 0xc076) device methods live on subchannels 0..=4
+        // with method > 0x80; the UVM bridge consumes those slots itself. Every other
+        // valid slot is acknowledged here by replacing it with NOP: SET_OBJECT
+        // (method 0) and SW/host-class methods on subchannels > 4, in particular the
+        // GPFIFO channel class 0xc06f methods (NOP 0x8, SEMAPHORE 0x10..0x1c, ...)
+        // that eglcore issues in subchannel 6. All four slots must be scanned and
+        // cleared: PBDMA fills them all (e.g. subch 6, method 0x10; pushbuffer
+        // 0x2002c041) and stalls with Get frozen until the host frees every slot, so a
+        // low method number must not end the scan after the first slot.
+        if subch <= 4 && method > 0x80 {
+            continue;
         }
-        if method == 0 || subch > 4 {
-            clear_mask |= 1u8 << slot;
-        }
-    }
-    if clear_mask == 0 && slot0_unserviced_valid && !slot0_already_cleared {
-        clear_mask = 1;
+        clear_mask |= 1u8 << slot;
     }
     // Clear `DATA` before overwriting `METHOD` with `PPBDMA_METHOD_CLEAR_NOP` so any
     // failing write leaves the slot retryable until both fields are cleared.
@@ -3106,6 +3102,30 @@ mod tests {
         }
         let mut io = StuckPmc;
         assert_eq!(StormGuardedServicer::mask_all(&mut io), Err(NvStatus(0x40)));
+    }
+
+    #[test]
+    fn pbdma_low_method_in_all_four_slots_is_cleared() {
+        let mut gpu = FakeGpu::new();
+        for slot in 0..PPBDMA_METHOD_SLOTS {
+            let base = PPBDMA_METHOD0_BASE + slot * PPBDMA_METHOD_SLOT_STRIDE;
+            // subchannel 6, method 0x10 (pushbuffer `0x2002c041`, SEMAPHOREA/B):
+            // a GPFIFO channel host-class SW method that eglcore issues first.
+            gpu.set(base, 0x8006_0010);
+            gpu.set(base + 4, 0x4120_160 + slot * 0xb0);
+        }
+        gpu.set(PFIFO_INTR_0, PFIFO_INTR_0_PBDMA_INTR);
+        gpu.set(PFIFO_INTR_PBDMA_ID, 1);
+        gpu.set(PPBDMA_INTR_0_BASE, PPBDMA_INTR_0_DEVICE);
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO);
+        let out = svc.thread_service(&mut gpu).expect("service succeeds");
+        assert_eq!(out.pbdma_intr0, PPBDMA_INTR_0_DEVICE);
+        assert_eq!(gpu.get(PPBDMA_INTR_0_BASE) & PPBDMA_INTR_0_DEVICE, 0);
+        for slot in 0..PPBDMA_METHOD_SLOTS {
+            let base = PPBDMA_METHOD0_BASE + slot * PPBDMA_METHOD_SLOT_STRIDE;
+            assert_eq!(gpu.get(base), PPBDMA_METHOD_CLEAR_NOP, "slot {slot} method");
+            assert_eq!(gpu.get(base + 4), 0, "slot {slot} data");
+        }
     }
 
     #[test]
