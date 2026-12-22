@@ -12270,6 +12270,16 @@ impl Engine for LiveEngine {
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        if self.has_gp107_graphics() {
+            let Some(cur) = self.read_pri_register(reg as u32) else {
+                return status::INVALID_STATE;
+            };
+            return if self.write_pascal_register(reg, cur | 0x800).is_ok() {
+                status::OK
+            } else {
+                status::INVALID_STATE
+            };
+        }
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_disable_mmio(channel, cur));
@@ -12897,8 +12907,28 @@ impl Engine for LiveEngine {
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        let _ = self.disable(gpu, channel);
-        let _ = self.preempt_group(gpu, group, true, None);
+        let disabled = self.disable(gpu, channel);
+        if self.has_gp107_graphics() && disabled != status::OK {
+            return disabled;
+        }
+        let preempted = self.preempt_group(gpu, group, true, None);
+        if self.has_gp107_graphics() {
+            if preempted != status::OK {
+                return preempted;
+            }
+            for (offset, value) in [(0x210, 4), (0x214, 0)] {
+                if !write_pramin_word_verified(
+                    instance.address + offset,
+                    value,
+                    |reg| self.read_pci_checked(reg),
+                    |reg, word| self.write_pascal_register(reg, word).is_ok(),
+                    || self.flush_pascal_bar1().is_ok(),
+                ) {
+                    return status::INVALID_STATE;
+                }
+            }
+            return status::OK;
+        }
         self.flush_bus();
         self.pramin_write32(instance.address + 0x210, 0x4);
         self.pramin_write32(instance.address + 0x214, 0);
