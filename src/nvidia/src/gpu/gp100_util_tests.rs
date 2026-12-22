@@ -134,6 +134,36 @@ fn gpumon_answer_has_the_controls_layout() {
 }
 
 #[test]
+fn skipped_ticks_keep_the_sample_timestamps() {
+    let mut ring = Ring::NEW;
+    ring.push(SAMPLE_NS, 50);
+    ring.push(3 * SAMPLE_NS, 75);
+    assert_eq!(ring.len(), 3);
+    // The skipped second is a zero-util placeholder; the two real samples keep 1 s and 3 s.
+    assert_eq!(ring.stamp(0), SAMPLE_NS);
+    assert_eq!(ring.gr(0), 50);
+    assert_eq!(ring.stamp(1), 2 * SAMPLE_NS);
+    assert_eq!(ring.gr(1), 0);
+    assert_eq!(ring.stamp(2), 3 * SAMPLE_NS);
+    assert_eq!(ring.gr(2), 75);
+    let mut params = vec![0u8; PARAMS_BYTES];
+    assert!(gpumon_samples(&ring, &mut params));
+    let word = |at: usize| u32::from_le_bytes(params[at..at + 4].try_into().unwrap());
+    assert_eq!((word(8), word(12)), (3, 3));
+    let timestamp = |slot: usize| {
+        let at = HEADER_BYTES + slot * SAMPLE_BYTES;
+        u64::from_le_bytes(params[at..at + 8].try_into().unwrap())
+    };
+    let gr = |slot: usize| word(HEADER_BYTES + slot * SAMPLE_BYTES + 8 + ENGINE_BYTES);
+    assert_eq!(timestamp(0), SAMPLE_NS);
+    assert_eq!(gr(0), 5000);
+    assert_eq!(timestamp(1), 2 * SAMPLE_NS);
+    assert_eq!(gr(1), 0);
+    assert_eq!(timestamp(2), 3 * SAMPLE_NS);
+    assert_eq!(gr(2), 7500);
+}
+
+#[test]
 fn the_ring_keeps_the_last_72_seconds() {
     let mut ring = Ring::NEW;
     for second in 0..100u64 {
