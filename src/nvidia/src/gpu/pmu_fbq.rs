@@ -57,7 +57,31 @@ use super::{
     pmu_events, pmu_irq_service,
     pmu_reply::{self, firmware_status},
 };
+use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
+
+static NEXT_TRANSPORT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// `RM_PMU_UNIT_FAN` (`0x12`; stock `580.178.04` `_nv013281rm`).
+const PMU_UNIT_FAN: u8 = 0x12;
+/// `RM_PMU_RPC_ID_FAN_LOAD` (`0x01`; stock `580.178.04` `_nv013281rm`).
+const PMU_FUNC_FAN_LOAD: u8 = 0x01;
+/// Wire payload size (`0x14` bytes) of `RM_PMU_RPC_STRUCT_FAN_LOAD` (`_nv013281rm`).
+const PMU_RPC_SIZE_FAN_LOAD: usize = 0x14;
+
+/// Builds the 20-byte (`0x14`) `RM_PMU_UNIT_FAN` (`0x12`) `RM_PMU_RPC_ID_FAN_LOAD` (`0x01`)
+/// RPC payload (`bLoad` at `+0x10`; stock `580.178.04` `_nv013281rm`).
+const fn build_pmu_fan_load_rpc(load: bool) -> [u8; PMU_RPC_SIZE_FAN_LOAD] {
+    let mut rpc = [0u8; PMU_RPC_SIZE_FAN_LOAD];
+    rpc[1] = PMU_UNIT_FAN;
+    rpc[2] = PMU_FUNC_FAN_LOAD;
+    rpc[0x10] = load as u8;
+    rpc
+}
+
+const fn is_fan_load_rpc(request: &[u8]) -> bool {
+    request.len() >= 3 && request[1] == PMU_UNIT_FAN && request[2] == PMU_FUNC_FAN_LOAD
+}
 
 pub const HPQ_OFFSET: u32 = 0x200;
 pub const LPQ_OFFSET: u32 = 0x8200;
@@ -96,6 +120,7 @@ pub const MEMORY_CHECK_LINE: u32 = 0xc3;
 pub const STATUS_PRESET: u8 = 0x1b;
 
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
+pub const STATE_IN_USE: NvStatus = NvStatus::STATE_IN_USE;
 pub const NOT_READY: NvStatus = NvStatus(0x55);
 pub const INVALID_STATE: NvStatus = NvStatus(0x40);
 pub const NO_MEMORY: NvStatus = NvStatus(0x1a);
@@ -134,6 +159,91 @@ impl Queue {
             Self::High => HPQ_OFFSET,
             Self::Low => LPQ_OFFSET,
         }
+    }
+}
+
+/// Fixed super-surface regions shared across requests whose host staging
+/// storage cannot be overwritten until a cancelled command referencing the
+/// region retires via its late reply (or `Transport::shut_down`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FixedSurface {
+    /// `VOLT_RAIL` `CMD_GET_STATUS` (`0x1e6da0`, `0xc10` bytes).
+    VoltRailStatus,
+}
+
+/// How [`Transport::receive`] copied a matched PMU reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplyCopy {
+    /// No matched reply was successfully copied (unpublished, timeout, refusal,
+    /// or `surface_read` error).
+    None,
+    /// `flags & 2 != 0`: 16 bytes copied into private scratch (`_nv052433rm`
+    /// `0xa07828`); caller buffer untouched.
+    PrivateShort,
+    /// `flags & 2 == 0`: full pending request slice copied into caller buffer
+    /// (`_nv052433rm` `0xa07b60`).
+    CallerFull,
+}
+
+impl ReplyCopy {
+    #[must_use]
+    pub const fn is_caller_full(self) -> bool {
+        matches!(self, Self::CallerFull)
+    }
+}
+
+/// Per-execution outcome and evidence captured from one [`Transport`] command
+/// without sticky transport-wide copy state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExecuteOutcome {
+    pub status: Result<NvStatus, NvStatus>,
+    /// Matches [`Transport::last_execute_published`].
+    pub published: bool,
+    pub reply_copy: ReplyCopy,
+    /// True if any newly irregular (number mismatch or bad checksum) or
+    /// queue-rejected MSGQ frame (`length + 4 >= MESSAGE_ELEMENT`,
+    /// `unit >= UNIT_LIMIT`, or `unit != 0 && bytes > MESSAGE_BYTES_LIMIT`)
+    /// was observed during this execution call, including pre-publication waits.
+    pub irregular: bool,
+}
+
+/// Fail-closed replacement classification of a `RM_PMU_RPC_ID_FAN_LOAD` result
+/// (stock divergence SD-28: stricter than stock `_nv052461rm`, which maps
+/// untouched caller `+5` without requiring full copy or clean MSGQ framing).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PmuFanLoadReply {
+    /// Published on a healthy transport with `ReplyCopy::CallerFull`, no newly
+    /// irregular or queue-rejected MSGQ frame, and `Ok(NvStatus::OK)`.
+    AckOk,
+    /// Unpublished exit or clean full-copy non-`OK`, non-`TIMEOUT` rejection.
+    Rejected(u32),
+    /// Published timeout (host or firmware `0x04`/`0x13`), non-full copy, newly
+    /// irregular or queue-rejected frame, failed transport, or
+    /// post-publication error (`0x8000_0000 | st`).
+    Uncertain(u32),
+}
+
+/// Classifies one `RM_PMU_RPC_ID_FAN_LOAD` [`ExecuteOutcome`] under fail-closed
+/// replacement policy (stock divergence SD-28).
+#[must_use]
+pub const fn classify_pmu_fan_load_reply(
+    outcome: ExecuteOutcome,
+    transport_failed: bool,
+) -> PmuFanLoadReply {
+    let code = match outcome.status {
+        Ok(st) | Err(st) => st.0,
+    };
+    if !outcome.published {
+        return PmuFanLoadReply::Rejected(code);
+    }
+    // stock divergence SD-28: require full caller copy, healthy transport, and
+    // zero newly irregular or queue-rejected MSGQ frames during the call before
+    // trusting an ACK or explicit firmware rejection.
+    let trusted = !transport_failed && outcome.reply_copy.is_caller_full() && !outcome.irregular;
+    match outcome.status {
+        Ok(st) if trusted && st.0 == NvStatus::OK.0 => PmuFanLoadReply::AckOk,
+        Ok(st) if trusted && st.0 != TIMEOUT.0 => PmuFanLoadReply::Rejected(st.0),
+        Ok(_) | Err(_) => PmuFanLoadReply::Uncertain(0x8000_0000 | code),
     }
 }
 
@@ -385,6 +495,8 @@ struct Pending {
     sequence: u8,
     bytes: usize,
     done: bool,
+    reply_copy: ReplyCopy,
+    fixed_surface: Option<FixedSurface>,
 }
 
 /// The 64 command-heap offsets of cancelled sequences, split into eight
@@ -480,8 +592,52 @@ impl Elements {
     }
 }
 
+/// Private authoritative GV100 cooling state embedded on [`Transport`].
+///
+/// Kept private to `pmu_fbq` so no sibling module or external caller can forge
+/// ownership transitions or issue untracked `FAN_LOAD` RPCs (stock divergence SD-29).
+#[derive(Default)]
+struct TransportFanCooling {
+    bound: Option<super::fan_cooler::PmuFanIdentity>,
+    /// True only after [`Transport::shut_down`] until a strictly newer generation
+    /// binds or [`Transport::receive_init`] reactivates the queue.
+    rollover_allowed: bool,
+    vbios_summary: Option<super::fan_cooler::VbiosFanTableSummary>,
+    ownership: super::fan_cooler::PmuFanOwnership,
+}
+
+impl TransportFanCooling {
+    const fn vbios(&self) -> super::fan_cooler::VbiosCoolingConfig {
+        match self.vbios_summary {
+            Some(summary) => super::fan_cooler::VbiosCoolingConfig::from_summary(summary),
+            None => super::fan_cooler::VbiosCoolingConfig::Unknown,
+        }
+    }
+
+    fn bind_fresh(&mut self, device: super::fan_cooler::PmuFanIdentity) {
+        *self = Self {
+            bound: Some(device),
+            ..Self::default()
+        };
+    }
+
+    fn on_queue_init(&mut self) {
+        self.rollover_allowed = false;
+        self.ownership = self.ownership.on_topology_change(true);
+    }
+
+    fn set_vbios(&mut self, summary: super::fan_cooler::VbiosFanTableSummary) {
+        let changed = self.vbios_summary != Some(summary);
+        self.ownership = self.ownership.on_topology_change(changed);
+        self.vbios_summary = Some(summary);
+    }
+}
+
 pub struct Transport {
     command_heads: [u32; 2],
+    /// Per-instance transport ID distinguishing distinct allocations and
+    /// same-storage `Transport::default()` replacements.
+    transport_id: u64,
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
@@ -503,6 +659,12 @@ pub struct Transport {
     /// The queue element of the same sequence (`Slot::element_byte`). Not a
     /// `[Slot; 64]`: initialising that in place becomes a memcpy call.
     cancelled_element: [u8; SEQUENCES as usize],
+    /// Cancelled sequence that still owns the fixed `VOLT_RAIL` `GET_STATUS`
+    /// super-surface region (`0x1e6da0`), if any. Set only in
+    /// `cancel_published` for a command explicitly scoped to that region, and
+    /// cleared only when that exact sequence retires in `take_cancelled` or in
+    /// `shut_down`.
+    volt_rail_status_owner: Option<u8>,
     /// The elements of each command queue, indexed by `Queue`.
     elements: [Elements; 2],
     /// The region command was accepted (OBJACR+37d).
@@ -530,6 +692,13 @@ pub struct Transport {
     /// True when the most recent `execute*` call completed the queue-head
     /// doorbell store (`queue.head()`), false when it returned before the store.
     last_execute_published: bool,
+    /// Per-call scratch flag reset on entry and cleared on exit of
+    /// `execute_with_scratch_scoped`, tracking newly irregular or
+    /// queue-rejected MSGQ frames throughout that call independently of the
+    /// saturating diagnostic counters.
+    execute_irregular: bool,
+    /// Private authoritative GV100 fan cooling record bound to this transport.
+    fan_cooling: TransportFanCooling,
 }
 
 impl Default for Transport {
@@ -554,6 +723,7 @@ impl Transport {
     fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
             command_heads,
+            transport_id: NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed),
             memory: None,
             ready: false,
             failed: false,
@@ -568,6 +738,7 @@ impl Transport {
             // a memset call, which check_kernel_module.py refuses.
             cancelled_off: CancelledOffsets::new(),
             cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
+            volt_rail_status_owner: None,
             elements: [Elements::default(); 2],
             region_sent: false,
             build: [[0; BUILD_FIELD_BYTES]; 2],
@@ -580,6 +751,8 @@ impl Transport {
             short_reply: [0; 0x10],
             short_received: false,
             last_execute_published: false,
+            execute_irregular: false,
+            fan_cooling: TransportFanCooling::default(),
         }
     }
 
@@ -619,6 +792,56 @@ impl Transport {
         self.last_execute_published
     }
 
+    fn fixed_surface_owner(&self, surface: FixedSurface) -> Option<u8> {
+        match surface {
+            FixedSurface::VoltRailStatus => self.volt_rail_status_owner,
+        }
+    }
+
+    fn fixed_surface_owner_mut(&mut self, surface: FixedSurface) -> &mut Option<u8> {
+        match surface {
+            FixedSurface::VoltRailStatus => &mut self.volt_rail_status_owner,
+        }
+    }
+
+    /// Returns whether `surface` is still held by an unretired cancelled
+    /// command and therefore cannot be overwritten yet.
+    pub fn is_fixed_surface_held(&self, surface: FixedSurface) -> bool {
+        self.fixed_surface_owner(surface).is_some()
+    }
+
+    /// Ensures `surface` is not still held by an unretired cancelled command
+    /// before the caller writes into that fixed super-surface region.
+    ///
+    /// When `surface` is held, runs at most one non-blocking interrupt service
+    /// pass (if `Io::interrupt_pass()` reports a pending PMU interrupt) so an
+    /// already-queued late reply can retire the cancelled owner, then rechecks
+    /// ownership. Does not start a timeout wait or publish any command.
+    pub fn try_acquire_fixed_surface<S: Io>(
+        &mut self,
+        io: &mut S,
+        surface: FixedSurface,
+    ) -> Result<NvStatus, NvStatus> {
+        if self.failed || self.pending.is_some() {
+            return Err(INVALID_STATE);
+        }
+        if !self.ready {
+            return Ok(NOT_READY);
+        }
+        if !self.is_fixed_surface_held(surface) {
+            return Ok(NvStatus::OK);
+        }
+        if io.interrupt_pass()? {
+            let mut scratch = [0u8; 0x18];
+            self.pass(io, &mut scratch)?;
+        }
+        Ok(if self.is_fixed_surface_held(surface) {
+            STATE_IN_USE
+        } else {
+            NvStatus::OK
+        })
+    }
+
     /// Mask bit of a sequence id. A reply byte of 64 or more has no bit; the
     /// shift only runs once the range check has passed, so it can't overflow.
     fn cancelled_bit(sequence: u8) -> Option<u64> {
@@ -645,9 +868,12 @@ impl Transport {
         self.ready = false;
         self.pending = None;
         self.cancelled_mask = 0;
+        self.volt_rail_status_owner = None;
         self.memory = None;
         self.region_sent = false;
         self.elements = [Elements::default(); 2];
+        self.execute_irregular = false;
+        self.fan_cooling.rollover_allowed = true;
     }
 
     /// The first message: _nv052433rm with the PMU not yet initialised.
@@ -680,6 +906,10 @@ impl Transport {
         )
         .ok();
         self.falcon_value = message.falcon_value;
+        // Consume rollover permission and invalidate any prior `Loaded`
+        // acknowledgement before `ready = true` becomes visible, including if
+        // `io.init_done()` subsequently returns `Err` (stock divergence SD-29).
+        self.fan_cooling.on_queue_init();
         self.ready = true;
         io.init_done()?;
         Ok(NvStatus::OK)
@@ -742,15 +972,17 @@ impl Transport {
             io.surface_read(MSGQ_OFFSET + position * MESSAGE_ELEMENT, &mut element)?;
             let message = MessageElement::parse(&element);
             if message.number != self.next_number || !message.checksum_ok {
-                self.irregular_messages += 1;
+                self.irregular_messages = self.irregular_messages.saturating_add(1);
+                self.execute_irregular = true;
             }
             self.next_number = message.number.wrapping_add(1);
             let rejected = u32::from(message.length) + 4 >= MESSAGE_ELEMENT
                 || message.unit >= UNIT_LIMIT
                 || (message.unit != 0 && message.bytes > MESSAGE_BYTES_LIMIT);
             if rejected {
+                self.execute_irregular = true;
                 io.write32(MSGQ_TAIL, position)?;
-                self.rejected_messages += 1;
+                self.rejected_messages = self.rejected_messages.saturating_add(1);
                 return Ok(());
             }
             if message.unit == 0 {
@@ -809,12 +1041,16 @@ impl Transport {
             // and retires the sequence.
             self.pending = Some(Pending {
                 done: true,
+                reply_copy: ReplyCopy::None,
                 ..pending
             });
             let copied = self.copy_reply(io, &pending, flags, reply);
+            if let (Ok(reply_copy), Some(active)) = (copied, self.pending.as_mut()) {
+                active.reply_copy = reply_copy;
+            }
             let retired = self.retire(io, pending.slot);
             // The copy failed first, so its status is the one to report.
-            copied.and(retired)?;
+            copied.map(|_| ()).and(retired)?;
         }
     }
 
@@ -826,20 +1062,23 @@ impl Transport {
         pending: &Pending,
         flags: u8,
         reply: &mut [u8],
-    ) -> Result<(), NvStatus> {
+    ) -> Result<ReplyCopy, NvStatus> {
         let Slot { queue, index, .. } = pending.slot;
         let source = queue.offset() + index * COMMAND_ELEMENT + REQUEST_OFFSET;
         // With flags bit 1 the original copies 0x10 bytes into a buffer
         // of its own: the caller's request keeps what was posted. The 16 bytes
         // are kept (`short_reply`) for `execute_short_reply`.
         if flags & 2 != 0 {
+            let short = &mut self.short_reply;
+            io.surface_read(source, short)?;
             self.short_received = true;
-            io.surface_read(source, &mut self.short_reply)
+            Ok(ReplyCopy::PrivateShort)
         } else {
             // A caller's buffer shorter than the pending request is a
             // refusal, never an index past its end.
             let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
-            io.surface_read(source, target)
+            io.surface_read(source, target)?;
+            Ok(ReplyCopy::CallerFull)
         }
     }
 
@@ -936,15 +1175,95 @@ impl Transport {
         request: &mut [u8],
         scratch_bytes: usize,
     ) -> Result<NvStatus, NvStatus> {
+        self.execute_with_scratch_scoped(io, queue, request, scratch_bytes, None)
+            .status
+    }
+
+    /// Like [`Self::execute_with_scratch`], scoped to a shared fixed
+    /// super-surface region.
+    ///
+    /// Returns `Ok(STATE_IN_USE)` without allocating or publishing if `surface`
+    /// is still held by an unretired cancelled command. If the published
+    /// command exits before its reply arrives, `cancel_published` associates
+    /// `surface` with that cancelled sequence until its matching late reply
+    /// retires in `take_cancelled` or `shut_down` runs.
+    pub fn execute_with_scratch_for_fixed_surface<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch_bytes: usize,
+        surface: FixedSurface,
+    ) -> Result<NvStatus, NvStatus> {
+        self.execute_with_scratch_scoped(io, queue, request, scratch_bytes, Some(surface))
+            .status
+    }
+
+    fn execute_with_scratch_scoped<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch_bytes: usize,
+        fixed_surface: Option<FixedSurface>,
+    ) -> ExecuteOutcome {
+        self.execute_with_scratch_gated(io, queue, request, scratch_bytes, fixed_surface, false)
+    }
+
+    fn execute_with_scratch_gated<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch_bytes: usize,
+        fixed_surface: Option<FixedSurface>,
+        allow_fan_load: bool,
+    ) -> ExecuteOutcome {
+        self.execute_irregular = false;
         self.last_execute_published = false;
-        if self.failed {
-            return Err(INVALID_STATE);
+        let mut reply_copy = ReplyCopy::None;
+        let status = if self.failed {
+            Err(INVALID_STATE)
+        } else if request.len() < 0x10 {
+            Err(NvStatus::INVALID_ARGUMENT)
+        } else if !allow_fan_load && is_fan_load_rpc(request) {
+            // Refuse untracked raw `FAN_LOAD` on all public `execute*` routes
+            // regardless of payload length, flags, `bLoad`, queue, scratch, or
+            // fixed surface (stock divergence SD-29).
+            Err(NOT_SUPPORTED)
+        } else {
+            self.execute_with_scratch_inner(
+                io,
+                queue,
+                request,
+                scratch_bytes,
+                fixed_surface,
+                &mut reply_copy,
+            )
+        };
+        let irregular = core::mem::take(&mut self.execute_irregular);
+        ExecuteOutcome {
+            status,
+            published: self.last_execute_published,
+            reply_copy,
+            irregular,
         }
-        if request.len() < 0x10 {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
+    }
+
+    fn execute_with_scratch_inner<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch_bytes: usize,
+        fixed_surface: Option<FixedSurface>,
+        reply_copy: &mut ReplyCopy,
+    ) -> Result<NvStatus, NvStatus> {
         if !self.ready {
             return Ok(NOT_READY);
+        }
+        if fixed_surface.is_some_and(|surface| self.is_fixed_surface_held(surface)) {
+            return Ok(STATE_IN_USE);
         }
         if request.len() > REQUEST_BYTES_LIMIT {
             return Ok(TOO_LARGE);
@@ -1020,6 +1339,8 @@ impl Transport {
             sequence,
             bytes: request.len(),
             done: false,
+            reply_copy: ReplyCopy::None,
+            fixed_surface,
         });
         // The pending record ends with this call on every exit: a provider
         // failure inside the wait must not leave it for a later caller's
@@ -1034,8 +1355,11 @@ impl Transport {
         // memory stay reserved until the late reply retires them. A failed wait
         // is a transient bus fault, not a dead transport, so it cancels the
         // published sequence without latching the failed flag.
-        if let Some(pending) = self.pending.take().filter(|pending| !pending.done) {
-            self.cancel_published(pending);
+        if let Some(pending) = self.pending.take() {
+            *reply_copy = pending.reply_copy;
+            if !pending.done {
+                self.cancel_published(pending);
+            }
         }
         let status = waited?;
         if status != NvStatus::OK {
@@ -1137,6 +1461,9 @@ impl Transport {
         let offset = self.cancelled_off.get(usize::from(sequence)).copied()?;
         let element = self.cancelled_element.get(usize::from(sequence)).copied()?;
         self.cancelled_mask &= !bit;
+        if self.volt_rail_status_owner == Some(sequence) {
+            self.volt_rail_status_owner = None;
+        }
         Some(Slot::from_element_byte(element, offset))
     }
 
@@ -1155,6 +1482,9 @@ impl Transport {
         *offset = pending.slot.heap_offset;
         *element = pending.slot.element_byte();
         self.cancelled_mask |= bit;
+        if let Some(surface) = pending.fixed_surface {
+            *self.fixed_surface_owner_mut(surface) = Some(pending.sequence);
+        }
     }
     /// A request with control flag 2 (`request[0] & 3 == 2`), which
     /// `execute_with_scratch` refuses: the same posting and wait, but the
@@ -1244,6 +1574,98 @@ impl Transport {
         } else {
             GENERIC
         })
+    }
+
+    fn is_fan_binding_valid<S: super::fan_cooler::PmuFanIo>(
+        &self,
+        transport_id: u64,
+        device: super::fan_cooler::PmuFanIdentity,
+        io: &S,
+    ) -> bool {
+        self.transport_id == transport_id
+            && self.fan_cooling.bound == Some(device)
+            && io.pmu_fan_identity(self) == Some(device)
+    }
+
+    fn execute_pmu_fan_load_private<S: Io>(&mut self, io: &mut S, load: bool) -> PmuFanLoadReply {
+        let mut rpc = build_pmu_fan_load_rpc(load);
+        let outcome = self.execute_with_scratch_gated(io, Queue::Low, &mut rpc, 0, None, true);
+        classify_pmu_fan_load_reply(outcome, self.failed)
+    }
+
+    /// Commits a verified GV100 fan session identity on this transport
+    /// immediately (stock divergence SD-29).
+    ///
+    /// Preserves state for same-identity peer handles and allows replacing an
+    /// existing identity only in the shutdown interval (`shut_down()` before
+    /// `receive_init()`) on a non-failed transport with a strictly greater
+    /// generation.
+    pub(super) fn bind_fan_session<S: super::fan_cooler::PmuFanIo>(
+        &mut self,
+        io: &S,
+    ) -> Option<(u64, super::fan_cooler::PmuFanIdentity)> {
+        let device = io.pmu_fan_identity(self)?;
+        let bind_fresh = match self.fan_cooling.bound {
+            Some(current) if current == device => false,
+            None => true,
+            Some(current) => {
+                !self.failed
+                    && !self.ready
+                    && self.fan_cooling.rollover_allowed
+                    && device.generation > current.generation
+            }
+        };
+        if bind_fresh {
+            self.fan_cooling.bind_fresh(device);
+        } else if self.fan_cooling.bound != Some(device) {
+            return None;
+        }
+        Some((self.transport_id, device))
+    }
+
+    pub(super) fn fan_cooling_snapshot<S: super::fan_cooler::PmuFanIo>(
+        &self,
+        transport_id: u64,
+        device: super::fan_cooler::PmuFanIdentity,
+        io: &S,
+    ) -> Option<(
+        super::fan_cooler::VbiosCoolingConfig,
+        super::fan_cooler::PmuFanOwnership,
+    )> {
+        self.is_fan_binding_valid(transport_id, device, io)
+            .then(|| (self.fan_cooling.vbios(), self.fan_cooling.ownership))
+    }
+
+    pub(super) fn set_bound_fan_vbios<S: super::fan_cooler::PmuFanIo>(
+        &mut self,
+        transport_id: u64,
+        device: super::fan_cooler::PmuFanIdentity,
+        io: &S,
+        summary: super::fan_cooler::VbiosFanTableSummary,
+    ) -> Result<(), u32> {
+        if !self.is_fan_binding_valid(transport_id, device, io) {
+            return Err(INVALID_STATE.0);
+        }
+        self.fan_cooling.set_vbios(summary);
+        Ok(())
+    }
+
+    /// Atomically verifies binding, issues `RM_PMU_RPC_ID_FAN_LOAD(load)` over
+    /// LPQ, and records the resulting ownership transition before returning
+    /// (stock divergence SD-29).
+    pub(super) fn execute_bound_fan_load<S: super::fan_cooler::PmuFanIo>(
+        &mut self,
+        transport_id: u64,
+        device: super::fan_cooler::PmuFanIdentity,
+        io: &mut S,
+        load: bool,
+    ) -> PmuFanLoadReply {
+        if !self.is_fan_binding_valid(transport_id, device, io) {
+            return PmuFanLoadReply::Rejected(INVALID_STATE.0);
+        }
+        let reply = self.execute_pmu_fan_load_private(io, load);
+        self.fan_cooling.ownership = self.fan_cooling.ownership.transition(load, reply);
+        reply
     }
 }
 

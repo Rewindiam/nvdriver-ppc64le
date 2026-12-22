@@ -161,6 +161,8 @@ mod timer_event;
 mod uvm_interface_ffi;
 #[cfg(not(nv_rs_edu_guest))]
 mod uvm_kchan;
+#[cfg(not(nv_rs_edu_guest))]
+mod uvm_r620;
 mod uvm_node;
 #[allow(dead_code)]
 mod vram;
@@ -467,6 +469,16 @@ pub extern "C" fn nv_rs_ga10x_hwmon_session(gpu_id: u32) -> u32 {
     {
         let _ = gpu_id;
         0
+    }
+}
+
+/// ACPI NVPCF power-mode notify (`0xc0`): posts `NV2080_NOTIFIERS_NVPCF_EVENTS`.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_nvpcf_event() {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        rmapi_node::ga10x_nvpcf_event();
     }
 }
 

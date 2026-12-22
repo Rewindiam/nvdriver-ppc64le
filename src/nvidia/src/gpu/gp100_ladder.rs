@@ -2454,7 +2454,7 @@ mod bus01_02_ladders {
             let high = plan.high.expect("stock high");
             current = check(Some(plan.top), high, &current);
             current = check(Some(high), plan.top, &current);
-            current = check(Some(plan.top), 0, &current);
+            let _ = check(Some(plan.top), 0, &current);
         }
     }
 
