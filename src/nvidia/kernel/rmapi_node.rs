@@ -506,6 +506,13 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_set_gcx_support(gpu_id: u32, gc6: bool, gcoff: bool);
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_p2p_bus_addr(
+        owner_gpu: u32,
+        accessor_gpu: u32,
+        bar_index: u32,
+        out: *mut u64,
+    ) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_lock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_unlock();
@@ -1110,6 +1117,55 @@ pub(crate) fn bar1_identity_base(gpu_id: u32) -> u64 {
         return e.bar1_identity_base;
     }
     crate::gsp_bringup::bar1_identity_window_locked(gpu_id).0
+}
+
+/// Whether the `p2p_iommu` translated-IOMMU PCIe P2P fix is enabled (0 = off, the default).
+pub(crate) fn p2p_iommu_enabled() -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        unsafe {
+            let ptr = RMAPI_NODE_PTR;
+            if !ptr.is_null() {
+                return (&*ptr).gpus.p2p_iommu_mode() != 0;
+            }
+        }
+    }
+    false
+}
+
+/// Bus address of `owner_gpu`'s PCI BAR `bar_index` (0 = BAR0, 1 = BAR1) as hardware of
+/// `accessor_gpu` must address it for PCIe P2P. With `p2p_iommu=0` (or `iommu=pt`) this is the
+/// physical BAR address; with `p2p_iommu=1` the kernel layer identity-maps the peer BAR in the
+/// accessor's IOMMU domain (same address); with `p2p_iommu=2` it is the `dma_map_resource()`
+/// IOVA programmed into the P2P mailbox. `None` when the mapping is requested but not ready.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn p2p_bus_bar(owner_gpu: u32, accessor_gpu: u32, bar_index: u32) -> Option<u64> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let phys = if bar_index == 0 {
+            (&*ptr).gpus.bar0_phys(owner_gpu)?
+        } else {
+            (&*ptr).gpus.bar1_phys(owner_gpu)?
+        };
+        if (&*ptr).gpus.p2p_iommu_mode() == 0 {
+            return Some(phys);
+        }
+        let mut out = 0u64;
+        if nv_rs_rmapi_p2p_bus_addr(owner_gpu, accessor_gpu, bar_index, &mut out) == 0 && out != 0 {
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
+/// `p2p_bus_bar` for the EDU guest build (no P2P).
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn p2p_bus_bar(_owner_gpu: u32, _accessor_gpu: u32, _bar_index: u32) -> Option<u64> {
+    None
 }
 
 /// Returns the PCIe bus physical base of `gpu_id`'s BAR1 identity window
@@ -10237,6 +10293,45 @@ fn ga10x_gsp_enabled_for_version() -> bool {
         _ => {}
     }
     crate::ga10x::gsp_enabled()
+}
+
+/// Sets the `p2p_iommu` mode for PCIe P2P behind a translating IOMMU
+/// (`0` off, `1` identity IOMMU map of the peer BAR0/BAR1, `2` `dma_map_resource` IOVA).
+///
+/// # Safety
+/// `node` was initialized; the caller holds the node mutex or is in `nv_rs_rmapi_node_init`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_set_p2p_iommu(node: *mut Node, mode: u32) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        (&mut *node)
+            .gpus
+            .set_p2p_iommu(if mode <= 2 { mode } else { 0 });
+        0
+    }
+}
+
+/// Records whether the peer-BAR IOMMU mappings of `gpu_id`'s domain are ready
+/// (`p2p_iommu` prepare in `kernel-open/nvidia/rmapi_node.c`).
+///
+/// # Safety
+/// `node` was initialized; the caller is not holding the RMAPI node mutex in a way that
+/// would deadlock this short field store.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_set_p2p_iommu_ready(
+    node: *mut Node,
+    gpu_id: u32,
+    ready: bool,
+) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        (&mut *node).gpus.set_p2p_iommu_ready(gpu_id, ready);
+        0
+    }
 }
 
 fn auto_default_version_for_abi(abi: nv_rs_core::gpu::gsp_rpc::GspAbiVersion) -> &'static [u8] {

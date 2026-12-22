@@ -2890,6 +2890,10 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     // reciprocal NVLink, NV50_P2P allocation fails with NOT_SUPPORTED instead of
     // programming raw-BAR PCIe mailbox addresses.
     assert_eq!(free(&mut node, client, client, 0x5002), 0);
+    let gpu0_id = crate::inventory::CardInventory::card(&node.gpus, 0)
+        .unwrap()
+        .info
+        .gpu_id;
     let gpu1_id = crate::inventory::CardInventory::card(&node.gpus, 1)
         .unwrap()
         .info
@@ -2899,6 +2903,31 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
         alloc(&mut node, client, client, 0x5003, CLASS_P2P, &mut rev).0,
         status::NOT_SUPPORTED.0
     );
+    // With p2p_iommu enabled, caps stay closed until the peer BAR mappings are ready on
+    // both GPUs; once ready, NV50_P2P allocates again.
+    node.gpus.set_p2p_iommu(1);
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5003, CLASS_P2P, &mut rev).0,
+        status::NOT_SUPPORTED.0
+    );
+    node.gpus.set_p2p_iommu_ready(gpu0_id, true);
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5003, CLASS_P2P, &mut rev).0,
+        status::NOT_SUPPORTED.0
+    );
+    node.gpus.set_p2p_iommu_ready(gpu1_id, true);
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5003, CLASS_P2P, &mut rev).0,
+        0
+    );
+    assert_eq!(free(&mut node, client, client, 0x5003), 0);
+    node.gpus.set_p2p_iommu(2);
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5004, CLASS_P2P, &mut rev).0,
+        0
+    );
+    assert_eq!(free(&mut node, client, client, 0x5004), 0);
+    node.gpus.set_p2p_iommu(0);
     node.gpus.set_translating_iommu(gpu1_id, false);
     node.gpus.force_p2p = 0;
     assert_eq!(
