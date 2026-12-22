@@ -161,6 +161,8 @@ struct nv_rs_rmapi_cpu_info {
 extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_info *info);
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
+extern int nv_rs_rmapi_set_p2p_iommu(void *node, u32 mode);
+extern int nv_rs_rmapi_set_p2p_iommu_ready(void *node, u32 gpu_id, bool ready);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
@@ -820,6 +822,8 @@ struct nv_rs_rmapi_gpu_node {
     u32 gpu_id;
     u32 boot0;
     u8 dma_bits;
+    /* PCI BAR geometry for `p2p_iommu` (peer BAR mappings in the IOMMU domain). */
+    u64 p2p_bar0, p2p_bar0_size, p2p_bar1, p2p_bar1_size;
     u16 device_id;
     u32 irq;
     bool is_platform;
@@ -1318,6 +1322,17 @@ module_param(force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
                  "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
 module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
+
+/*
+ * PCIe P2P behind a translating IOMMU (host booted without `iommu=pt`):
+ *   0 = off (default): GET_P2P_CAPS reports 0 and CUDA falls back to host-staged copies
+ *   1 = identity-map the peer BAR0/BAR1 ranges in the local GPU's IOMMU domain
+ *   2 = map the peer BAR0/BAR1 with dma_map_resource() and program the P2P mailbox with the IOVAs
+ */
+static unsigned int p2p_iommu;
+module_param(p2p_iommu, uint, 0444);
+MODULE_PARM_DESC(p2p_iommu,
+                 "PCIe P2P on a translating IOMMU: 0=off (default), 1=identity IOMMU map, 2=dma_map_resource IOVA");
 
 /*
  * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:
@@ -12928,6 +12943,360 @@ static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
     return nv_rs_rmapi_primary_vga(pdev) || nv_rs_rmapi_console_size(pdev) != 0;
 }
 
+/* ---- PCIe P2P behind a translating IOMMU (`p2p_iommu`) --------------------------------
+ *
+ * On an identity domain (`iommu=pt`) the GPU emits raw physical BAR addresses for P2P and the
+ * hardware P2P mailbox / peer-aperture path works. Behind a translating IOMMU those addresses
+ * are not mapped unless the driver maps them in the accessing GPU's IOMMU domain:
+ *   mode 1: iommu_map(domain_accessor, iova = phys_bar_peer, paddr = phys_bar_peer) -- the
+ *           hardware keeps using the physical BAR addresses, exactly as with `iommu=pt`;
+ *   mode 2: dma_map_resource(dev_accessor, phys_bar_peer) -> IOVA, returned to the caller so
+ *           the P2P mailbox is programmed with the IOVA instead of the physical address.
+ * Per-GPU readiness (`p2p_iommu_ready`) is recorded in the Rust table and only true when every
+ * pair of live GPUs mapped both directions; otherwise GET_P2P_CAPS keeps reporting 0. */
+#define NV_RS_P2P_IOMMU_MAPS 256
+struct nv_rs_p2p_iommu_entry {
+    bool used;
+    u32 mode;
+    u32 owner_gpu;
+    u32 accessor_gpu;
+    u32 bar_index;
+    u64 phys;
+    u64 size;
+    u64 bus_addr;
+    bool mapped; /* the IOMMU/DMA API mapping is live (not for identity domains) */
+    struct device *dev; /* reference on the accessor device while mapped */
+};
+struct nv_rs_p2p_iommu_gpu {
+    u32 gpu_id;
+    struct device *dev;
+    u64 bar0, bar0_size, bar1, bar1_size;
+};
+static DEFINE_MUTEX(nv_rs_p2p_iommu_lock);
+static struct nv_rs_p2p_iommu_entry nv_rs_p2p_iommu_maps[NV_RS_P2P_IOMMU_MAPS];
+
+static int nv_rs_p2p_iommu_lookup_locked(u32 mode, u32 owner_gpu, u32 accessor_gpu,
+                                         u32 bar_index, u64 phys, u64 *bus_out)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_P2P_IOMMU_MAPS; i++) {
+        struct nv_rs_p2p_iommu_entry *e = &nv_rs_p2p_iommu_maps[i];
+        if (e->used && e->mode == mode && e->owner_gpu == owner_gpu &&
+            e->accessor_gpu == accessor_gpu && e->bar_index == bar_index &&
+            e->phys == phys) {
+            *bus_out = e->bus_addr;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int nv_rs_p2p_iommu_lookup_bus_locked(u32 mode, u32 owner_gpu, u32 accessor_gpu,
+                                             u32 bar_index, u64 *bus_out)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_P2P_IOMMU_MAPS; i++) {
+        struct nv_rs_p2p_iommu_entry *e = &nv_rs_p2p_iommu_maps[i];
+        if (e->used && e->mode == mode && e->owner_gpu == owner_gpu &&
+            e->accessor_gpu == accessor_gpu && e->bar_index == bar_index) {
+            *bus_out = e->bus_addr;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int nv_rs_p2p_iommu_map_one(u32 mode, u32 owner_gpu, u32 accessor_gpu,
+                                   struct device *accessor_dev, u32 bar_index,
+                                   u64 phys, u64 size, u64 *bus_out, bool quiet)
+{
+    struct iommu_domain *domain;
+    struct nv_rs_p2p_iommu_entry *slot = NULL;
+    u64 bus = 0;
+    bool mapped = false;
+    int i, ret;
+
+    if (mode == 0 || mode > 2)
+        return -EINVAL;
+    if (!accessor_dev || !size || !phys || (phys & ~PAGE_MASK) || (size & ~PAGE_MASK) ||
+        phys + size < phys)
+        return -EINVAL;
+    mutex_lock(&nv_rs_p2p_iommu_lock);
+    if (nv_rs_p2p_iommu_lookup_locked(mode, owner_gpu, accessor_gpu, bar_index, phys, &bus)) {
+        mutex_unlock(&nv_rs_p2p_iommu_lock);
+        *bus_out = bus;
+        return 0;
+    }
+    for (i = 0; i < NV_RS_P2P_IOMMU_MAPS; i++) {
+        if (!nv_rs_p2p_iommu_maps[i].used) {
+            slot = &nv_rs_p2p_iommu_maps[i];
+            break;
+        }
+    }
+    if (!slot) {
+        mutex_unlock(&nv_rs_p2p_iommu_lock);
+        if (!quiet)
+            pr_warn("nvidia_rs: p2p_iommu: mapping table full (%u entries)\n",
+                    NV_RS_P2P_IOMMU_MAPS);
+        return -ENOSPC;
+    }
+    domain = iommu_get_domain_for_dev(accessor_dev);
+    if (!domain) {
+        mutex_unlock(&nv_rs_p2p_iommu_lock);
+        return -ENODEV;
+    }
+    mapped = false;
+    if (domain->type == IOMMU_DOMAIN_IDENTITY) {
+        /* Passthrough (`iommu=pt`): raw physical BAR addresses already work. */
+        bus = phys;
+    } else if (mode == 1) {
+        int prot = IOMMU_READ | IOMMU_WRITE;
+#ifdef IOMMU_MMIO
+        prot |= IOMMU_MMIO;
+#endif
+        ret = iommu_map(domain, (unsigned long)phys, (phys_addr_t)phys,
+                        (size_t)size, prot, GFP_KERNEL);
+        if (ret) {
+            mutex_unlock(&nv_rs_p2p_iommu_lock);
+            if (!quiet)
+                pr_warn("nvidia_rs: p2p_iommu: iommu_map BAR%u [0x%llx+0x%llx) for gpu 0x%x failed (%d)\n",
+                        bar_index, phys, size, accessor_gpu, ret);
+            return ret;
+        }
+        mapped = true;
+        bus = phys;
+    } else {
+        dma_addr_t dma;
+        nv_rs_rmapi_gpu_negotiate_dma(accessor_gpu, nv_rs_rmapi_gpu_dma_bits(accessor_gpu));
+        dma = dma_map_resource(accessor_dev, (phys_addr_t)phys, (size_t)size,
+                               DMA_BIDIRECTIONAL, 0);
+        if (dma_mapping_error(accessor_dev, dma)) {
+            mutex_unlock(&nv_rs_p2p_iommu_lock);
+            if (!quiet)
+                pr_warn("nvidia_rs: p2p_iommu: dma_map_resource BAR%u [0x%llx+0x%llx) for gpu 0x%x failed\n",
+                        bar_index, phys, size, accessor_gpu);
+            return -ENOMEM;
+        }
+        mapped = true;
+        bus = (u64)dma;
+    }
+    slot->used = true;
+    slot->mode = mode;
+    slot->owner_gpu = owner_gpu;
+    slot->accessor_gpu = accessor_gpu;
+    slot->bar_index = bar_index;
+    slot->phys = phys;
+    slot->size = size;
+    slot->bus_addr = bus;
+    slot->mapped = mapped;
+    slot->dev = get_device(accessor_dev);
+    mutex_unlock(&nv_rs_p2p_iommu_lock);
+    *bus_out = bus;
+    return 0;
+}
+
+/* Undoes one mapping; `dev` is the held accessor device reference. */
+static void nv_rs_p2p_iommu_unmap_entry_locked(struct nv_rs_p2p_iommu_entry *e,
+                                               struct device *dev)
+{
+    if (dev && e->mapped) {
+        if (e->mode == 1) {
+            struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+            if (domain)
+                (void)iommu_unmap(domain, (unsigned long)e->bus_addr, (size_t)e->size);
+        } else if (e->mode == 2) {
+            dma_unmap_resource(dev, (dma_addr_t)e->bus_addr, (size_t)e->size,
+                               DMA_BIDIRECTIONAL, 0);
+        }
+    }
+    memset(e, 0, sizeof(*e));
+}
+
+/* Pair (a, b) is fully mapped when BAR0 and BAR1 of each are mapped in the other's domain. */
+static bool nv_rs_p2p_iommu_pair_mapped_locked(const struct nv_rs_p2p_iommu_gpu *a,
+                                               const struct nv_rs_p2p_iommu_gpu *b,
+                                               u32 mode)
+{
+    u64 bus;
+
+    return nv_rs_p2p_iommu_lookup_locked(mode, b->gpu_id, a->gpu_id, 0, b->bar0, &bus) &&
+           nv_rs_p2p_iommu_lookup_locked(mode, b->gpu_id, a->gpu_id, 1, b->bar1, &bus) &&
+           nv_rs_p2p_iommu_lookup_locked(mode, a->gpu_id, b->gpu_id, 0, a->bar0, &bus) &&
+           nv_rs_p2p_iommu_lookup_locked(mode, a->gpu_id, b->gpu_id, 1, a->bar1, &bus);
+}
+
+/* Rebuilds the pair mappings (when `do_map`) and records readiness of all live GPUs. */
+static void nv_rs_p2p_iommu_refresh(bool do_map)
+{
+    struct nv_rs_p2p_iommu_gpu *snap;
+    unsigned long flags;
+    u32 mode = p2p_iommu;
+    int n = 0, i, j;
+
+    if (!nv_rs_rmapi_state || mode == 0 || mode > 2)
+        return;
+    snap = kcalloc(NV_RS_RMAPI_MAX_GPUS, sizeof(*snap), GFP_KERNEL);
+    if (!snap)
+        return;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+        if (!node->live || !node->dev || !node->gpu_id)
+            continue;
+        if (!node->p2p_bar0 || !node->p2p_bar0_size || !node->p2p_bar1 ||
+            !node->p2p_bar1_size)
+            continue;
+        snap[n].gpu_id = node->gpu_id;
+        snap[n].dev = get_device(node->dev);
+        snap[n].bar0 = node->p2p_bar0;
+        snap[n].bar0_size = node->p2p_bar0_size;
+        snap[n].bar1 = node->p2p_bar1;
+        snap[n].bar1_size = node->p2p_bar1_size;
+        n++;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (do_map) {
+        for (i = 0; i < n; i++) {
+            for (j = i + 1; j < n; j++) {
+                u64 bus;
+                int ret = 0;
+                int r;
+                /* BARs of j in i's domain, then BARs of i in j's domain. */
+                r = nv_rs_p2p_iommu_map_one(mode, snap[j].gpu_id, snap[i].gpu_id,
+                                            snap[i].dev, 0, snap[j].bar0,
+                                            snap[j].bar0_size, &bus, true);
+                if (r && !ret)
+                    ret = r;
+                r = nv_rs_p2p_iommu_map_one(mode, snap[j].gpu_id, snap[i].gpu_id,
+                                            snap[i].dev, 1, snap[j].bar1,
+                                            snap[j].bar1_size, &bus, true);
+                if (r && !ret)
+                    ret = r;
+                r = nv_rs_p2p_iommu_map_one(mode, snap[i].gpu_id, snap[j].gpu_id,
+                                            snap[j].dev, 0, snap[i].bar0,
+                                            snap[i].bar0_size, &bus, true);
+                if (r && !ret)
+                    ret = r;
+                r = nv_rs_p2p_iommu_map_one(mode, snap[i].gpu_id, snap[j].gpu_id,
+                                            snap[j].dev, 1, snap[i].bar1,
+                                            snap[i].bar1_size, &bus, true);
+                if (r && !ret)
+                    ret = r;
+                if (ret)
+                    pr_warn("nvidia_rs: p2p_iommu=%u: mapping GPU 0x%x <-> GPU 0x%x BARs failed (%d)\n",
+                            mode, snap[i].gpu_id, snap[j].gpu_id, ret);
+            }
+        }
+    }
+    {
+        int ready_count = 0;
+        for (i = 0; i < n; i++) {
+            bool ready = true;
+            for (j = 0; j < n && ready; j++) {
+                if (i == j)
+                    continue;
+                mutex_lock(&nv_rs_p2p_iommu_lock);
+                ready = nv_rs_p2p_iommu_pair_mapped_locked(&snap[i], &snap[j], mode);
+                mutex_unlock(&nv_rs_p2p_iommu_lock);
+            }
+            if (ready)
+                ready_count++;
+            nv_rs_rmapi_lock_acquire();
+            (void)nv_rs_rmapi_set_p2p_iommu_ready(nv_rs_rmapi_state, snap[i].gpu_id, ready);
+            mutex_unlock(&nv_rs_rmapi_lock);
+        }
+        if (do_map && n > 1 && ready_count == n)
+            pr_info("nvidia_rs: p2p_iommu=%u: peer BAR0/BAR1 mapped in GPU IOMMU domains (%d GPUs, %s)\n",
+                    mode, n, mode == 1 ? "identity" : "dma_map_resource IOVA");
+    }
+    for (i = 0; i < n; i++) {
+        if (snap[i].dev)
+            put_device(snap[i].dev);
+    }
+    kfree(snap);
+}
+
+/* Drops every mapping that involves `gpu_id` and updates the readiness of the remaining GPUs. */
+static void nv_rs_p2p_iommu_forget_gpu(u32 gpu_id)
+{
+    struct device *dev;
+    int i;
+
+    if (!nv_rs_rmapi_state || p2p_iommu == 0 || p2p_iommu > 2 || !gpu_id)
+        return;
+    for (;;) {
+        dev = NULL;
+        mutex_lock(&nv_rs_p2p_iommu_lock);
+        for (i = 0; i < NV_RS_P2P_IOMMU_MAPS; i++) {
+            struct nv_rs_p2p_iommu_entry *e = &nv_rs_p2p_iommu_maps[i];
+            if (e->used && (e->owner_gpu == gpu_id || e->accessor_gpu == gpu_id)) {
+                dev = e->dev;
+                e->dev = NULL;
+                nv_rs_p2p_iommu_unmap_entry_locked(e, dev);
+                break;
+            }
+        }
+        mutex_unlock(&nv_rs_p2p_iommu_lock);
+        if (!dev)
+            break;
+        put_device(dev);
+    }
+    nv_rs_rmapi_lock_acquire();
+    (void)nv_rs_rmapi_set_p2p_iommu_ready(nv_rs_rmapi_state, gpu_id, false);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_p2p_iommu_refresh(false);
+}
+
+static void nv_rs_p2p_iommu_cleanup_all(void)
+{
+    struct device *dev;
+    int i;
+
+    if (!nv_rs_rmapi_state || p2p_iommu == 0 || p2p_iommu > 2)
+        return;
+    for (;;) {
+        dev = NULL;
+        mutex_lock(&nv_rs_p2p_iommu_lock);
+        for (i = 0; i < NV_RS_P2P_IOMMU_MAPS; i++) {
+            struct nv_rs_p2p_iommu_entry *e = &nv_rs_p2p_iommu_maps[i];
+            if (e->used) {
+                dev = e->dev;
+                e->dev = NULL;
+                nv_rs_p2p_iommu_unmap_entry_locked(e, dev);
+                break;
+            }
+        }
+        mutex_unlock(&nv_rs_p2p_iommu_lock);
+        if (!dev)
+            break;
+        put_device(dev);
+    }
+}
+
+/* Called from Rust (`p2p_bus_bar`) with a live owner/accessor GPU pair. Returns the address the
+ * accessor GPU must use for `owner_gpu`'s BAR `bar_index` (phys in modes 1/identity, IOVA in
+ * mode 2). -ENOENT when no mapping is ready. */
+int nv_rs_rmapi_p2p_bus_addr(u32 owner_gpu, u32 accessor_gpu, u32 bar_index, u64 *out)
+{
+    u64 bus = 0;
+    int found;
+
+    if (!out || bar_index > 1)
+        return -EINVAL;
+    if (p2p_iommu == 0 || p2p_iommu > 2)
+        return -ENOENT;
+    mutex_lock(&nv_rs_p2p_iommu_lock);
+    found = nv_rs_p2p_iommu_lookup_bus_locked(p2p_iommu, owner_gpu, accessor_gpu,
+                                              bar_index, &bus);
+    mutex_unlock(&nv_rs_p2p_iommu_lock);
+    if (!found)
+        return -ENOENT;
+    *out = bus;
+    return 0;
+}
+
 /* Lists the GPU on the control node and creates its device node
  * /dev/nvidia-rs-rmapi-gpu<minor>. Returns the minor number or a negative errno. */
 int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
@@ -13000,6 +13369,10 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->pdev = pdev;
         node->gpu_id = gpu_id;
         node->boot0 = desc->boot0;
+        node->p2p_bar0 = gpu.bar0;
+        node->p2p_bar0_size = gpu.bar0_size;
+        node->p2p_bar1 = gpu.bar1;
+        node->p2p_bar1_size = gpu.bar1_size;
         node->dma_bits = desc->dma_bits ? desc->dma_bits
                                         : nv_rs_uvm_dma_bits_for_boot0(desc->boot0);
         node->device_id = desc->device;
@@ -13090,6 +13463,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
             proc_mkdir("mig", node->caps_dir);
     }
 #endif
+    nv_rs_p2p_iommu_refresh(true);
     return minor;
 }
 
@@ -13326,6 +13700,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     }
     /* Notify modeset/DRM consumers BEFORE tearing down GSP/DMA/RM state so
      * drm_atomic_helper_shutdown() and display channels can complete cleanly. */
+    nv_rs_p2p_iommu_forget_gpu(remove_gpu_id);
     nv_rs_modeset_unregister_gpu(remove_gpu_id);
     nv_rs_rmapi_lock_acquire();
     if (pdev)
@@ -14371,6 +14746,11 @@ int nv_rs_rmapi_node_init(void)
         }
         nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
+        if (p2p_iommu > 2) {
+            pr_warn("nvidia_rs: p2p_iommu=%u is not valid (0..2), keeping 0\n", p2p_iommu);
+            p2p_iommu = 0;
+        }
+        (void)nv_rs_rmapi_set_p2p_iommu(state, p2p_iommu);
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);
@@ -14689,6 +15069,7 @@ void nv_rs_rmapi_node_exit(void)
     mutex_lock(&nv_rs_sysmem_pool_lock);
     nv_rs_sysmem_pool_release_storage();
     mutex_unlock(&nv_rs_sysmem_pool_lock);
+    nv_rs_p2p_iommu_cleanup_all();
     kvfree(nv_rs_rmapi_state);
     nv_rs_rmapi_state = NULL;
     if (atomic64_read(&nv_rs_rmapi_kvalloc_live) != 0)

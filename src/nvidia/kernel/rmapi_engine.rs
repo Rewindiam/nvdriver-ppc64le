@@ -14336,11 +14336,13 @@ impl LiveEnginePool {
     fn program_p2p_mailbox_one_way(
         local: &LiveEngine,
         bar0_l: u64,
+        bar1_l: u64,
         peer_l: u8,
         remote: &LiveEngine,
         bar0_r: u64,
         bar1_r: u64,
         peer_r: u8,
+        rewrite_wmbox: bool,
     ) {
         let local_to_remote = bar0_l.wrapping_add(0x13_9000);
         let remote_to_local = bar0_r.wrapping_add(0x13_9000);
@@ -14358,9 +14360,15 @@ impl LiveEnginePool {
         local.wr32(0x13_9054 + off_l, (wmbox_addr >> 32) as u32);
         local.wr32(0x13_9058 + off_l, wreqmb as u32);
         local.wr32(0x13_905c + off_l, (wreqmb >> 32) as u32);
-        let local_wmbox_lo = local.rd32(0x13_9040 + off_l);
-        let local_wmbox_hi = local.rd32(0x13_9044 + off_l);
-        let local_wmbox = (u64::from(local_wmbox_hi) << 32) | u64::from(local_wmbox_lo);
+        // With `p2p_iommu=2` the hardware-computed slot address is the raw physical BAR1
+        // (not the IOVA mapped in the remote GPU's IOMMU domain): use the mapped BAR1 instead.
+        let local_wmbox = if rewrite_wmbox {
+            bar1_l.wrapping_add(u64::from(peer_l) * 0x1_0000)
+        } else {
+            let local_wmbox_lo = local.rd32(0x13_9040 + off_l);
+            let local_wmbox_hi = local.rd32(0x13_9044 + off_l);
+            (u64::from(local_wmbox_hi) << 32) | u64::from(local_wmbox_lo)
+        };
 
         // 2. `0x20800a72` -> `_nv018649rm` (`busSetupMailboxRemote_GP100`/`GV100`) on `remote`:
         let bar1_slot_cfg = (((remote_bar1_off >> 16) as u32) * 2) & 0x7_fffe;
@@ -14402,6 +14410,23 @@ impl LiveEnginePool {
         if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
             return None;
         }
+        // `p2p_iommu`: program the mailbox with the addresses the hardware of the accessing GPU
+        // must emit (identity-mapped phys for mode 1, dma_map_resource IOVA for mode 2). With
+        // `iommu=pt` or `p2p_iommu=0` the raw physical BAR addresses are used unchanged.
+        let (bar0_a, bar1_a, bar0_b, bar1_b, rewrite_wmbox) = if crate::rmapi_node::p2p_iommu_enabled() {
+            let (pa0, pb0, pa1, pb1) = unsafe {
+                (
+                    crate::rmapi_node::p2p_bus_bar(gpu_a, gpu_b, 0)?,
+                    crate::rmapi_node::p2p_bus_bar(gpu_b, gpu_a, 0)?,
+                    crate::rmapi_node::p2p_bus_bar(gpu_a, gpu_b, 1)?,
+                    crate::rmapi_node::p2p_bus_bar(gpu_b, gpu_a, 1)?,
+                )
+            };
+            let rewrite = pa1 != bar1_a || pb1 != bar1_b;
+            (pa0, pa1, pb0, pb1, rewrite)
+        } else {
+            (bar0_a, bar1_a, bar0_b, bar1_b, false)
+        };
         let idx_a = self
             .engines
             .iter()
@@ -14483,20 +14508,24 @@ impl LiveEnginePool {
             Self::program_p2p_mailbox_one_way(
                 &self.engines[idx_a],
                 bar0_a,
+                bar1_a,
                 peer_a,
                 &self.engines[idx_b],
                 bar0_b,
                 bar1_b,
                 peer_b,
+                rewrite_wmbox,
             );
             Self::program_p2p_mailbox_one_way(
                 &self.engines[idx_b],
                 bar0_b,
+                bar1_b,
                 peer_b,
                 &self.engines[idx_a],
                 bar0_a,
                 bar1_a,
                 peer_a,
+                rewrite_wmbox,
             );
         }
 
