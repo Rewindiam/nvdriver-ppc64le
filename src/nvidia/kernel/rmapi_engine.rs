@@ -10622,8 +10622,10 @@ impl LiveEngine {
         }
     }
 
-    /// GP100 polled path: one rate-limited `Xid-like` line per PBDMA error, MMU fault unit and
-    /// other PFIFO error, read before `clear_pfifo_pbdma_intrs` clears them. Reads only.
+    /// GP100 polled path: one rate-limited `Xid-like` line per PBDMA error (other than the
+    /// routine `DEVICE` host-class software-method trap, which P0-3p clears and `note::PBDMA_DEVICE`
+    /// counts), MMU fault unit and other PFIFO error, read before `clear_pfifo_pbdma_intrs` clears
+    /// them. Reads only.
     #[inline(never)]
     fn log_gp100_fifo_faults(&self, fifo: u32) {
         use nv_rs_core::gpu::rc_recovery::gp100_polled as p;
@@ -10642,7 +10644,11 @@ impl LiveEngine {
                 let base = unit * 0x2000;
                 let intr0 = p::valid_mask(self.rd32(0x4_0108 + base));
                 let intr1 = p::valid_mask(self.rd32(0x4_0148 + base));
-                if intr0 == 0 && intr1 == 0 {
+                // DEVICE alone is the routine host-class SW-method trap (GLES: subch 6
+                // SET_NOTIFY/SEMAPHORE): PBDMA stalls until the host clears the slots, it is not
+                // a fault. Keep real PBDMA errors (and any intr1) as Xid-like lines.
+                let errors0 = p::pbdma_error_bits(intr0);
+                if errors0 == 0 && intr1 == 0 {
                     continue;
                 }
                 let chid = self.rd32(0x4_0120 + base) & 0xfff;
@@ -10650,7 +10656,7 @@ impl LiveEngine {
                 let data = self.rd32(0x4_00c4 + base);
                 unsafe {
                     nv_rs_xid_like_log(
-                        self.pci, p::KIND_PBDMA, unit as u32, intr0, intr1, chid, addr, data,
+                        self.pci, p::KIND_PBDMA, unit as u32, errors0, intr1, chid, addr, data,
                     );
                 }
             }
