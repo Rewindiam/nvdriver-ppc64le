@@ -10,8 +10,9 @@
 //! addresses, the two board inputs and the 400 mA offset; `pmu_i2c::p100_read_board_power` reads
 //! the IDs and four registers and computes NVIDIA channel 0.
 //!
-//! Opt-in (`gp100_pmu_i2c=1`, default 0): whether the GP100 580 PMU firmware implements unit 0x01
-//! has not been confirmed on hardware yet. A timeout, firmware bus error or failed transport stops
+//! Opt-in (`gp100_pmu_i2c=1`, default 0): confirmed on our Tesla P100-PCIE-16GB (VBIOS
+//! 86.00.41.00.06) - the GP100 580 PMU RTOS implements unit 0x01 (idle board power 55.6-57.0 W,
+//! load 101-158 W, hwmon matches). A timeout, firmware bus error or failed transport stops
 //! polling at once (`P100PowerPoller`), so an unsupported unit never keeps slow requests in the
 //! once-a-second wake; the plan itself is not touched. Nothing here writes to the GPU bus: the
 //! only I2C operations are read-register RX requests.
