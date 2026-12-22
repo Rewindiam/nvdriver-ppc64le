@@ -12584,6 +12584,14 @@ fn gp100_fb_aggregate_counts_come_from_inforom_ecc_v41() {
         }
         assert!(block[p * 0x60..(p + 1) * 0x60].iter().all(|&b| b == 0));
     }
+    // An ECC v4.1 object the parser rejected (erased-flash sentinel) leaves the validity flag
+    // clear; the block must stay all zero even if stale entries remain in the struct.
+    let mut rejected = Gp100InfoRom::EMPTY;
+    rejected.ecc_v41[10] = [0xffff_ffff, 0xff, 0xffff_ffff, 0xff, 0, 0, 33, 102];
+    p100.facts().gp100_inforom = Some(Box::leak(Box::new(rejected)));
+    let mut zero = std::vec![0xa5u8; 2112];
+    assert_eq!(p100.control_on(fb, 0xc0e1_0105, &mut zero), 0);
+    assert!(zero.iter().all(|&b| b == 0));
 }
 
 /// `0x20803002` on a Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers with no

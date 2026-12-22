@@ -1123,6 +1123,10 @@ pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
 /// Each `[u32; 8]` partition holds `[ltc0_sbe, ltc0_dbe, ltc1_sbe, ltc1_dbe, fb0_sbe, fb0_dbe,
 /// fb1_sbe, fb1_dbe]`. Set `verify_checksum = false` when decoding an object already verified
 /// at the JFFS block level (GP100 block-FS does not maintain the inner object checksum byte).
+///
+/// An erased-flash sentinel in any of the 64 entries (`sbe == 0xffff_ffff`, `dbe == 0xff`)
+/// rejects the whole object and clears `out`: card 02:00.0 holds such an `ECC` v4.1 object
+/// while its ECC is off, and `0xc0e10105` must not publish it as counts.
 #[inline(never)]
 pub fn parse_inforom_ecc_v41_into_with_checksum(
     raw: &[u8],
@@ -1172,6 +1176,28 @@ pub fn parse_inforom_ecc_v41_into_with_checksum(
             raw[b + 18],
         ]));
         out[p][7] = core::hint::black_box(u32::from(raw[b + 19]));
+        p += 1;
+    }
+    let mut p = 0usize;
+    while p < 16 {
+        let mut k = 0usize;
+        while k < 8 {
+            let v = core::hint::black_box(out[p][k]);
+            let bad = if k & 1 == 0 { v == u32::MAX } else { v == 0xff };
+            if bad {
+                let mut q = 0usize;
+                while q < 16 {
+                    let mut j = 0usize;
+                    while j < 8 {
+                        out[q][j] = core::hint::black_box(0);
+                        j += 1;
+                    }
+                    q += 1;
+                }
+                return false;
+            }
+            k += 1;
+        }
         p += 1;
     }
     true
@@ -1866,6 +1892,21 @@ mod tests {
         assert!(parse_inforom_ecc_v41_into_with_checksum(
             &ecc, false, &mut parts
         ));
+
+        // Erased-flash fields (0xffffffff sbe / 0xff dbe) reject the whole object and clear
+        // the output (card 02:00.0 has such an object with ECC off).
+        for j in 0..4usize {
+            let mut erased = std::vec![0u8; 4032];
+            let p2 = 0x10 + 2 * 20;
+            erased[p2 + j * 5..p2 + j * 5 + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            erased[p2 + j * 5 + 4] = 0xff;
+            finalize_inforom(&mut erased, b"ECC", 4, 1);
+            let mut got = [[9u32; 8]; 16];
+            assert!(!parse_inforom_ecc_v41_into_with_checksum(
+                &erased, true, &mut got
+            ));
+            assert_eq!(got, [[0u32; 8]; 16]);
+        }
     }
 
     #[test]

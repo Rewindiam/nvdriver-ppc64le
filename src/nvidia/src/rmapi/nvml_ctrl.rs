@@ -1793,9 +1793,11 @@ pub fn fb_ecc_get_errors_with_dram(
 /// - 0xc0e10105 (2112 bytes, aggregate FB): on card 03:00.0 stock shows aggregate Device
 ///   Memory Single Bit 33 / Double Bit 102, which is exactly the InfoROM `ECC` v4.1 object of
 ///   that card (partition 10: fb1_sbe = 33, fb1_dbe = 102); card 02:00.0 holds a zeroed
-///   `ECC` v4.1 object and its ECC is disabled, so stock shows N/A there. This driver writes
-///   the 16 x 96-byte partition records from the decoded `ECC` v4.1 object when one was read
-///   (`inforom.ecc_v41_valid`), and keeps the recorded zeros otherwise.
+///   `ECC` v4.1 object and its ECC is disabled, so stock shows N/A there; the parser rejects
+///   an erased-flash sentinel (`sbe 0xffff_ffff`, `dbe 0xff`, seen in its LTC fields) and
+///   clears the output. This driver writes the 16 x 96-byte partition records from the
+///   decoded `ECC` v4.1 object when one was read intact (`inforom.ecc_v41_valid`), and keeps
+///   the recorded zeros otherwise (no InfoROM, or an object rejected as erased/invalid).
 ///
 /// NVML parses these headers and shows 0 instead of N/A. Volatile blocks stay zero: stock
 /// showed zeros on both cards and GP100's live FBPA counter registers are not verified.
