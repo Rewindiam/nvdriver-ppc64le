@@ -752,6 +752,37 @@ static int rmapi_pat_pool_check(u32 gpu_id)
  return e;
 }
 /* Writing 1 closes the entry gate and 0 opens it, so the user test sees what its calls do meanwhile. */
+/* pci_driver.c is not linked into the EDU guest module; the /proc suspend node is host-only. */
+int nv_rs_system_pm_suspend(u32 action, u32 depth)
+{
+ (void)action; (void)depth;
+ return -EOPNOTSUPP;
+}
+int nv_rs_system_pm_resume(void)
+{
+ return 0;
+}
+
+/* Host-only adapters absent from the EDU guest module: keep the guest module linkable. */
+int nv_rs_rmapi_set_p2p_iommu(void *node, u32 mode)
+{
+ (void)node; (void)mode;
+ return 0;
+}
+int nv_rs_rmapi_set_p2p_iommu_ready(void *node, u32 gpu_id, bool ready)
+{
+ (void)node; (void)gpu_id; (void)ready;
+ return 0;
+}
+void nv_rs_ga10x_nvpcf_event(void)
+{
+}
+bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci)
+{
+ (void)pci;
+ return false;
+}
+
 static int entry_gate_set(const char *value,const struct kernel_param *kp)
 {
  bool closed;int e=kstrtobool(value,&closed);
