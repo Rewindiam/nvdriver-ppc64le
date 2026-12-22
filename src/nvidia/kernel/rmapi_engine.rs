@@ -67,6 +67,7 @@ unsafe extern "C" {
     fn nv_rs_v100_internal_vram_mb() -> u32;
     fn nv_rs_gv100_irq_diag_log(gpu_id: u32, kind: u32, a: u32, b: u32, c: u32, d: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_os_cpu_clock(which: u32) -> u64;
     fn nv_rs_pascal_tlb_ack() -> u32;
     fn nv_rs_gp100_cilp() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -11411,6 +11412,62 @@ impl Engine for LiveEngine {
         [self.rd32(TIMER_HI_REG), self.rd32(TIMER_LO_REG)]
     }
 
+    fn time_correlation(&mut self, gpu: u32, source: u8) -> Option<(u64, u64)> {
+        #[cfg(test)]
+        {
+            let _ = (gpu, source);
+            None
+        }
+        #[cfg(not(test))]
+        {
+            if !self.present(gpu) || self.pci.is_null() {
+                return None;
+            }
+            let clock = match source {
+                1 => 1u32,
+                2 => 2,
+                3 => 3,
+                _ => return None,
+            };
+            if clock == 3 {
+                let mut best = u64::MAX;
+                let (mut cpu, mut gpu_ns) = (0u64, 0u64);
+                for _ in 0..3 {
+                    let Ok(hi) = self.pci_read32_checked(TIMER_HI_REG) else {
+                        return None;
+                    };
+                    let a = unsafe { nv_rs_os_cpu_clock(3) };
+                    let Ok(lo) = self.pci_read32_checked(TIMER_LO_REG) else {
+                        return None;
+                    };
+                    let b = unsafe { nv_rs_os_cpu_clock(3) };
+                    let Ok(hi2) = self.pci_read32_checked(TIMER_HI_REG) else {
+                        return None;
+                    };
+                    if hi2 != hi || b < a {
+                        continue;
+                    }
+                    if b - a < best {
+                        best = b - a;
+                        cpu = a + (b - a) / 2;
+                        gpu_ns = u64::from(hi) << 32 | u64::from(lo);
+                    }
+                }
+                if best == u64::MAX {
+                    cpu = unsafe { nv_rs_os_cpu_clock(3) };
+                    let hi = self.pci_read32_checked(TIMER_HI_REG).ok()?;
+                    let lo = self.pci_read32_checked(TIMER_LO_REG).ok()?;
+                    gpu_ns = u64::from(hi) << 32 | u64::from(lo);
+                }
+                return Some((cpu, gpu_ns));
+            }
+            let cpu = unsafe { nv_rs_os_cpu_clock(clock) };
+            let hi = self.pci_read32_checked(TIMER_HI_REG).ok()?;
+            let lo = self.pci_read32_checked(TIMER_LO_REG).ok()?;
+            Some((cpu, u64::from(hi) << 32 | u64::from(lo)))
+        }
+    }
+
     fn dummy_page(&mut self, _gpu: u32) -> Option<u64> {
         (self.dummy_page != 0).then_some(self.dummy_page)
     }
@@ -14500,6 +14557,10 @@ impl Engine for LiveEnginePool {
             Some(e) => e.timestamp(gpu),
             None => [0, 0],
         }
+    }
+
+    fn time_correlation(&mut self, gpu: u32, source: u8) -> Option<(u64, u64)> {
+        self.by_gpu_mut(gpu)?.time_correlation(gpu, source)
     }
 
     fn dummy_page(&mut self, gpu: u32) -> Option<u64> {
