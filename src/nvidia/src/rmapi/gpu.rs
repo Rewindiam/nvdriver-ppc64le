@@ -14261,7 +14261,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ
                         }
                         0x0000_0000 => match idx {
-                            1 | 2 | 3 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
+                            1..=3 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
                             _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
                         },
                         _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,

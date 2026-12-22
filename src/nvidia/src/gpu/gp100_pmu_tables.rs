@@ -578,7 +578,7 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     // The presence mask follows the source entry indices, not the count of valid entries
     // (a sparse table with absent slots in the middle keeps its bits at those slots).
     let mut k = 0;
-    while k < (n + 7) / 8 {
+    while k < n.div_ceil(8) {
         o.u8(8 + k, mask[k])?;
         k += 1;
     }
