@@ -770,15 +770,27 @@ pub(crate) unsafe fn kick_parked() {
 
 /// The deferred retry (`ga10x_events::retry`, under the RM API node's lock): slots the IRQ thread
 /// could not post are posted now.
+/// Snapshots a pending word for deferred posting: the GPU is read before the swap so a
+/// concurrent `stop` that clears `on` and releases the slot cannot pair its stale word with
+/// GPU 0, and the word is returned only while the events are still on after the swap.
+pub(crate) fn take_pending(
+    gpu: &AtomicU32,
+    on: &AtomicBool,
+    pending: &AtomicU32,
+) -> Option<(u32, u32)> {
+    let gpu = gpu.load(Ordering::Acquire);
+    let p = pending.swap(0, Ordering::AcqRel);
+    (p != 0 && on.load(Ordering::Acquire)).then_some((gpu, p))
+}
+
 pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
     for cell in GP100.0.iter() {
         let e = unsafe { &*cell.get() };
-        if e.pci().is_null() || !e.on.load(Ordering::Acquire) {
+        if e.pci().is_null() {
             continue;
         }
-        let p = e.pending.swap(0, Ordering::AcqRel);
-        if p != 0 {
-            post_now(e.gpu.load(Ordering::Acquire), p);
+        if let Some((gpu, p)) = take_pending(&e.gpu, &e.on, &e.pending) {
+            post_now(gpu, p);
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
     }

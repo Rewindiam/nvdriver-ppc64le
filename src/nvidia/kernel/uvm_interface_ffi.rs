@@ -939,9 +939,10 @@ unsafe fn register_live_gpu_inner(
             desc.dma_addressable_limit = limit;
         }
         let iface = iface_mut();
-        // The UVM registry has 16 fixed slots and frees none: a rejected new UUID must
-        // fail registration so the caller takes its rollback path instead of leaving UVM
-        // unable to find the GPU. An update to an existing UUID still succeeds here.
+        // The UVM registry has 16 slots, freed when a released GPU has no UVM references
+        // (`release_live_gpu`); a rejected new UUID must fail registration so the caller
+        // takes its rollback path instead of leaving UVM unable to find the GPU. An update
+        // to an existing UUID still succeeds here.
         if iface.add_probed_gpu(desc).is_err() {
             if bar0_vaddr != 0 {
                 let _ = crate::rmapi_engine::register_live_gpu_bar0(gpu_id, 0);
@@ -1093,6 +1094,29 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unregister_gpu(uuid: *const [u8; 16]) {
         }
         let _guard = LockGuard::acquire();
         iface_mut().unregister_gpu(&*uuid);
+    }
+}
+
+/// Releases a deactivated/removed GPU's probed entry so its slot can be reused. With live
+/// UVM references the slot stays until the last `unregister_gpu`.
+///
+/// # Safety
+/// Caller holds no UVM interface lock.
+pub(crate) unsafe fn release_live_gpu(uuid: &[u8; 16]) {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().release_probed_gpu(uuid);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_release_gpu(uuid: *const [u8; 16]) {
+    unsafe {
+        if uuid.is_null() {
+            return;
+        }
+        release_live_gpu(&*uuid);
     }
 }
 
@@ -5192,6 +5216,19 @@ mod register_live_gpu_tests {
             let (session, _) = test_iface_registry().session_create().unwrap();
             assert!(test_iface_registry().device_create(session, &[0; 16]).is_ok());
             assert!(test_iface_registry().device_create(session, &[0xaa; 16]).is_err());
+            // Releasing one probed GPU frees its slot for the 17th UUID.
+            test_iface_registry().release_probed_gpu(&[0; 16]);
+            assert!(register_live_gv100(
+                0x2000,
+                [0xaa; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                0,
+                0,
+                0,
+                (0, 0)
+            ));
             *test_iface_registry() = new_iface_registry();
         }
     }
