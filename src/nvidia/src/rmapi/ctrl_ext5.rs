@@ -675,8 +675,13 @@ fn gpu_016c(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x00801707` (`_nv022185rm`): `u32@0 == 0` -> `INVALID_ADDRESS`, `0xffffffff` -> `INVALID_ARGUMENT`,
-/// else `NOT_SUPPORTED`.
+/// `0x00801707` (`_nv022185rm` -> `_nv022186rm`): `u32@0 == 0` -> `INVALID_ADDRESS`,
+/// `0xffffffff` -> `INVALID_ARGUMENT`. Otherwise the stock 580 handler clears `u32@4`/`u32@8`
+/// and returns `OK` (it fills them with maxima over the GPU engines; with no legacy engine
+/// children they stay 0). libnvidia-eglcore sends `u32@0 = 8` while setting up the GR engine;
+/// the earlier GV100-REA `NOT_SUPPORTED` left `ctx->0x564` without bit `0x02000000` (no object
+/// from `a75a90`), so `glBufferData` returned GL_OUT_OF_MEMORY (0x505) and `glDrawArrays`
+/// crashed on a NULL vertex base.
 #[inline(never)]
 fn dev_fifo_1707(params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
@@ -685,7 +690,11 @@ fn dev_fifo_1707(params: &mut [u8]) -> NvStatus {
     match get_u32(params, 0) {
         0 => status::INVALID_ADDRESS,
         0xffff_ffff => status::INVALID_ARGUMENT,
-        _ => status::NOT_SUPPORTED,
+        _ => {
+            put_u32(params, 4, 0);
+            put_u32(params, 8, 0);
+            status::OK
+        }
     }
 }
 
