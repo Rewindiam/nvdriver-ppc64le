@@ -12937,10 +12937,23 @@ pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -
         if end > g.mem.bar1_mapped {
             return None;
         }
-        return Some(g.mem.bar1_phys + vram_off);
+        let base = if crate::rmapi_node::p2p_iommu_enabled() {
+            unsafe { crate::rmapi_node::p2p_bus_bar(owner, local, 1)? }
+        } else {
+            g.mem.bar1_phys
+        };
+        return Some(base + vram_off);
     }
     if end > crate::rmapi_node::bar1_identity_bytes(owner) {
         return None;
+    }
+    if crate::rmapi_node::p2p_iommu_enabled() {
+        let id_base = crate::rmapi_node::bar1_identity_base(owner);
+        if id_base == 0 {
+            return None;
+        }
+        return unsafe { crate::rmapi_node::p2p_bus_bar(owner, local, 1) }
+            .map(|b| b + id_base + vram_off);
     }
     unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }.map(|b| b + vram_off)
 }
