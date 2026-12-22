@@ -2242,6 +2242,9 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     int rc;
     if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
+    smp_rmb();
+    if (READ_ONCE(owner->runtime_refuse_requests))
+        return -EOPNOTSUPP;
     if (!mutex_trylock(&owner->runtime_gr_reset_lock))
         return -EBUSY;
     /* Reserve state 3 (preparing) under runtime_gr_reset_spin so the worker
