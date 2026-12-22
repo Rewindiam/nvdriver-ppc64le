@@ -1,5 +1,6 @@
 //! Tesla P100 (GP100) engine interrupts for the Pascal runtime: the engines' non-stall interrupts
-//! as RM events, and an optional prompt service of the PGRAPH stall interrupt. Pure decision logic
+//! as RM events, and an optional prompt service of the PMC stall bank (PGRAPH and PFIFO). Pure
+//! decision logic
 //! over [`Bar0`]; the kernel (`kernel/gp100_events.rs`) owns the MSI vector, the RM event posting,
 //! the locks and the notes.
 //!
@@ -53,6 +54,10 @@ pub const CE_INTR_STATUS: u32 = 0x10_4410;
 pub const CE_STRIDE: u32 = 0x80;
 /// The non-stall bit of the GR and LCE status registers.
 pub const NONSTALL_BIT: u32 = 2;
+/// `NV_PMC_INTR(0)` PFIFO bit (`NV_PMC_INTR_0_PFIFO`), also bit 8 of the stall enable/status bank.
+/// It rolls up `NV_PFIFO_INTR_0`, including PBDMA `DEVICE` traps (`NV_PPBDMA_INTR_0_DEVICE`): a
+/// channel host-class method stalls the PBDMA until the host clears the `NV_PPBDMA_METHOD` slots.
+pub const PFIFO_STALL_BIT: u32 = 1 << 8;
 /// LCEs decoded from PTOP (GP100 has 6; the decoder is the GV100 one).
 pub const MAX_LCE: usize = 9;
 
@@ -77,8 +82,9 @@ pub const STALL_REARM_ROUNDS: u32 = 16;
 pub mod mode {
     /// The engines' non-stall interrupts become RM events.
     pub const NONSTALL: u32 = 1;
-    /// The PGRAPH stall interrupt is serviced from the IRQ thread instead of only at libcuda's
-    /// `MC_SERVICE_INTERRUPTS`.
+    /// The PMC stall bank bits of PGRAPH and PFIFO are serviced from the IRQ thread instead of
+    /// only at libcuda's `MC_SERVICE_INTERRUPTS`. PFIFO's bit is required for the PBDMA device
+    /// methods a channel's host-class pushbuffer issues (they stall the channel until serviced).
     pub const GR_STALL: u32 = 2;
 }
 
@@ -101,7 +107,7 @@ pub mod note {
     pub const START: u32 = 0x4c47_03e0;
     /// PMC non-stall bits enabled (GR and the exposed LCEs).
     pub const NONSTALL_MASK: u32 = 0x4c47_03e1;
-    /// PMC stall bit serviced from the IRQ thread (0 = off).
+    /// PMC stall bits serviced from the IRQ thread (0 = off; PGRAPH and PFIFO).
     pub const STALL_MASK: u32 = 0x4c47_03e2;
     /// `NV_PMC_INTR_EN(0)` and `(1)` before we enable anything (expected 0 and 0).
     pub const EN_STALL_BEFORE: u32 = 0x4c47_03e3;
@@ -240,6 +246,14 @@ impl Routing {
         } else {
             0
         }
+    }
+
+    /// The PMC stall bits to service from the IRQ thread: the GR bit decoded from PTOP and the
+    /// fixed PFIFO bit (`NV_PMC_INTR_0_PFIFO`). PFIFO reports PBDMA device-method traps
+    /// (`NV_PPBDMA_INTR_0_DEVICE`), which stall a GL channel until the host clears the
+    /// `NV_PPBDMA_METHOD` slots.
+    pub fn stall_mask(&self) -> u32 {
+        self.gr_stall_mask() | PFIFO_STALL_BIT
     }
 }
 
