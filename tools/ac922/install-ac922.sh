@@ -39,7 +39,8 @@ CACHE=${NV_RS_CACHE:-$HOME/.cache/nvdriver}
 PAGE_SIZE=$(getconf PAGESIZE 2>/dev/null || echo 65536)
 if [ "$PAGE_SIZE" != "4096" ]; then
   die "kernel page size is $PAGE_SIZE, but nvidia_rs currently requires 4 KiB pages (CONFIG_PPC_4K_PAGES=y).
-       Build/boot a 4 KiB ppc64le kernel first (the stock Ubuntu 22.04 ppc64el kernel uses 64 KiB pages)."
+       Build and boot the 4 KiB kernel first: sudo ./tools/ac922/build-4k-kernel.sh
+       (the stock Ubuntu 22.04 ppc64el kernel uses 64 KiB pages)."
 fi
 KREL=$(uname -r)
 KDIR=/lib/modules/$KREL/build
