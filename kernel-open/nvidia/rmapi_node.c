@@ -8685,6 +8685,7 @@ retry_lookup:
         INIT_LIST_HEAD(&dm->pending_unmap_node);
         dm->dev = dev;
         dm->dir = nv_rs_rmapi_alloc_dma_dir(alloc);
+        dm->alloc = alloc;
         dm->alloc_token = alloc->token;
         dm->gpu_id = gpu_id;
         dm->user_pinned = user_pinned;
@@ -9216,6 +9217,7 @@ retry_lookup:
         INIT_LIST_HEAD(&dm->pending_unmap_node);
         dm->dev = dev;
         dm->dir = nv_rs_rmapi_alloc_dma_dir(alloc);
+        dm->alloc = alloc;
         dm->alloc_token = alloc->token;
         dm->gpu_id = gpu_id;
         dm->user_pinned = user_pinned;
