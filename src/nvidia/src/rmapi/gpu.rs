@@ -12150,6 +12150,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COMPUTE_PASCAL_A
             | channel::CLASS_COMPUTE_PASCAL_B
             | channel::CLASS_3D_VOLTA
+            | channel::CLASS_3D_GP100
             | channel::CLASS_TWOD
             | channel::CLASS_I2M
             | channel::CLASS_COPY

@@ -55,6 +55,11 @@ pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
+/// GP100 (Pascal) 3D graphics class: listed by the GP100 stock class database with the GR
+/// engine descriptor (`0xd334df00`, same as `0x902d`/`0xc0c0`/`0xa140`). Handled like the
+/// other GR engines below; libnvidia-eglcore allocates it under the GR channel on the draw
+/// path, and its absence made RM_ALLOC return 0x56 before glDrawArrays crashed.
+pub const CLASS_3D_GP100: u32 = 0xc097;
 /// Inline-to-memory (I2M): a GR subchannel on Turing+ and listed by the GP100 stock class
 /// database with the GR engine descriptor (`0xd334df00`, same as `0x902d`/`0xc0c0`).
 pub const CLASS_I2M: u32 = 0xa140;
@@ -97,7 +102,11 @@ pub const fn is_compute_mmio_class(class: u32) -> bool {
 
 #[inline]
 pub const fn is_gr_class(class: u32) -> bool {
-    is_compute_class(class) || class == CLASS_3D_VOLTA || class == CLASS_TWOD || class == CLASS_I2M
+    is_compute_class(class)
+        || class == CLASS_3D_VOLTA
+        || class == CLASS_3D_GP100
+        || class == CLASS_TWOD
+        || class == CLASS_I2M
 }
 
 #[inline]
