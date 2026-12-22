@@ -284,14 +284,15 @@ pub fn read_prom_bytes<R: RegisterIo>(regs: &mut R, prom_offset: usize, out: &mu
 }
 
 /// Reusable caller-owned scratch storage for `scan_inforom_from_prom_with_scratch`.
-/// Keeping the 256-byte directory buffer, 1536-byte object buffer (large enough for
-/// 1040B `PBL` v2.00 and 1292B `PBL` v3.00 objects), decoded `PBL` page lists, and
+/// Keeping the 256-byte directory buffer, 4096-byte object buffer (large enough for the
+/// 4032-byte `ECC` v4.1 object and the 1040B `PBL` v2.00 / 1292B `PBL` v3.00 objects),
+/// decoded `PBL` page lists, and
 /// `LiveInfoRom` output in static/heap scratch eliminates kernel stack usage and
 /// avoids compiler `memset` calls on large stack arrays (#1683).
 pub struct InfoRomScanScratch {
     pub info: LiveInfoRom,
     pub dir_buf: [u8; 256],
-    pub obj_buf: [u8; 1536],
+    pub obj_buf: [u8; 4096],
     pub pbl_ecc_on_pages: [u32; INFOROM_PBL_MAX_ENTRIES],
     pub pbl_ecc_off_pages: [u32; INFOROM_PBL_MAX_ENTRIES],
     pub pbl_sources: [u8; INFOROM_PBL_MAX_ENTRIES],
@@ -303,7 +304,7 @@ impl InfoRomScanScratch {
         Self {
             info: LiveInfoRom::empty(),
             dir_buf: [0u8; 256],
-            obj_buf: [0u8; 1536],
+            obj_buf: [0u8; 4096],
             pbl_ecc_on_pages: [0u32; INFOROM_PBL_MAX_ENTRIES],
             pbl_ecc_off_pages: [0u32; INFOROM_PBL_MAX_ENTRIES],
             pbl_sources: [0u8; INFOROM_PBL_MAX_ENTRIES],

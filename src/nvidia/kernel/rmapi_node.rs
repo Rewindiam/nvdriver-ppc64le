@@ -3110,6 +3110,29 @@ unsafe fn populate_live_inforom(
     props.populate_inforom_from_prom(&mut regs, scratch);
 }
 
+/// Reads and decodes the InfoROM `ECC` v4.1 object of a GP100 block file system into `ir`
+/// (the aggregate FB counters behind NVML's `0xc0e10105`). Runs under the RM API lock and
+/// uses the shared scan scratch buffer; reads only the PROM window through `rd32`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn refresh_gp100_inforom_ecc(
+    rd32: impl FnMut(u64) -> u32,
+    ir: &mut nv_rs_core::gpu::gp100_inforom::Gp100InfoRom,
+) {
+    ir.ecc_v41_valid = false;
+    let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
+    if let Some(len) =
+        nv_rs_core::gpu::gp100_inforom::read_object_into(rd32, b"ECC", &mut scratch.obj_buf)
+    {
+        ir.ecc_v41_valid =
+            nv_rs_core::gpu::vbios_devinit::parse_inforom_ecc_v41_into_with_checksum(
+                &scratch.obj_buf[..len],
+                false,
+                &mut ir.ecc_v41,
+            );
+    }
+}
+
 /// Applies any InfoROM `PBL` retired physical VRAM pages captured by the most recent
 /// `populate_live_inforom` scan (or GP100 block-FS fallback when `rd` is supplied) to
 /// `node.classes.memory` for `gpu_id` (#1683). Returns `-ENOMEM` (`-12`) if the
@@ -3132,7 +3155,7 @@ unsafe fn apply_live_inforom_retired_pages(
             regs.read32(addr as u32).unwrap_or(u32::MAX)
         };
         if let Some(len) =
-            nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
+            nv_rs_core::gpu::gp100_inforom::read_object_into(rd32, b"PBL", &mut scratch.obj_buf)
         {
             if let Ok((_, n)) =
                 nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
@@ -4328,8 +4351,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
                     // A failed PCI read gives a priv error word, which stops the reader,
                     // instead of the zero `rd` would give.
-                    let inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
-                    if nv_rs_core::gpu::gp100_inforom::read_into(inforom_rd, ir) {
+                    let mut inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
+                    if nv_rs_core::gpu::gp100_inforom::read_into(&mut inforom_rd, ir) {
+                        refresh_gp100_inforom_ecc(&mut inforom_rd, ir);
                         facts.gp100_inforom = Some(&*ir);
                     }
                 }
@@ -4342,6 +4366,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     Some(slot) => {
                         let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
                         if nv_rs_core::gpu::gp100_inforom::read_into(&rd, ir) {
+                            refresh_gp100_inforom_ecc(&rd, ir);
                             facts.gp100_inforom = Some(&*ir);
                         }
                         let objects = u32::from(ir.version_count)
