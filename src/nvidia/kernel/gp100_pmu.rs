@@ -30,7 +30,7 @@
 //! back when it is lifted (`Rtos::follow_limit`).
 //!
 //! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03de and
-//! 0x4c47_0450..0x4c47_045d (`note`).
+//! 0x4c47_0450..0x4c47_045e (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
@@ -481,8 +481,9 @@ pub(crate) mod note {
     /// A move refused by the hard limits (`gp100_ladder::Refused::code`), then the rung.
     pub const RUNG_REFUSED: u32 = 0x4c47_03c7;
     /// After the climb: the rung asked for (the plan: its highest stage), the highest rung
-    /// reached (u32::MAX: none), the rung the card is at now, requests sent, 1 if it reached the
-    /// rung asked for (the plan: 1 if a stage is held, `PLAN_STAGE` says which).
+    /// reached (u32::MAX: none; a stage held low was not reached: the value stays rung 0), the
+    /// rung the card is at now, requests sent, 1 if it reached the rung asked for (the plan: 1
+    /// if a stage is held, `PLAN_STAGE` says which).
     pub const LADDER_SUMMARY: u32 = 0x4c47_03c8;
     /// The hold starts: the rung, the hold limit (s).
     pub const HOLD: u32 = 0x4c47_03c9;
@@ -501,8 +502,9 @@ pub(crate) mod note {
     /// Stage 3.8, after the plan's climb (before `LADDER_SUMMARY`): the stage held (0 none: the
     /// failure path follows; 1 stage 1; 2 stage 2), the rung the card is at (u32::MAX: none),
     /// why stage 2 was left (`gp100_ladder::Left`: 0 not left or not tried, 1 did not arrive,
-    /// 2 rails or the voltage request not as expected, 3 refused unsent), then 1 if the move
-    /// back to stage 1 arrived with its rails.
+    /// 2 rails or the voltage request not as expected, 3 refused unsent, 5 not tried: stage 1
+    /// is held low, after `STAGE_HELD_LOW`), then 1 if the move back to stage 1 arrived with
+    /// its rails.
     pub const PLAN_STAGE: u32 = 0x4c47_03cc;
     /// Hold sampling (`gp100_pmu_sample`), at the end of every hold before the way down (and at
     /// a guard trip), 24 values: the parameter, samples started, samples failed, 1 if sampling
@@ -519,9 +521,10 @@ pub(crate) mod note {
     pub const SAMPLE_LOW: u32 = 0x4c47_03ce;
     /// Controllers-on test mode (`gp100_pmu_ctrl`), right after `HOLD` when asked for, 6
     /// values: the parameter, 0 when the controllers were switched on (otherwise a
-    /// `gp100_ladder::CtrlRefused` code, and nothing is sent), the status of stock's #134 (a2
-    /// x4) and #136 (a2 x0) (u32::MAX: not sent), the guard window's PWM duty cap and GPIO-VID
-    /// code floor. When #134 or #136 failed, `CTRL_OFF` follows (switched off again at once).
+    /// `gp100_ladder::CtrlRefused` code, and nothing is sent; 5: the stage is held low,
+    /// `STAGE_HELD_LOW`), the status of stock's #134 (a2 x4) and #136 (a2 x0) (u32::MAX: not
+    /// sent), the guard window's PWM duty cap and GPIO-VID code floor. When #134 or #136
+    /// failed, `CTRL_OFF` follows (switched off again at once).
     pub const CTRL_ON: u32 = 0x4c47_03cf;
     /// The controllers switched off (before the way down, or at once after a failed start), 8
     /// values: the status of stock's #128 (a0 x4) and #166 (a0 x0) (u32::MAX: not sent), 1 if
@@ -638,7 +641,7 @@ pub(crate) mod note {
     /// back next (`POINT_RAILS`, read only: firmware rail 0 and 1, host VID and PWM, then the
     /// two values expected, which are the move's targets when the voltage went first and the
     /// origin rung's when the clocks went first), 0 when not (a sample request was refused or
-    /// the transport failed). `RUNG_HELD_LOW` may follow.
+    /// the transport failed). `RUNG_HELD_LOW` or `STAGE_HELD_LOW` may follow.
     pub const MOVE_MISSED: u32 = 0x4c47_045b;
     /// Hold sampling (`gp100_pmu_sample`), at every change of a sample into or out of more
     /// than 0.2 % under the held clock (`HoldSamples::low_edge`; the first `MAX_LOW_EDGES` =
@@ -657,6 +660,18 @@ pub(crate) mod note {
     /// no thermal ceiling). For 1 the move down follows at the next hold tick that gets the
     /// node lock (`LIMIT_MOVE`, `LIMIT_DONE`), for 2 the move back up.
     pub const THERMAL: u32 = 0x4c47_045d;
+    /// The plan's move up to stage 1 taken as held although its clock stayed at the clock of
+    /// the rung below (`gp100_held_low::Stage`: that rung is the stage's twin, every request
+    /// and sample answered 0, the watch ran its full time and its last samples, at least
+    /// `MIN_SAMPLES`, are steady within 0.2 % of the twin's clock), right after `RUNG_WATCH`,
+    /// `MOVE_MISSED` and the `POINT_RAILS` that read both rails at the stage's targets, 7
+    /// values: the stage (1), its rung, its GPC clock (kHz), the lowest and highest sample of
+    /// that last run (kHz), the GPU temperature (°C as in `MOVE_MISSED`; u32::MAX: no
+    /// reading), the samples in the run. `PLAN_STAGE` follows with stage 1 held and 5 as why
+    /// stage 2 was left (not tried), `LADDER_SUMMARY` with 1 (a stage is held) and rung 0 as
+    /// the highest rung reached, then `HOLD`. A kernel warning says the same
+    /// (`nv_rs_gp100_limit_log` 11). Seen on a card that is warm at the first climb.
+    pub const STAGE_HELD_LOW: u32 = 0x4c47_045e;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -1482,6 +1497,7 @@ impl RtosStorage {
             (&raw mut (*rtos).pending.rung).write(0);
             (&raw mut (*rtos).pending.watch).write(move_watch::Watch::new(0, 0));
             (&raw mut (*rtos).pending.low).write(held_low::Low::NONE);
+            (&raw mut (*rtos).pending.stage).write(held_low::Stage::NONE);
             (&raw mut (*rtos).watch_buffer).write(core::ptr::null_mut());
             (&raw mut (*rtos).watch_leg).write(LimitLeg {
                 leg: Leg::Limit,
@@ -3305,7 +3321,8 @@ impl Rtos {
     /// Stage 3.7 (`gp100_pmu_perf`): the card's built-in plan instead (`gp100_ladder::plan`):
     /// rung 0, then its top rung in one move (`check_jump`; voltage first), held until teardown
     /// (or `gp100_pmu_hold_s` with `gp100_pmu_perf=2`), and back to rung 0 in one move (clocks
-    /// first). A top that does not arrive goes back to rung 0 in one move at once.
+    /// first). A top that does not arrive goes back to rung 0 in one move at once, unless it is
+    /// held low (`plan_climb`).
     #[inline(never)]
     fn climb(
         &mut self,
@@ -3416,7 +3433,9 @@ impl Rtos {
             self.plan_rung = self.rung;
             note(pci, note::HOLD, self.rung);
             note(pci, note::HOLD, self.hold_limit_s);
-            self.ctrl_start(aperture, transport, buffer)?;
+            // Only a stage held low is held without having been reached (`plan_climb`): no
+            // controllers there, they would add voltage.
+            self.ctrl_start(aperture, transport, buffer, reached != from)?;
             // `gp100_pmgr`: the first board power reading now, not at the park loop's first
             // once-a-second wake, which comes after the first client was let in.
             self.pmgr_first_read(aperture, transport, buffer);
@@ -3486,9 +3505,10 @@ impl Rtos {
     /// The plan's climb (`gp100_pmu_perf`): rung 0, stage 1 in one move, and with a stage 2 one
     /// more move up to it. A stage 2 that does not arrive or does not read back its rails goes
     /// back to stage 1 in one move (clocks first, `AfterStage2`), which is held if it arrives;
-    /// a stage 2 refused unsent leaves the card at stage 1, which is held. `PLAN_STAGE` says
-    /// which. Returns (the rung the card is at, the highest rung reached, the point the card is
-    /// at, true when a stage is to be held).
+    /// a stage 2 refused unsent leaves the card at stage 1, which is held. A stage 1 held low
+    /// (`gp100_held_low::Stage`, a warm card) is held as it is and stage 2 is not tried.
+    /// `PLAN_STAGE` says which. Returns (the rung the card is at, the highest rung reached,
+    /// the point the card is at, true when a stage is to be held).
     #[inline(never)]
     fn plan_climb(
         &mut self,
@@ -3516,7 +3536,14 @@ impl Rtos {
                         self.pmgr_load(aperture, transport, buffer)?;
                     }
                 }
-                Moved::Sent(point, _) | Moved::HeldLow(point) => {
+                Moved::HeldLow(point) => {
+                    // Only the move to stage 1 ends so (`missed_move`, `STAGE_HELD_LOW`): the
+                    // card keeps stage 1's voltage and the clock it gives there. Stage 2 is not
+                    // tried, and `reached` stays rung 0: the stage's own clock did not arrive.
+                    self.note_stage(1, Some(to), Left::HeldLow, false);
+                    return Ok((Some(to), reached, point, true));
+                }
+                Moved::Sent(point, _) => {
                     self.note_stage(0, Some(to), Left::NotLeft, false);
                     return Ok((Some(to), reached, point, false));
                 }
@@ -3675,6 +3702,7 @@ impl Rtos {
         let limit = matches!(check, MoveCheck::Limit { .. });
         let up = from.is_some_and(|from| to > from);
         self.pending.low = held_low::Low::begin(limit, up, at, &target);
+        self.stage_begin(up && matches!(check, MoveCheck::Plan), to);
         Ok(match self.move_sample(aperture, transport, buffer, summary)? {
             Step::Wait => Begun::Watch,
             step => {
@@ -3703,7 +3731,19 @@ impl Rtos {
         }
         let khz = point::sample_khz(&buffer[..bytes], domain);
         self.pending.low.span.feed(khz);
+        self.pending.stage.feed(khz);
         Ok(self.pending.watch.feed(now_ms(), khz))
+    }
+
+    /// The held-low candidate of the move that begins (`gp100_held_low::Stage`): the plan's
+    /// move up to stage 1 when the rung below is its twin (`plan_up`: a move up checked as
+    /// `MoveCheck::Plan`), none for every other move.
+    #[inline(never)]
+    fn stage_begin(&mut self, plan_up: bool, to: usize) {
+        self.pending.stage = match &self.plan {
+            Some(plan) if plan_up => held_low::Stage::begin(plan, to),
+            _ => held_low::Stage::NONE,
+        };
     }
 
     /// The end of a move after its watch: `RUNG_ARRIVAL`; not arrived, nothing more is sent
@@ -3755,7 +3795,9 @@ impl Rtos {
     /// the voltage request stayed unsent), unless a sample request was refused or the
     /// transport failed. A limit move up between two rungs with the same rails whose samples
     /// pass `gp100_held_low::held_low` and whose four rail readings are the targets ends held
-    /// low (`RUNG_HELD_LOW`); everything else stays not arrived, as before.
+    /// low (`RUNG_HELD_LOW`); so does the plan's move up to stage 1 whose samples pass
+    /// `gp100_held_low::stage_held_low` with the four rail readings at the stage's targets
+    /// (`STAGE_HELD_LOW`); everything else stays not arrived, as before.
     #[inline(never)]
     fn missed_move(
         &mut self,
@@ -3781,7 +3823,13 @@ impl Rtos {
             self.pending.low.origin_rails
         };
         let rails = self.point_rails(aperture, transport, buffer, want, summary)?;
-        if !(rails && voltage_sent && self.pending.low.holds(target.clocks[0])) {
+        let at_targets = rails && voltage_sent;
+        let (stage, span) = (&self.pending.stage, &self.pending.low.span);
+        if stage.holds(target.clocks[0], span, at_targets) {
+            self.note_stage_low(temperature);
+            return Ok(Moved::HeldLow(target));
+        }
+        if !(at_targets && self.pending.low.holds(target.clocks[0])) {
             return Ok(Moved::Sent(target, Outcome::NotArrived));
         }
         let low = &self.pending.low;
@@ -3797,6 +3845,30 @@ impl Rtos {
             note(self.pci, note::RUNG_HELD_LOW, value);
         }
         Ok(Moved::HeldLow(target))
+    }
+
+    /// `STAGE_HELD_LOW` (see there) and its kernel warning (`nv_rs_gp100_limit_log` 11: the
+    /// stage's clock and the twin's in MHz as nvidia-smi shows them, the temperature), for the
+    /// move in `pending`.
+    #[inline(never)]
+    fn note_stage_low(&self, temperature: u32) {
+        let pci = self.pci;
+        let (clock, stage) = (self.pending.target.clocks[0], &self.pending.stage);
+        let values = [
+            1,
+            self.pending.rung as u32,
+            clock,
+            stage.run.min,
+            stage.run.max,
+            temperature,
+            stage.run.samples,
+        ];
+        for value in values {
+            note(pci, note::STAGE_HELD_LOW, value);
+        }
+        let mhz = |khz: u32| gp100_app_clock::shown_khz(khz) / 1000;
+        // SAFETY: `pci` is the device this `Rtos` was made for; the function only logs.
+        unsafe { nv_rs_gp100_limit_log(pci, 11, mhz(clock), mhz(stage.twin_clock), temperature) };
     }
 
     /// Rung by rung from `rung` (the card at `at`) down to rung 0, clocks first. A move that
@@ -4725,16 +4797,20 @@ impl Rtos {
     /// ctrl_allowed`, stock's #134 (a2 x4) then #136 (a2 x0), in stock's order. Either one not
     /// answering 0 switches them off again at once (`ctrl_stop`). Nothing else is sent; the
     /// firmware then steps the regulators by itself, one 6.25 mV step per 100 ms period while
-    /// the slowest GPC is below its clock, within its own limits and the guard's window.
+    /// the slowest GPC is below its clock, within its own limits and the guard's window. So
+    /// never on a stage held low (`stage_low`, `STAGE_HELD_LOW`): its GPC is below its clock,
+    /// and the stage is held at its own voltage.
     #[inline(never)]
     fn ctrl_start(
         &mut self,
         aperture: &mut Aperture<'_>,
         transport: &mut pmu_fbq::Transport,
         buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        stage_low: bool,
     ) -> Result<(), i32> {
         let allowed = ladder::ctrl_allowed(self.ctrl, self.plan.as_ref(), self.rung as usize);
         let allowed = match allowed {
+            Ok(true) if stage_low => Err(CtrlRefused::HeldLow),
             Ok(true) if !transport.is_ready() || transport.has_failed() => {
                 Err(CtrlRefused::Transport)
             }
@@ -5335,6 +5411,9 @@ struct Pending {
     watch: move_watch::Watch,
     /// The held-low candidate and every sample of the watch (`gp100_held_low`).
     low: held_low::Low,
+    /// The plan's move up to stage 1 as a held-low candidate (`gp100_held_low::Stage`;
+    /// `Stage::NONE` for every other move).
+    stage: held_low::Stage,
 }
 
 /// The first part of a move (`Rtos::move_begin`): over (refused, a request not answering 0,
@@ -5353,9 +5432,10 @@ enum Moved {
     Sent(point::Point, Outcome),
     /// Refused by the hard limits, or the sanity check did not answer 0: nothing set.
     NotSent,
-    /// A limit move up whose clock stayed steady just under the rung, every request answered
-    /// 0, both rails read back their targets: taken as arrived, held low (`gp100_held_low`).
-    /// Only a limit move (`MoveCheck::Limit`) ends so; every other caller treats it as `Sent`.
+    /// A move up whose clock stayed steady just under the rung, every request answered 0,
+    /// both rails read back their targets: taken as arrived, held low (`gp100_held_low`).
+    /// Only a limit move (`MoveCheck::Limit`) and the plan's move to stage 1 (`plan_climb`) end
+    /// so; every other caller treats it as `Sent`.
     HeldLow(point::Point),
 }
 
