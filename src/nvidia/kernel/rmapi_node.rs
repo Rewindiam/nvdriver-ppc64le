@@ -3711,14 +3711,11 @@ fn refresh_live_pcie_link_caps(
     facts.pcie_link_caps = (caps.gpu != 0 && caps.gpu_ctrl_status != 0).then_some(caps);
 }
 
-/// Refreshes live per-GPU temperature, NAFLL clocks, HBM2 MCLK, hardware GPU/memory
-/// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
-#[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
 /// hwmon only: reads the thermal sensor (`0x20400`, as [`update_live_telemetry`] does) and
 /// publishes the temperature without touching the node's facts, so the runtime park loop
 /// can call it on a tick where an ioctl holds the node mutex. An out-of-range or unreadable
 /// sensor publishes nothing, and hwmon then ages the last value out.
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn publish_temperature_only(pci: *mut core::ffi::c_void) {
     unsafe {
         unsafe extern "C" {
@@ -3839,6 +3836,10 @@ pub(crate) unsafe fn gp100_plan_state(
     }
 }
 
+/// Refreshes live per-GPU temperature, NAFLL clocks, HBM2 MCLK, hardware GPU/memory
+/// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 pub(crate) unsafe fn update_live_telemetry(
     pci: *mut core::ffi::c_void,
     mclk_khz: u32,
@@ -4503,21 +4504,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
             // activation of this record read, so it falls back to "896".
             facts.vbios_chip_sku =
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
-            if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
-                facts.gp100_inforom = None;
-                // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
-                // and is only written here.
-                if let Some(slot) = gp100_inforom_slot(gpu_id) {
-                    let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
-                    // A failed PCI read gives a priv error word, which stops the reader,
-                    // instead of the zero `rd` would give.
-                    let mut inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
-                    if nv_rs_core::gpu::gp100_inforom::read_into(&mut inforom_rd, ir) {
-                        refresh_gp100_inforom_ecc(&mut inforom_rd, ir);
-                        facts.gp100_inforom = Some(&*ir);
-                    }
-                }
-            }
             if facts.is_gp100() {
                 facts.gp100_inforom = None;
                 // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
@@ -4525,8 +4511,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 match gp100_inforom_slot(gpu_id) {
                     Some(slot) => {
                         let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
-                        if nv_rs_core::gpu::gp100_inforom::read_into(&rd, ir) {
-                            refresh_gp100_inforom_ecc(&mut rd, ir);
+                        // A failed PCI read gives a priv error word, which stops the reader,
+                        // instead of the zero `rd` would give. One scan keeps the values read
+                        // before a later failure.
+                        let mut inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
+                        if nv_rs_core::gpu::gp100_inforom::read_into(&mut inforom_rd, ir) {
+                            refresh_gp100_inforom_ecc(&mut inforom_rd, ir);
                             facts.gp100_inforom = Some(&*ir);
                         }
                         let objects = u32::from(ir.version_count)
@@ -4752,6 +4742,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             fn nv_rs_rm_api_unlock();
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
+        let mut released_uuid: Option<[u8; 16]> = None;
         if gpu_id != u32::MAX {
             nv_rs_rm_api_unlock();
             unsafe extern "C" {
@@ -4791,6 +4782,9 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                    if facts.uuid.iter().any(|&byte| byte != 0) {
+                        released_uuid = Some(facts.uuid);
+                    }
                     facts.gv100_gr_static_info_loaded = false;
                     facts.video = None;
                     // GP100: the clock plan's hold ends with the runtime; the vpstate controls
@@ -4811,6 +4805,9 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
+            if let Some(uuid) = released_uuid {
+                crate::uvm_interface_ffi::release_live_gpu(&uuid);
+            }
             if !retired {
                 return Err(-5);
             }
@@ -9855,6 +9852,7 @@ const NOTE_CLOSE_COUNT: u32 = 0x4c47_03fc;
 /// Classes of a slow close, id in bits 31:24 as in the matching `3fc` count.
 const NOTE_CLOSE_CLASS: u32 = 0x4c47_03fd;
 
+#[cfg(not(nv_rs_edu_guest))]
 fn close_note(code: u32, id: u32, value: u64) {
     let low = value.min(0x00ff_ffff) as u32;
     unsafe { nv_rs_rmapi_close_note(code, (id << 24) | low) };

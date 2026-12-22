@@ -2791,16 +2791,24 @@ fn serve_gp107_runtime(
         } else {
             None
         };
-        // `deactivate_runtime_checked` clears both under the node lock.
-        let stopped = park_legacy_runtime(pci, clock, hold, power.as_mut()).unwrap_or(true);
+        // `deactivate_runtime_checked` clears both under the node lock. A park error still
+        // tears the runtime down (the GPU is treated as stopped, as before), then is returned
+        // once the teardown succeeded; a teardown error is the more uncertain one.
+        let park = park_legacy_runtime(pci, clock, hold, power.as_mut());
+        let stopped = park.as_ref().copied().unwrap_or(true);
         if let Some(power) = &power {
             power.finish();
         }
         if gp100 {
             crate::gp100_events::stop(pci);
         }
-        crate::rmapi_node::deactivate_runtime_checked(pci, !stopped)
-            .map_err(Gp107RuntimeError::Uncertain)
+        let teardown = crate::rmapi_node::deactivate_runtime_checked(pci, !stopped)
+            .map_err(Gp107RuntimeError::Uncertain);
+        match (teardown, park) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(rc)) => Err(Gp107RuntimeError::Clean(rc)),
+            (Ok(()), Ok(_)) => Ok(()),
+        }
     }
 }
 
