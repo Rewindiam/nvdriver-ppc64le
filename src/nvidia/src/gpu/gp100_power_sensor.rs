@@ -638,16 +638,18 @@ impl<R: RegisterIo, D: FnMut(u32)> Lines<'_, R, D> {
         Ok(v)
     }
 
-    /// STOP: SCL low, SDA low, SCL high, SDA high. Best effort: errors are ignored.
-    fn stop(&mut self) {
+    /// STOP: SCL low, SDA low, SCL high, SDA high. A failing step is returned to the caller
+    /// (the success path of `read_reg` propagates it; error paths ignore it as best effort).
+    fn stop(&mut self) -> Result<(), BusError> {
         if self.scl {
-            let _ = self.set(false, self.sda);
+            self.set(false, self.sda)?;
         }
         if self.sda {
-            let _ = self.set(false, false);
+            self.set(false, false)?;
         }
-        let _ = self.clock_high();
-        let _ = self.set(true, true);
+        self.clock_high()?;
+        self.set(true, true)?;
+        Ok(())
     }
 
     /// Lets go of both lines without driving anything low (after an arbitration loss).
@@ -715,11 +717,21 @@ pub fn read_reg<R: RegisterIo, D: FnMut(u32)>(
     match result {
         Ok(_) => {}
         Err(BusError::Arbitration | BusError::NoControl { .. }) => lines.release(),
-        Err(_) => lines.stop(),
+        Err(_) => {
+            let _ = lines.stop();
+        }
     }
     let restore = found & (ENABLE | SCL_OUT | SDA_OUT);
-    let _ = lines.regs.write32(reg_ovr, restore);
-    result
+    // Always put the override back; a failed restore after a successful transfer is an error
+    // (the port was not returned to its owner), while an earlier transfer error wins.
+    let restored = lines
+        .regs
+        .write32(reg_ovr, restore)
+        .map_err(|_| BusError::Io);
+    match (result, restored) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) | (Err(error), _) => Err(error),
+    }
 }
 
 fn transfer<R: RegisterIo, D: FnMut(u32)>(
@@ -740,7 +752,7 @@ fn transfer<R: RegisterIo, D: FnMut(u32)>(
     }
     let msb = lines.byte_in(true)?;
     let lsb = lines.byte_in(false)?;
-    lines.stop();
+    lines.stop()?;
     Ok(u16::from(msb) << 8 | u16::from(lsb))
 }
 

@@ -3554,6 +3554,7 @@ impl<A: RmAlloc> Table<A> {
             if !native_dirs.iter().any(|&(veid, _)| veid == share.veid)
                 && !native_dirs.try_push((share.veid, directory))
             {
+                engine.instance_end(gpu, instance, Phase::Directory);
                 return Err(status::NO_MEMORY);
             }
         }
@@ -5963,14 +5964,17 @@ impl<A: RmAlloc> Table<A> {
                     // A timed-out group preempt can still be confirmed through RC recovery.
                     // Fold the retry into the single proof with `|=` so a non-GP107 GPU — whose
                     // `preempt_confirmed` is already true — is never blocked from its runlist
-                    // removal and unbind by a failed preempt.
-                    preempt_confirmed |= engine.rc_recover_preempt_timeout_for_context(
+                    // removal and unbind by a failed preempt. A successful retry also counts
+                    // as the group preempt for `preempt_unconfirmed`.
+                    let recovered = engine.rc_recover_preempt_timeout_for_context(
                         gpu,
                         runlist,
                         allow_shared_gr_reset,
                         &|inst| self.group_owns_instance(gpu, client, group_handle, 0, inst),
                     ) && engine.preempt_group(gpu, group_id, true, None)
                         == status::OK;
+                    group_preempted |= recovered;
+                    preempt_confirmed |= recovered;
                 }
                 preempt_confirmed |= group_preempted;
                 engine.bus_flush(gpu);

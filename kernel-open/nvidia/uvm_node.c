@@ -1173,6 +1173,14 @@ int nv_rs_uvm_node_init(void)
     struct kobject *module = &THIS_MODULE->mkobj.kobj;
     int status;
 
+    /* The page-table video-memory modes (1, 2) are not wired in this build: reject the
+     * parameter instead of silently keeping page tables in system memory. */
+    if (uvm_pt_vidmem != 0) {
+        pr_err("nvidia_rs: uvm_pt_vidmem=%u is not supported; use uvm_pt_vidmem=0\n",
+               uvm_pt_vidmem);
+        return -EINVAL;
+    }
+
     nv_rs_uvm_device.mode = nv_rs_device_file_initial_mode();
     status = misc_register(&nv_rs_uvm_device);
 

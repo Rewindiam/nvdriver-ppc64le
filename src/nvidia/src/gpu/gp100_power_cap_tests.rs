@@ -150,6 +150,83 @@ fn the_floor_holds_and_warns_once() {
 }
 
 #[test]
+fn over_cap_waits_for_the_requested_move_before_stepping_again() {
+    let mut governor = Governor::NEW;
+    assert_eq!(governor.tick(input(160_000, TOP)), Decision::None);
+    assert_eq!(
+        run(&mut governor, 4, input(160_000, TOP)),
+        [Decision::Down {
+            from: TOP,
+            to: TOP - 1,
+            mean_mw: 160_000
+        }]
+    );
+    // The card still holds TOP while the ceiling is TOP - 1: one full window waits.
+    assert!(run(&mut governor, WINDOW as u32, input(160_000, TOP)).is_empty());
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    // The move lands: the next full window at TOP - 1 steps one rung below that rung.
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, input(158_000, TOP - 1)),
+        [Decision::Down {
+            from: TOP - 1,
+            to: TOP - 2,
+            mean_mw: 158_000
+        }]
+    );
+}
+
+#[test]
+fn a_refused_move_still_steps_one_below_the_effective_ceiling() {
+    let mut governor = Governor::NEW;
+    run(&mut governor, WINDOW as u32, input(160_000, TOP));
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    // The card never leaves TOP: two windows (the wait, then the refusal) give one step
+    // below the effective rung, never a second step below it in the same window.
+    let decisions = run(&mut governor, 2 * WINDOW as u32, input(160_000, TOP));
+    assert_eq!(
+        decisions,
+        [Decision::Down {
+            from: TOP - 1,
+            to: TOP - 2,
+            mean_mw: 160_000
+        }]
+    );
+}
+
+#[test]
+fn the_floor_warning_resets_after_leaving_the_floor() {
+    let mut governor = Governor::NEW;
+    let at_floor = Input {
+        free: FLOOR,
+        ..input(200_000, FLOOR)
+    };
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at_floor),
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    // Leave the floor (an application-clock or load change takes the card up), then return.
+    assert!(run(
+        &mut governor,
+        2,
+        Input {
+            free: TOP,
+            ..input(40_000, FLOOR + 2)
+        }
+    )
+    .is_empty());
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at_floor),
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+}
+
+#[test]
 fn a_lost_reading_holds_never_raises_and_warns_once() {
     let mut governor = Governor::NEW;
     run(&mut governor, 5, input(160_000, TOP));

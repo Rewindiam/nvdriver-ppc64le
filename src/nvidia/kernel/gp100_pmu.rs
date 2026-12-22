@@ -1316,6 +1316,9 @@ pub(crate) struct Rtos {
     /// `gp100_pmgr` (`pmgr`): where the PMGR sequence is, the status GET's region header (from
     /// SET #8's record), the readings logged (`pmgr::NOTED_*`) and the last reading.
     pmgr: Pmgr,
+    /// At least one PMGR request was posted (`pmgr_post`): a halt after it drops PMGR even
+    /// before the first answer advances `Pmgr::Setting(FIRST_SET)`.
+    pmgr_issued: bool,
     /// `gp100_pmgr` bits 1..4: THERM function 2 around PMGR, the SETs left out.
     pmgr_options: nv_rs_core::gpu::gp100_pmgr::Options,
     pmgr_head: [u8; nv_rs_core::gpu::gp100_pmgr::STATUS_HEAD_BYTES],
@@ -1510,6 +1513,7 @@ impl RtosStorage {
             (&raw mut (*rtos).watch_started_ns).write(0);
             let (pmgr, options) = pmgr::start(pci, mode, settings.step, plan.is_some());
             (&raw mut (*rtos).pmgr).write(pmgr);
+            (&raw mut (*rtos).pmgr_issued).write(false);
             (&raw mut (*rtos).pmgr_options).write(options);
             // `pmgr_head` stays all zero until the first SET (`pmgr_status_head`).
             (&raw mut (*rtos).pmgr_noted).write(0);
@@ -4119,7 +4123,12 @@ impl Rtos {
         let Ok(now) = host_rails(guard) else {
             return false;
         };
-        if ladder::below_held(now, want).is_none() {
+        // Both reads must name the same regulator: one low read on rail 0 and another on
+        // rail 1 is not a level on either.
+        let Some(rail2) = ladder::below_held(now, want) else {
+            return false;
+        };
+        if rail2 != rail {
             return false;
         }
         for value in [rail as u32, now[rail], want[rail], elapsed_ms(self.hold_ns)] {
@@ -5343,6 +5352,7 @@ impl Rtos {
             self.latched = bits;
             note(self.pci, note::GUARD_LATCH, bits);
             note(self.pci, note::GUARD_LATCH, 12);
+            self.pmgr_halted(guard, bits, 12);
             if bits & gp100_guard::state::TRIPPED != 0 {
                 self.restore_rails(guard);
             }

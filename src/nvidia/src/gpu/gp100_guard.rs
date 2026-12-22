@@ -86,6 +86,9 @@ pub struct Watched {
     pub expected: u32,
     pub mask: u32,
     pub rule: u32,
+    /// `RULE_AT_MOST`: how far above the expected value is allowed (`allow_duty_rise`); the
+    /// snapshot/restore value (`expected`) stays unchanged.
+    pub allowance: u32,
     pub limit: u32,
     /// Trip code when the value differs (`RULE_EQUAL`) or rose above the expected value.
     pub code: u32,
@@ -102,7 +105,7 @@ impl Watched {
             if now > self.limit {
                 return Some(self.code_above);
             }
-            if now > expected {
+            if now > expected.saturating_add(self.allowance) {
                 return Some(self.code);
             }
             None
@@ -255,6 +258,7 @@ impl Window {
                 expected,
                 mask,
                 rule,
+                allowance: 0,
                 limit: pwm_cap,
                 code,
                 code_above,
@@ -274,6 +278,7 @@ impl Window {
                 expected: line,
                 mask: LINE_CONFIG,
                 rule: RULE_EQUAL,
+                allowance: 0,
                 limit: 0,
                 code: code::VID_LINE,
                 code_above: 0,
@@ -303,9 +308,8 @@ impl Window {
     /// `DUTY_ROSE` trips (the cap rule is unchanged, so a rise above the cap still trips first
     /// as `ABOVE_CAP`). The restore writes stay the snapshot's.
     pub fn allow_duty_rise(&mut self, steps: u32) {
-        let watched = &mut self.watched[PWM_DUTY_INDEX];
-        let duty = (watched.expected & DUTY_MASK).saturating_add(steps) & DUTY_MASK;
-        watched.expected = (watched.expected & !DUTY_MASK) | duty;
+        // Only the trip ceiling rises; `expected` stays the snapshot for `verify` and restore.
+        self.watched[PWM_DUTY_INDEX].allowance = steps;
     }
 
     /// The channel 1 duty cap in force.
@@ -708,6 +712,9 @@ mod tests {
         assert_eq!(window.check(&at(0x3b)), None);
         assert_eq!(window.check(&at(0x3c)), None);
         assert_eq!(window.check(&at(0x3c | TRIGGER)), None);
+        // The rise is only a trip ceiling: verify still compares with the snapshot duty.
+        assert_eq!(window.verify(&at(0x3c)), 1 << PWM_DUTY_INDEX);
+        assert_eq!(window.verify(&at(0x3b)), 0);
         assert_eq!(
             window.check(&at(0x3d)).map(|b| b.code),
             Some(code::ABOVE_CAP)
@@ -1047,6 +1054,7 @@ mod tests {
             expected: 0x4,
             mask: 0x7,
             rule: RULE_EQUAL,
+            allowance: 0,
             limit: 0,
             code: 0x10,
             code_above: 0,

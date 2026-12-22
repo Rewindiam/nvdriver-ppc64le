@@ -123,6 +123,7 @@ fn gpumon_answer_has_the_controls_layout() {
     assert_eq!(word(first + 8), 0); // fb: not known
     assert_eq!(word(first + 8 + ENGINE_BYTES), 8700); // gr
     assert_eq!(word(first + 8 + 8), PID_INVALID);
+    assert_eq!(word(first + 8 + 12), PID_INVALID);
     // Clamped to 100 %.
     assert_eq!(word(first + SAMPLE_BYTES + 8 + ENGINE_BYTES), 10_000);
     // An empty slot: util 0, no timestamp.

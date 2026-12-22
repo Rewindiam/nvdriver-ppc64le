@@ -5449,6 +5449,55 @@ pub fn ce_all_caps_for_arch(
     status::OK
 }
 
+/// Board-aware `(present mask, cap words)` for LCE 0..8: the P2000 mobile topology (two
+/// shared graphics CEs and two bidirectional async CEs, LCE 0..3) for that board, the
+/// architecture table ([`ce_caps_for_arch`]) otherwise.
+fn ce_caps_for_board(gpu: &GpuFacts, mapping: &CeMapping) -> (u8, [u16; 8]) {
+    if gpu.swept && gpu.is_quadro_p2000_mobile() {
+        let mut words = [0u16; 8];
+        words[0] = 0x03e3;
+        words[1] = 0x03e3;
+        words[2] = 0x03e0;
+        words[3] = 0x03e0;
+        return (0x0f, words);
+    }
+    ce_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, mapping)
+}
+
+fn ce_all_caps_for_board(gpu: &GpuFacts, mapping: &CeMapping, params: &mut [u8]) -> NvStatus {
+    clear(params);
+    let (present, words) = ce_caps_for_board(gpu, mapping);
+    for (lce, &cap) in words.iter().enumerate() {
+        if (present >> lce) & 1 != 0 && 2 * lce + 1 < params.len() {
+            params[2 * lce] = (cap & 0xff) as u8;
+            params[2 * lce + 1] = (cap >> 8) as u8;
+        }
+    }
+    if params.len() >= 0x84 {
+        params[0x80] = present;
+    }
+    status::OK
+}
+
+fn ce_caps_v2_for_board(gpu: &GpuFacts, mapping: &CeMapping, params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let eng = get(params, 0);
+    if !(9..29).contains(&eng) {
+        return status::INVALID_ARGUMENT;
+    }
+    let lce = (eng - 9) as usize;
+    let (present, words) = ce_caps_for_board(gpu, mapping);
+    if lce >= 8 || present & (1u8 << lce) == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    let cap = words[lce].to_le_bytes();
+    params[4] = cap[0];
+    params[5] = cap[1];
+    status::OK
+}
+
 /// One-word-per-LCE form of [`ce_all_caps_for_arch`]: `(present mask, cap words)` for LCE 0..8.
 fn ce_caps_for_arch(
     arch: [u32; 3],
@@ -14070,9 +14119,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     gpu.vp_mclk_khz()
                 };
-                let gpc2_khz = match idx {
-                    1 | 3 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
-                    _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
+                // GP100: the row follows the returned vpstate index (2 is the boost row, as
+                // `virtual_pstate_index` answers for 0x400), while the selector branch keeps
+                // 0x800 (base) apart from 0x400/0x10000 even though both show index 2.
+                let gpc2_khz = if is_gp100_recorded_board(gpu) {
+                    match vp {
+                        0x0000_0400 | 0x0001_0000 => {
+                            crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ
+                        }
+                        0x0000_0000 => match idx {
+                            1 | 2 | 3 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
+                            _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
+                        },
+                        _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
+                    }
+                } else {
+                    match idx {
+                        1 | 3 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
+                        _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
+                    }
                 };
                 for i in 0..count {
                     let base = 20 + i * 16;
@@ -14156,14 +14221,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_CE_ALL_CAPS
                 if gpu.swept
                     && gpu.is_quadro_p2000_mobile()
-                    && !matches!(gpu.ce, CeState::NotLoaded) =>
+                    && matches!(gpu.ce, CeState::Loaded(_) | CeState::Unknown) =>
             {
-                clear(params);
-                // NVIDIA reports two shared graphics CEs and two bidirectional async CEs.
-                put(params, 0, 0x03e3_03e3);
-                put(params, 4, 0x03e0_03e0);
-                put(params, 0x80, 0x0f);
-                status::OK
+                // NVIDIA reports two shared graphics CEs and two bidirectional async CEs
+                // (`ce_caps_for_board`). Invalidated topology falls through to INVALID_STATE.
+                let mapping = match gpu.ce {
+                    CeState::Loaded(mapping) => Some(mapping),
+                    _ => CeMapping::default_for_arch(gpu.arch()),
+                };
+                match mapping {
+                    Some(mapping) => ce_all_caps_for_board(gpu, &mapping, params),
+                    None => status::NOT_SUPPORTED,
+                }
             }
             CMD_CE_ALL_CAPS if let Some(topology) = gpu.gp104_topology => {
                 let Some(reply) = params.get_mut(..136) else {
@@ -14208,26 +14277,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_CE_ALL_CAPS => match gpu.ce {
-                CeState::Loaded(mapping) => {
-                    ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
-                }
+                CeState::Loaded(mapping) => ce_all_caps_for_board(gpu, &mapping, params),
                 CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
-                    Some(mapping) => {
-                        ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
-                    }
+                    Some(mapping) => ce_all_caps_for_board(gpu, &mapping, params),
                     None => status::NOT_SUPPORTED,
                 },
                 CeState::NotLoaded => status::NOT_SUPPORTED,
                 CeState::Invalidated => status::INVALID_STATE,
             },
             ctrl_ext6::CMD_CE_2A03 => match gpu.ce {
-                CeState::Loaded(mapping) => {
-                    ce_caps_v2_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
-                }
+                CeState::Loaded(mapping) => ce_caps_v2_for_board(gpu, &mapping, params),
                 CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
-                    Some(mapping) => {
-                        ce_caps_v2_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
-                    }
+                    Some(mapping) => ce_caps_v2_for_board(gpu, &mapping, params),
                     None => status::NOT_SUPPORTED,
                 },
                 CeState::NotLoaded => status::NOT_SUPPORTED,
@@ -14721,7 +14782,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
-                let p2000_mobile = gpu.swept && gpu.is_quadro_p2000_mobile();
+                let p2000_mobile = gpu.swept
+                    && gpu.is_quadro_p2000_mobile()
+                    && matches!(gpu.ce, CeState::Loaded(_) | CeState::Unknown);
                 // GP100 keeps the engine list it reported from the GV100 records; only GP104
                 // has its own engine table here (`class_db::stage_records`).
                 let arch = if gpu.is_gp100() {
