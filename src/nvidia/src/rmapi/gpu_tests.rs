@@ -3451,6 +3451,75 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x0000);
 }
 
+#[test]
+fn gp100_ce_caps_v2_and_engine_partnerlist() {
+    // GP100 PCIe mapping from the stock 580.178.04 Tesla P100 recording above.
+    let mut regs = [0x0fu32; 11];
+    regs[0] = 0;
+    regs[1] = 1;
+    regs[2] = 2;
+    regs[9] = 0;
+    regs[10] = 0;
+    let arch = [0x130, 0, 0xa1];
+    let map = CeMapping::from_registers_for_arch(arch, &regs).unwrap();
+
+    // 0x20802a03 CE_GET_CAPS_V2: 8 bytes, in ceEngineType@0, out capsTbl[2]@4.
+    for (eng, caps, st) in [
+        (9u32, [0x64u8, 0x03], status::OK),
+        (10, [0x68, 0x03], status::OK),
+        (11, [0x61, 0x03], status::OK),
+        (12, [0, 0], status::NOT_SUPPORTED),
+    ] {
+        let mut p = [0xa5u8; 8];
+        p[..4].copy_from_slice(&eng.to_le_bytes());
+        assert_eq!(ce_caps_v2_for_arch(arch, 0, &map, &mut p), st);
+        if st == status::OK {
+            assert_eq!(&p[4..6], &caps);
+        }
+    }
+    let mut bad = [0u8; 4];
+    assert_eq!(
+        ce_caps_v2_for_arch(arch, 0, &map, &mut bad),
+        status::INVALID_PARAM_STRUCT
+    );
+    let mut p = [0u8; 8];
+    p[..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        ce_caps_v2_for_arch(arch, 0, &map, &mut p),
+        status::INVALID_ARGUMENT
+    );
+
+    // 0x20800147 GPU_GET_ENGINE_PARTNERLIST: 144 bytes, in engineType@0, class@4, runqueue@8.
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&1u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(gp100_engine_partnerlist(0, &map, &mut p), status::OK);
+    assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(p[0x10..0x14].try_into().unwrap()), 11);
+    // COPY2 names GR back; async CE0/CE1 have no partner.
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&11u32.to_le_bytes());
+    assert_eq!(gp100_engine_partnerlist(0, &map, &mut p), status::OK);
+    assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(p[0x10..0x14].try_into().unwrap()), 1);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(gp100_engine_partnerlist(0, &map, &mut p), status::OK);
+    assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 0);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&1u32.to_le_bytes());
+    p[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(0, &map, &mut p),
+        status::INVALID_ARGUMENT
+    );
+    let mut p = [0u8; 143];
+    assert_eq!(
+        gp100_engine_partnerlist(0, &map, &mut p),
+        status::INVALID_PARAM_STRUCT
+    );
+}
+
 /// Stock 580.196.07 replies to `0x2080183c` (`BUS_GET_PCI_INFO_V2`, 28 bytes), captured with
 /// `tools/ioctl_capture`: (device id word, subsystem word, revision, class code, reply).
 /// ASUS GTX 1080 Ti 10de:1b06 / 1043:85f1 (gdevenyi on #564, PCI bus 02) and EVGA GTX 1080 Ti
