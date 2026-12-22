@@ -27,7 +27,6 @@
 //! runtime is deactivated and the ACR restore runs. A storm guard turns everything off for the
 //! session (one error line) above `STORM_LIMIT` interrupts per `STORM_WINDOW_NS`.
 
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
@@ -80,16 +79,19 @@ impl Bar0 for Io {
     }
 }
 
-/// One P100's interrupts. Valid all-zero. `routing` and the `owned_*` masks are written only in
-/// [`start`] before the vector exists.
+/// One P100's interrupts. Valid all-zero. The routing bits and the `owned_*` masks are written
+/// in [`start`] before the vector exists (and cleared in [`reset`] when the slot is free).
+/// Every field is atomic so the table is only ever accessed through shared references, including
+/// from the IRQ callbacks and deferred readers that run alongside [`stop`] and [`find`].
 struct Entry {
     pci: AtomicPtr<c_void>,
     irq: AtomicPtr<c_void>,
     gpu: AtomicU32,
-    routing: Routing,
+    routing_gr_bit: AtomicU32,
+    routing_ce_bit: [AtomicU32; ns::MAX_LCE],
     /// Every enable bit this entry may set, cleared again at mask and at stop.
-    owned_nonstall: u32,
-    owned_stall: u32,
+    owned_nonstall: AtomicU32,
+    owned_stall: AtomicU32,
     /// Non-stall bits enabled now (stuck bits leave it).
     nonstall: AtomicU32,
     on: AtomicBool,
@@ -126,17 +128,17 @@ struct Entry {
     kick_logged: AtomicBool,
 }
 
-struct Table([UnsafeCell<Entry>; MAX_GP100]);
-unsafe impl Sync for Table {}
+struct Table([Entry; MAX_GP100]);
 
 #[allow(clippy::declare_interior_mutable_const)]
-const EMPTY: UnsafeCell<Entry> = UnsafeCell::new(Entry {
+const EMPTY: Entry = Entry {
     pci: AtomicPtr::new(core::ptr::null_mut()),
     irq: AtomicPtr::new(core::ptr::null_mut()),
     gpu: AtomicU32::new(0),
-    routing: Routing::NONE,
-    owned_nonstall: 0,
-    owned_stall: 0,
+    routing_gr_bit: AtomicU32::new(u32::MAX),
+    routing_ce_bit: [const { AtomicU32::new(u32::MAX) }; ns::MAX_LCE],
+    owned_nonstall: AtomicU32::new(0),
+    owned_stall: AtomicU32::new(0),
     nonstall: AtomicU32::new(0),
     on: AtomicBool::new(false),
     pending: AtomicU32::new(0),
@@ -165,7 +167,7 @@ const EMPTY: UnsafeCell<Entry> = UnsafeCell::new(Entry {
     race_logged: AtomicBool::new(false),
     park_noted: AtomicBool::new(false),
     kick_logged: AtomicBool::new(false),
-});
+};
 static GP100: Table = Table([EMPTY; MAX_GP100]);
 
 fn sat(v: u64) -> u32 {
@@ -177,12 +179,39 @@ impl Entry {
         self.pci.load(Ordering::Acquire)
     }
 
-    fn clear_owned(&self, io: &mut Io) {
-        if self.owned_nonstall != 0 {
-            io.wr(ns::PMC_INTR_EN_CLEAR_NONSTALL, self.owned_nonstall);
+    fn routing(&self) -> Routing {
+        let mut routing = Routing::NONE;
+        routing.gr_bit = self.routing_gr_bit.load(Ordering::Acquire);
+        for (dst, src) in routing.ce_bit.iter_mut().zip(self.routing_ce_bit.iter()) {
+            *dst = src.load(Ordering::Acquire);
         }
-        if self.owned_stall != 0 {
-            io.wr(ns::PMC_INTR_EN_CLEAR_STALL, self.owned_stall);
+        routing
+    }
+
+    fn set_routing(&self, routing: Routing) {
+        self.routing_gr_bit
+            .store(routing.gr_bit, Ordering::Release);
+        for (dst, src) in self.routing_ce_bit.iter().zip(routing.ce_bit.iter()) {
+            dst.store(*src, Ordering::Release);
+        }
+    }
+
+    fn owned_nonstall_mask(&self) -> u32 {
+        self.owned_nonstall.load(Ordering::Acquire)
+    }
+
+    fn owned_stall_mask(&self) -> u32 {
+        self.owned_stall.load(Ordering::Acquire)
+    }
+
+    fn clear_owned(&self, io: &mut Io) {
+        let owned_nonstall = self.owned_nonstall_mask();
+        if owned_nonstall != 0 {
+            io.wr(ns::PMC_INTR_EN_CLEAR_NONSTALL, owned_nonstall);
+        }
+        let owned_stall = self.owned_stall_mask();
+        if owned_stall != 0 {
+            io.wr(ns::PMC_INTR_EN_CLEAR_STALL, owned_stall);
         }
     }
 
@@ -208,7 +237,7 @@ impl Entry {
             self.stall_off.store(true, Ordering::Release);
             self.stall_parked.store(true, Ordering::Release);
             self.flags.fetch_or(flags::STALL_STORM, Ordering::Relaxed);
-            Io(self.pci()).wr(ns::PMC_INTR_EN_CLEAR_STALL, self.owned_stall);
+            Io(self.pci()).wr(ns::PMC_INTR_EN_CLEAR_STALL, self.owned_stall_mask());
             ga10x_gsp::error(
                 self.pci(),
                 b"gp100 events: GR stall service rate limit, off (GPU, limit, window ns, 0)\0",
@@ -291,7 +320,8 @@ impl Entry {
                 || self.tripped.load(Ordering::Acquire)
                 || self.stall_off.load(Ordering::Acquire)
         };
-        if self.owned_stall == 0 || blocked() {
+        let owned_stall = self.owned_stall_mask();
+        if owned_stall == 0 || blocked() {
             unsafe { crate::rmapi_node::service_gpu_interrupts(gpu) };
             self.stall_serviced.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -299,7 +329,7 @@ impl Entry {
         let mut io = Io(self.pci());
         let r = ns::service_and_rearm(
             &mut io,
-            self.owned_stall,
+            owned_stall,
             ns::STALL_REARM_ROUNDS,
             |_| unsafe { crate::rmapi_node::service_gpu_interrupts(gpu) },
         );
@@ -384,7 +414,8 @@ unsafe extern "C" fn gp100_unmask(ctx: *mut c_void) -> i32 {
     unsafe {
         let e = &*ctx.cast::<Entry>();
         let m = e.nonstall.load(Ordering::Acquire);
-        if e.tripped.load(Ordering::Acquire) || m | e.owned_stall == 0 {
+        let owned_stall = e.owned_stall_mask();
+        if e.tripped.load(Ordering::Acquire) || m | owned_stall == 0 {
             return ENODEV;
         }
         e.on.store(true, Ordering::Release);
@@ -393,11 +424,11 @@ unsafe extern "C" fn gp100_unmask(ctx: *mut c_void) -> i32 {
         if m != 0 {
             io.wr(ns::PMC_INTR_EN_SET_NONSTALL, m);
         }
-        if e.owned_stall != 0
+        if owned_stall != 0
             && !e.stall_parked.load(Ordering::Acquire)
             && !e.stall_off.load(Ordering::Acquire)
         {
-            io.wr(ns::PMC_INTR_EN_SET_STALL, e.owned_stall);
+            io.wr(ns::PMC_INTR_EN_SET_STALL, owned_stall);
         }
         0
     }
@@ -424,14 +455,16 @@ unsafe extern "C" fn gp100_top(ctx: *mut c_void, _vector: u32) -> u32 {
             e.nonstall.store(0, Ordering::Release);
             e.flags.fetch_or(flags::TRIPPED, Ordering::Relaxed);
         }
+        let owned_stall = e.owned_stall_mask();
         let (nonstall, stall) = if e.tripped.load(Ordering::Acquire) {
             (0, 0) // only foreign stall bits are still masked
         } else if e.stall_off.load(Ordering::Acquire) {
             (e.nonstall.load(Ordering::Acquire), 0)
         } else {
-            (e.nonstall.load(Ordering::Acquire), e.owned_stall)
+            (e.nonstall.load(Ordering::Acquire), owned_stall)
         };
-        let t = ns::top(&mut io, &e.routing, nonstall, stall);
+        let routing = e.routing();
+        let t = ns::top(&mut io, &routing, nonstall, stall);
         if t.stuck != 0 {
             e.nonstall.fetch_and(!t.stuck, Ordering::AcqRel);
             e.stuck.fetch_or(t.stuck, Ordering::Relaxed);
@@ -493,17 +526,15 @@ static GP100_OPS: IrqCallbacks = IrqCallbacks {
     thread: gp100_thread,
 };
 
-fn find(pci: *mut c_void) -> Option<&'static mut Entry> {
+fn find(pci: *mut c_void) -> Option<&'static Entry> {
     GP100
         .0
         .iter()
-        .map(|cell| unsafe { &mut *cell.get() })
         .find(|e| e.pci.load(Ordering::Acquire) == pci)
 }
 
-fn claim(pci: *mut c_void) -> Option<&'static mut Entry> {
-    for cell in GP100.0.iter() {
-        let e = unsafe { &mut *cell.get() };
+fn claim(pci: *mut c_void) -> Option<&'static Entry> {
+    for e in GP100.0.iter() {
         if e.pci
             .compare_exchange(
                 core::ptr::null_mut(),
@@ -519,14 +550,17 @@ fn claim(pci: *mut c_void) -> Option<&'static mut Entry> {
     None
 }
 
-fn reset(e: &mut Entry) {
-    e.irq.store(core::ptr::null_mut(), Ordering::Relaxed);
-    e.gpu.store(0, Ordering::Relaxed);
-    e.routing = Routing::NONE;
-    e.owned_nonstall = 0;
-    e.owned_stall = 0;
+/// Clears a slot that is not servicing interrupts: either just claimed by [`start`] before the
+/// vector exists, or after [`stop`] closed and synchronized the IRQ. Only atomics are touched,
+/// so a concurrent reader holding `&Entry` never aliases a `&mut Entry`.
+fn reset(e: &Entry) {
+    e.irq.store(core::ptr::null_mut(), Ordering::Release);
+    e.gpu.store(0, Ordering::Release);
+    e.set_routing(Routing::NONE);
+    e.owned_nonstall.store(0, Ordering::Release);
+    e.owned_stall.store(0, Ordering::Release);
     e.nonstall.store(0, Ordering::Relaxed);
-    e.on.store(false, Ordering::Relaxed);
+    e.on.store(false, Ordering::Release);
     e.pending.store(0, Ordering::Relaxed);
     e.stall_pending.store(false, Ordering::Relaxed);
     e.stall_parked.store(false, Ordering::Relaxed);
@@ -555,7 +589,7 @@ fn reset(e: &mut Entry) {
     e.kick_logged.store(false, Ordering::Relaxed);
 }
 
-fn release(e: &mut Entry) {
+fn release(e: &Entry) {
     reset(e);
     e.pci.store(core::ptr::null_mut(), Ordering::Release);
 }
@@ -591,23 +625,27 @@ pub(crate) fn start(pci: *mut c_void) {
     reset(e);
     e.gpu.store(gpu, Ordering::Release);
     let mut io = Io(pci);
-    e.routing = Routing::from_ptop(|i| io.rd(ns::PTOP_DEVICE_INFO + 4 * i), GP100_PCIE_PRESENT);
-    e.owned_nonstall = if want & mode::NONSTALL != 0 {
-        e.routing.nonstall_mask()
+    let routing =
+        Routing::from_ptop(|i| io.rd(ns::PTOP_DEVICE_INFO + 4 * i), GP100_PCIE_PRESENT);
+    e.set_routing(routing);
+    let owned_nonstall = if want & mode::NONSTALL != 0 {
+        routing.nonstall_mask()
     } else {
         0
     };
-    e.owned_stall = if want & mode::GR_STALL != 0 {
-        e.routing.stall_mask()
+    let owned_stall = if want & mode::GR_STALL != 0 {
+        routing.stall_mask()
     } else {
         0
     };
-    e.nonstall.store(e.owned_nonstall, Ordering::Release);
+    e.owned_nonstall.store(owned_nonstall, Ordering::Release);
+    e.owned_stall.store(owned_stall, Ordering::Release);
+    e.nonstall.store(owned_nonstall, Ordering::Release);
     let ce = [0u32, 1, 2].map(|i| io.rd(ns::CE_INTR_ENABLE + ns::CE_STRIDE * i));
     let en0 = io.rd(ns::PMC_INTR_EN_STALL);
     unsafe {
-        nv_rs_bringup_note(pci, note::NONSTALL_MASK, e.owned_nonstall);
-        nv_rs_bringup_note(pci, note::STALL_MASK, e.owned_stall);
+        nv_rs_bringup_note(pci, note::NONSTALL_MASK, owned_nonstall);
+        nv_rs_bringup_note(pci, note::STALL_MASK, owned_stall);
         nv_rs_bringup_note(pci, note::EN_STALL_BEFORE, en0);
         nv_rs_bringup_note(pci, note::EN_NONSTALL_BEFORE, io.rd(ns::PMC_INTR_EN_NONSTALL));
         nv_rs_bringup_note(
@@ -618,7 +656,7 @@ pub(crate) fn start(pci: *mut c_void) {
     }
     // The signed Pascal runtime does not run the RM FIFO StateLoad: enable the PFIFO and PBDMA
     // interrupt sources here so `NV_PFIFO_INTR_0` can raise `NV_PMC_INTR_0_PFIFO` (bit 8).
-    if e.owned_stall & ns::PFIFO_STALL_BIT != 0 {
+    if owned_stall & ns::PFIFO_STALL_BIT != 0 {
         let (pfifo_before, pfifo_after, pbdma_before) = ns::enable_pfifo_interrupts(&mut io);
         unsafe {
             nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_BEFORE, pfifo_before);
@@ -626,13 +664,13 @@ pub(crate) fn start(pci: *mut c_void) {
             nv_rs_bringup_note(pci, note::PBDMA0_INTR_EN_BEFORE, pbdma_before);
         }
     }
-    if e.owned_nonstall | e.owned_stall == 0 {
+    if owned_nonstall | owned_stall == 0 {
         unsafe { nv_rs_bringup_note(pci, note::START, 2) };
         release(e);
         return;
     }
     let mut irq = core::ptr::null_mut();
-    let ctx = (e as *mut Entry).cast::<c_void>();
+    let ctx = (e as *const Entry).cast_mut().cast::<c_void>();
     let rc = unsafe { nv_rs_irq_prepare(pci, MSI, 1, &GP100_OPS, ctx, &mut irq) };
     if rc != 0 || irq.is_null() {
         let rc = if rc != 0 { rc } else { ENODEV };
@@ -657,8 +695,8 @@ pub(crate) fn start(pci: *mut c_void) {
         pci,
         b"gp100 events: on (GPU, non-stall mask, stall mask, PMC_INTR_EN(0) before)\0",
         u64::from(gpu),
-        u64::from(e.owned_nonstall),
-        u64::from(e.owned_stall),
+        u64::from(owned_nonstall),
+        u64::from(owned_stall),
         u64::from(en0),
     );
 }
@@ -730,10 +768,9 @@ pub(crate) fn stop(pci: *mut c_void) {
 /// # Safety
 /// Caller holds the RM API node lock (`nv_rs_rmapi_lock`).
 pub(crate) unsafe fn kick_parked() {
-    for cell in GP100.0.iter() {
-        let e = unsafe { &*cell.get() };
+    for e in GP100.0.iter() {
         if e.pci().is_null()
-            || e.owned_stall == 0
+            || e.owned_stall_mask() == 0
             || !e.stall_parked.load(Ordering::Acquire)
             || !e.on.load(Ordering::Acquire)
             || e.tripped.load(Ordering::Acquire)
@@ -784,8 +821,7 @@ pub(crate) fn take_pending(
 }
 
 pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
-    for cell in GP100.0.iter() {
-        let e = unsafe { &*cell.get() };
+    for e in GP100.0.iter() {
         if e.pci().is_null() {
             continue;
         }
@@ -793,5 +829,37 @@ pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
             post_now(gpu, p);
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_entries_use_shared_refs_and_reset_only_after_release() {
+        // Distinct fake PCI token; kernel unit tests run single-threaded.
+        let pci = 0x1000usize as *mut c_void;
+        let e = claim(pci).expect("slot claimed");
+        e.gpu.store(7, Ordering::Release);
+        e.set_routing(Routing {
+            gr_bit: 3,
+            ce_bit: [4; ns::MAX_LCE],
+        });
+        e.owned_stall.store(ns::PFIFO_STALL_BIT, Ordering::Release);
+        // Both references are shared: the found entry alias is legal alongside `e`.
+        let found = find(pci).expect("entry found");
+        assert_eq!(found.gpu.load(Ordering::Acquire), 7);
+        assert_eq!(found.routing().gr_bit, 3);
+        assert_eq!(found.owned_stall_mask(), ns::PFIFO_STALL_BIT);
+        release(found);
+        assert!(find(pci).is_none());
+        assert_eq!(found.gpu.load(Ordering::Acquire), 0);
+        assert_eq!(found.owned_stall_mask(), 0);
+        assert_eq!(found.routing(), Routing::NONE);
+        // The released slot can be claimed again and starts zeroed.
+        let again = claim(pci).expect("slot reclaimed");
+        assert_eq!(again.owned_stall_mask(), 0);
+        release(again);
     }
 }
