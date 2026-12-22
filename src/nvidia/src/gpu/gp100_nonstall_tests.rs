@@ -67,6 +67,59 @@ fn routing() -> Routing {
     Routing::from_ptop(|i| t[i as usize], 0x07)
 }
 
+/// Registers with plain write semantics plus W1C on `NV_PFIFO_INTR_0`.
+struct FifoMock(HashMap<u32, u32>);
+impl Bar0 for FifoMock {
+    fn rd(&mut self, a: u32) -> u32 {
+        *self.0.get(&a).unwrap_or(&0)
+    }
+    fn wr(&mut self, a: u32, v: u32) {
+        if a == PFIFO_INTR_0 {
+            let cur = self.rd(a);
+            self.0.insert(a, cur & !v);
+        } else {
+            self.0.insert(a, v);
+        }
+    }
+}
+
+#[test]
+fn enable_pfifo_interrupts_writes_the_fifo_load_enables() {
+    let mut m = FifoMock(HashMap::new());
+    m.0.insert(PFIFO_PBDMA_ENABLE, 0x3);
+    m.0.insert(PFIFO_INTR_0, u32::MAX);
+    for pbdma in 0..3u32 {
+        m.0.insert(0x4_013c + pbdma * 0x2000, u32::MAX);
+    }
+    let (before, after, pbdma_before) = enable_pfifo_interrupts(&mut m);
+    assert_eq!(
+        (before, after, pbdma_before),
+        (0, PFIFO_INTR_ENABLE_MASK, 0)
+    );
+    assert_eq!(m.rd(PFIFO_INTR_EN_0), PFIFO_INTR_ENABLE_MASK);
+    assert_eq!(m.rd(PFIFO_SCHEDULER_REG), PFIFO_SCHEDULER_MASK);
+    assert_eq!(m.rd(PFIFO_INTR_0), 0);
+    for pbdma in 0..3u32 {
+        let base = 0x40000 + pbdma * 0x2000;
+        assert_eq!(m.rd(base + 0x10c), 0xffff_f7ff);
+        assert_eq!(m.rd(base + 0x13c), 0xffff_f7ff);
+        assert_eq!(m.rd(base + 0x108), u32::MAX);
+        assert_eq!(m.rd(base + 0x148), u32::MAX);
+        assert_eq!(m.rd(base + 0x14c), u32::MAX);
+    }
+    assert_eq!(m.rd(0x40000 + 3 * 0x2000 + 0x10c), 0, "PBDMA 3 left alone");
+}
+
+#[test]
+fn enable_pfifo_interrupts_clamps_the_pbdma_count() {
+    let mut m = FifoMock(HashMap::new());
+    m.0.insert(PFIFO_PBDMA_ENABLE, 0xff);
+    let _ = enable_pfifo_interrupts(&mut m);
+    let last = 0x40000 + 13 * 0x2000;
+    assert_eq!(m.rd(last + 0x10c), 0xffff_f7ff, "PBDMA 13 enabled");
+    assert_eq!(m.rd(last + 0x2000 + 0x10c), 0, "PBDMA 14 not touched");
+}
+
 #[test]
 fn ptop_decodes_gr_and_present_lces_only() {
     let r = routing();

@@ -1483,6 +1483,9 @@ const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
 const NOTE_PGRAPH_EXCEPTION: u32 = 0x4952_0003;
 const NOTE_PGRAPH_EXCEPTION_DETAIL: u32 = 0x4952_0004;
+/// PBDMA `DEVICE` services noted (`note::PBDMA_DEVICE`), first ones of this module load only.
+static PBDMA_DEVICE_NOTES: AtomicU32 = AtomicU32::new(0);
+const PBDMA_DEVICE_NOTE_CAP: u32 = 8;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 /// Internal VRAM arena of the legacy Pascal path (`alloc_vram`, a bump allocator, 4 KiB pages
@@ -7080,7 +7083,20 @@ impl LiveEngine {
                         &mut checked_io,
                         p as u32,
                     ) {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100)
+                                && PBDMA_DEVICE_NOTES.fetch_add(1, Ordering::Relaxed)
+                                    < PBDMA_DEVICE_NOTE_CAP
+                            {
+                                unsafe {
+                                    nv_rs_bringup_note(
+                                        self.pci,
+                                        nv_rs_core::gpu::gp100_nonstall::note::PBDMA_DEVICE,
+                                        (p as u32) << 24 | (i0 & 0x00ff_ffff),
+                                    );
+                                }
+                            }
+                        }
                         Ok(false) => i0_clear &= !0x0080_0000,
                         Err(_) => return,
                     }
