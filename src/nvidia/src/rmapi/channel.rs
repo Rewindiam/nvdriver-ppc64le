@@ -335,6 +335,13 @@ pub trait Engine {
     /// after the first-open spine).
     fn timestamp(&mut self, gpu: u32) -> [u32; 2];
 
+    /// One CPU/GPU time sample for `0x20800406` (`NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO`):
+    /// `source` 1 = wall clock in microseconds since the epoch, 2 = TSC, 3 = monotonic raw
+    /// nanoseconds; the GPU value is PTIMER. `None` leaves zeros (tests, inactive engine).
+    fn time_correlation(&mut self, _gpu: u32, _source: u8) -> Option<(u64, u64)> {
+        None
+    }
+
     /// The dummy page of the zombie-subcontext workaround (`kfifoGetDummyPageMemDesc`,
     /// KernelFifo+0x470; one zeroed 4 KiB page of video memory made by KernelFifo
     /// PostLoad `_nv040427rm`): its physical address. Subcontext 0 of a channel in a
@@ -4640,15 +4647,7 @@ impl<A: RmAlloc> Table<A> {
         }) else {
             return status::OBJECT_NOT_FOUND;
         };
-        if group.gpu != gpu
-            || !self.objects.iter().flatten().any(|object| {
-                object.client == client
-                    && is_pascal_runtime_compute(object.class)
-                    && self
-                        .channel(client, object.channel)
-                        .is_some_and(|channel| channel.group == group.handle)
-            })
-        {
+        if group.gpu != gpu {
             return status::INVALID_OBJECT;
         }
         if flags & 2 != 0 {
