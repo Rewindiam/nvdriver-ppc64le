@@ -4580,6 +4580,11 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
          * They are never pinned records themselves, so this does not recurse further. */
         nv_rs_rmapi_put_sources(alloc->sources, alloc->source_count);
         nv_rs_rmapi_shared_release(alloc->extent);
+    } else if (alloc->l2_evict_failed) {
+        /* GPU L2 eviction failed while releasing GPU-cacheable system memory: pages may still
+         * be dirty in GPU L2 and are leaked (never pooled, never returned to the page allocator). */
+        pr_warn_ratelimited("nvidia_rs: leaking %llu pages after GPU L2 eviction failure\n",
+                            alloc->count);
     } else {
         struct nv_rs_ho_pool *ho_pool = NULL;
         u64 leftover = alloc->count;
