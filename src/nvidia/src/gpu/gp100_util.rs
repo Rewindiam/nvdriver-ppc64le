@@ -216,8 +216,24 @@ impl Ring {
         count: 0,
     };
 
-    /// One second's sample: `time_ns` (monotonic) and GR utilization in percent.
+    /// One second's sample: `time_ns` (monotonic) and GR utilization in percent. When the
+    /// node mutex skipped ticks (`time_ns` more than 1.5 s after the newest sample), zero-util
+    /// placeholders fill the missed seconds so every older sample keeps its one-second spacing.
     pub fn push(&mut self, time_ns: u64, gr_pct: u32) {
+        if !self.is_empty() {
+            let mut next_ns = self.newest_ns.saturating_add(SAMPLE_NS);
+            for _ in 0..SAMPLES {
+                if next_ns.saturating_add(SAMPLE_NS / 2) >= time_ns {
+                    break;
+                }
+                self.write_sample(next_ns, 0);
+                next_ns = next_ns.saturating_add(SAMPLE_NS);
+            }
+        }
+        self.write_sample(time_ns, gr_pct);
+    }
+
+    fn write_sample(&mut self, time_ns: u64, gr_pct: u32) {
         let at = usize::from(self.next);
         if let Some(slot) = self.gr.get_mut(at) {
             *slot = gr_pct.min(100) as u8;

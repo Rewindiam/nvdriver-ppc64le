@@ -721,6 +721,93 @@ fn every_deferred_nested_free_runs_in_list_order() {
     }
 }
 
+/// PR #2277 #54: processing the earlier deferred groups must not allocate pending-free list
+/// storage; the reserved scratch keeps the full destroy order when vector growth is refused.
+#[test]
+fn deferred_nested_free_keeps_reserved_list_storage_under_alloc_failure() {
+    use core::cell::Cell;
+    struct DenyGrowVec<T>(std::vec::Vec<T>);
+    std::thread_local! {
+        static DENY_GROW: Cell<bool> = const { Cell::new(false) };
+    }
+    impl<T> VecStorage<T> for DenyGrowVec<T> {
+        const EMPTY: Self = Self(std::vec::Vec::new());
+        fn as_slice(&self) -> &[T] {
+            &self.0
+        }
+        fn as_mut_slice(&mut self) -> &mut [T] {
+            &mut self.0
+        }
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+        fn clear_and_free(&mut self) {
+            self.0.clear();
+            self.0.shrink_to_fit();
+        }
+        fn try_push(&mut self, value: T) -> bool {
+            if DENY_GROW.with(|deny| deny.get()) && self.0.capacity() <= self.0.len() {
+                return false;
+            }
+            if self.0.try_reserve(1).is_err() {
+                return false;
+            }
+            self.0.push(value);
+            true
+        }
+        fn pop(&mut self) -> Option<T> {
+            self.0.pop()
+        }
+        fn reserve_total(&mut self, min_cap: usize) -> bool {
+            if self.0.capacity() >= min_cap {
+                return true;
+            }
+            if DENY_GROW.with(|deny| deny.get()) {
+                return false;
+            }
+            self.0.try_reserve(min_cap - self.0.len()).is_ok()
+        }
+    }
+    struct DenyGrowAlloc;
+    impl RmAlloc for DenyGrowAlloc {
+        type Slots<T> = Vec<Option<T>>;
+        type Vec<T> = DenyGrowVec<T>;
+    }
+
+    let mut server = std::boxed::Box::new(Server::<4, 64, DenyGrowAlloc>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    let mut tree = std::vec![(root, 0x100, 0x80), (0x100, 0x121, 0x3e)];
+    for n in 0..3 {
+        tree.push((0x100, 0x150 + n, 0xa06c));
+        tree.push((0x150 + n, 0x160 + n, 0x9067));
+        tree.push((0x100, 0x140 + n, 0xc36f));
+    }
+    for (parent, handle, class) in tree {
+        assert_eq!(
+            child(&mut server, &mut objects, root, parent, handle, class),
+            status::OK,
+            "{handle:#x}"
+        );
+    }
+    let mut groups = Groups {
+        destroyed: Vec::new(),
+    };
+    DENY_GROW.with(|deny| deny.set(true));
+    let freed = server.free(&CALLER, root, 0x121, &mut groups);
+    DENY_GROW.with(|deny| deny.set(false));
+    assert_eq!(freed.status, status::OK);
+    assert_eq!(
+        groups.destroyed,
+        [0x140, 0x141, 0x142, 0x121, 0x160, 0x150, 0x161, 0x151, 0x162, 0x152]
+    );
+    for handle in [0x121, 0x150, 0x151, 0x152, 0x160, 0x161, 0x162] {
+        assert!(server.object(root, handle).is_none(), "{handle:#x}");
+    }
+}
+
 #[test]
 fn object_table_without_classes_has_only_the_client() {
     let mut server = std::boxed::Box::new(Server::<2, 4>::new());

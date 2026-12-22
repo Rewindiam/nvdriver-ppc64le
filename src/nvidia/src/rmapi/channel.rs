@@ -66,8 +66,11 @@ pub const CLASS_I2M: u32 = 0xa140;
 pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
 pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
 pub const CLASS_NVDEC_GP104: u32 = 0xc2b0;
-pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
+/// Pascal (GP100) media classes advertised by the stock P100 class list.
+pub const CLASS_NVDEC_PASCAL: u32 = 0xc1b0;
+pub const CLASS_NVENC_PASCAL: u32 = 0xc1b7;
+pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 
 #[inline]
@@ -966,10 +969,15 @@ pub trait Engine {
     /// Root page directory for one explicitly owned native VA space on a pre-GSP GPU
     /// (`LiveEngine::ensure_native_space_pdb`): stock keeps one directory per space, so two
     /// clients of one process cannot collide at the same VA in the shared default root.
-    /// `None` keeps the shared default root.
-    fn native_space_pdb(&mut self, _gpu: u32, _space_id: u64) -> Option<u64> {
-        None
+    /// `Ok(None)` means the engine has no per-space native root (use the shared default root);
+    /// `Err` means private-root creation failed and must not fall back to the shared root.
+    fn native_space_pdb(&mut self, _gpu: u32, _space_id: u64) -> Result<Option<u64>, NvStatus> {
+        Ok(None)
     }
+
+    /// Releases the cached native root of `space_id` once its last alias and hardware
+    /// reference retired (pre-GSP per-space roots only; default no-op).
+    fn release_native_space_pdb(&mut self, _gpu: u32, _space_id: u64) {}
 
     /// Maps a `0x3e` system-memory allocation (`os_token`, `page_count` 4 KiB pages) at GPU
     /// virtual address `va` in the GPU's RM-managed default VA space and flushes the MMU TLB.
@@ -2274,6 +2282,10 @@ struct DeferredInstance {
     id: u32,
     instance: Instance,
     retired: bool,
+    /// The reuse decision of the channel teardown (`Engine::instance_release`).
+    reusable: bool,
+    /// The arena activation the instance block belongs to.
+    epoch: u32,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -2412,6 +2424,8 @@ impl<A: RmAlloc> Table<A> {
                 id: ch.id,
                 instance: ch.instance,
                 retired: false,
+                reusable: false,
+                epoch: ch.instance_epoch,
             }) {
                 Some(slot) => Some(slot),
                 None => return status::NO_MEMORY,
@@ -2436,7 +2450,7 @@ impl<A: RmAlloc> Table<A> {
     /// Drops the pin of UVM retain `retained` and returns any retired instance block
     /// whose final pin just ended so the caller can return it to the engine pool.
     /// Reclaims any unused reservation when release precedes channel retirement.
-    pub fn uvm_unpin(&mut self, retained: u64) -> Option<(u32, u32, Instance)> {
+    pub fn uvm_unpin(&mut self, retained: u64) -> Option<(u32, u32, Instance, bool, u32)> {
         let mut removed = None;
         for slot in self.uvm_pins.iter_mut() {
             if let Some(p) = *slot
@@ -2457,7 +2471,7 @@ impl<A: RmAlloc> Table<A> {
             {
                 *slot = None;
                 return if d.retired {
-                    Some((d.gpu, d.id, d.instance))
+                    Some((d.gpu, d.id, d.instance, d.reusable, d.epoch))
                 } else {
                     None
                 };
@@ -2479,8 +2493,8 @@ impl<A: RmAlloc> Table<A> {
     /// Drops the pin of UVM retain `retained` and recycles any retired instance block
     /// through `engine` once the last pin on `(gpu, address)` ends.
     pub fn uvm_unpin_with_engine(&mut self, engine: &mut dyn Engine, retained: u64) {
-        if let Some((gpu, ch_id, inst)) = self.uvm_unpin(retained) {
-            engine.instance_free(gpu, ch_id, inst);
+        if let Some((gpu, ch_id, inst, reusable, epoch)) = self.uvm_unpin(retained) {
+            engine.instance_release(gpu, ch_id, inst, reusable, epoch);
         }
     }
 
@@ -3155,10 +3169,18 @@ impl<A: RmAlloc> Table<A> {
             dir
         } else if !space.space.externally_owned {
             let native_pdb = if space.space.native_default_root {
-                engine.native_space_pdb(request.gpu, space.space_id)
+                match engine.native_space_pdb(request.gpu, space.space_id) {
+                    Ok(pdb) => pdb,
+                    Err(st) => {
+                        cleanup_rm_group(self, engine);
+                        return st;
+                    }
+                }
             } else {
                 None
             };
+            // Only an engine without per-space native roots may use the shared default
+            // root; a failed private-root creation was returned above, never substituted.
             let Some(pdb) = native_pdb.or_else(|| engine.default_page_dir(request.gpu)) else {
                 cleanup_rm_group(self, engine);
                 return status::NOT_SUPPORTED;
@@ -3542,14 +3564,19 @@ impl<A: RmAlloc> Table<A> {
             }
             let directory = if share.space == physical.space.handle {
                 physical.directory
-            } else if let Some(pdb) = engine.native_space_pdb(gpu, info.space_id) {
-                PageDir {
-                    address: pdb,
-                    entries: 0,
-                    sysmem: false,
-                }
             } else {
-                continue;
+                match engine.native_space_pdb(gpu, info.space_id) {
+                    Ok(Some(pdb)) => PageDir {
+                        address: pdb,
+                        entries: 0,
+                        sysmem: false,
+                    },
+                    Ok(None) => continue,
+                    Err(st) => {
+                        engine.instance_end(gpu, instance, Phase::Directory);
+                        return Err(st);
+                    }
+                }
             };
             if !native_dirs.iter().any(|&(veid, _)| veid == share.veid)
                 && !native_dirs.try_push((share.veid, directory))
@@ -3780,7 +3807,7 @@ impl<A: RmAlloc> Table<A> {
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
-            CLASS_NVDEC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
+            CLASS_NVDEC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVDEC_PASCAL | CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -3791,7 +3818,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 (ENGDESC_NVDEC | instance, ENGINE_NVDEC0 + instance)
             }
-            CLASS_NVENC_GM107 | CLASS_NVENC_GP104 | CLASS_NVENC => {
+            CLASS_NVENC_GM107 | CLASS_NVENC_GP104 | CLASS_NVENC_PASCAL | CLASS_NVENC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -3866,7 +3893,10 @@ impl<A: RmAlloc> Table<A> {
             if result != status::OK {
                 return result;
             }
-        } else if request.class == CLASS_NVDEC || request.class == CLASS_NVENC {
+        } else if matches!(
+            request.class,
+            CLASS_NVDEC | CLASS_NVENC | CLASS_NVDEC_PASCAL | CLASS_NVENC_PASCAL
+        ) {
             let result =
                 engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class);
             if result != status::OK {
@@ -5895,19 +5925,29 @@ impl<A: RmAlloc> Table<A> {
     ) {
         // Only scalars are taken out: a copy of the whole record made this frame larger
         // than the kernel build allows.
-        let Some((gpu, id, client, group_handle, runlist, on_runlist, bound, flag_3b0)) =
-            self.channels[index].as_ref().map(|channel| {
-                (
-                    channel.gpu,
-                    channel.id,
-                    channel.client,
-                    channel.group,
-                    channel.runlist,
-                    channel.on_runlist,
-                    channel.bound,
-                    channel.flag_3b0,
-                )
-            })
+        let Some((
+            gpu,
+            id,
+            client,
+            group_handle,
+            runlist,
+            on_runlist,
+            bound,
+            flag_3b0,
+            removal_state,
+        )) = self.channels[index].as_ref().map(|channel| {
+            (
+                channel.gpu,
+                channel.id,
+                channel.client,
+                channel.group,
+                channel.runlist,
+                channel.on_runlist,
+                channel.bound,
+                channel.flag_3b0,
+                channel.runlist_removal_state,
+            )
+        })
         else {
             return;
         };
@@ -5979,7 +6019,7 @@ impl<A: RmAlloc> Table<A> {
                 preempt_confirmed |= group_preempted;
                 engine.bus_flush(gpu);
             }
-            if on_runlist {
+            if on_runlist || removal_state != 0 {
                 if engine.runlist_wait(gpu, runlist) == status::OK {
                     if on_runlist {
                         if let Some(channel) = self.channels[index].as_mut() {
@@ -6165,6 +6205,8 @@ impl<A: RmAlloc> Table<A> {
                     && d.instance.address == channel.instance.address
                 {
                     d.retired = true;
+                    d.reusable = reusable;
+                    d.epoch = channel.instance_epoch;
                     marked = true;
                     break;
                 }

@@ -3993,16 +3993,16 @@ impl LiveEngine {
     /// (`space_id != 0`) on a pre-GSP GPU. Stock keeps one root per VA space, so two spaces
     /// cannot collide at the same VA (S-VULKAN / S-EGL P0-3: 0x51 NO_MEMORY in default root).
     #[inline(never)]
-    pub fn ensure_native_space_pdb(&mut self, space_id: u64) -> Option<u64> {
+    pub fn ensure_native_space_pdb(&mut self, space_id: u64) -> Result<Option<u64>, NvStatus> {
         if space_id == 0 || !self.active || self.pci.is_null() {
-            return None;
+            return Ok(None);
         }
         if let Some(&(_, pdb)) = self
             .native_space_pdbs
             .iter()
             .find(|&&(id, _)| id == space_id)
         {
-            return Some(pdb);
+            return Ok(Some(pdb));
         }
         let root_bytes = if self.arch_mode.is_maxwell() {
             0x4000
@@ -4010,28 +4010,66 @@ impl LiveEngine {
             0x1000
         };
         let saved_cursor = self.vram_cursor;
-        let root = self.alloc_vram(root_bytes, 0x1000)?;
+        let Some(root) = self.alloc_vram(root_bytes, 0x1000) else {
+            return Err(status::NO_MEMORY);
+        };
         if self.pramin_zero_checked(root, root_bytes).is_err()
             || self.flush_bus_checked().is_err()
         {
             self.vram_cursor = saved_cursor;
-            return None;
+            return Err(status::NO_MEMORY);
         }
         // The saved golden GR context (used by a native channel without a private MAIN
         // clone) reads the three global GR buffers at their global VAs; map them into
         // this space root as well, or the first GR work faults (Xid 31, VA limit).
-        if self.gp107_graphics.is_some()
-            && self.uses_mmu_v2()
-            && self.map_global_ctx_in_pdb(root).is_err()
-        {
-            self.vram_cursor = saved_cursor;
-            return None;
+        let maps_globals = self.gp107_graphics.is_some() && self.uses_mmu_v2();
+        if maps_globals {
+            if let Err(st) = self.map_global_ctx_in_pdb(root) {
+                // Do not rewind `vram_cursor`: the mapper's rollback can already have
+                // returned intermediate page tables to `free_pt_4k`/`free_pt_8k` or
+                // quarantined them, and rewinding would make `alloc_vram` hand out the
+                // same addresses again. Reclaim the unpublished root page separately and
+                // keep the mapper's cursor and page-table bookkeeping.
+                self.release_arena_page(root, true, self.uvm_pt_epoch);
+                return Err(st);
+            }
         }
         if self.native_space_pdbs.push((space_id, root)).is_none() {
-            self.vram_cursor = saved_cursor;
-            return None;
+            if maps_globals {
+                // The mapped page tables stay owned by the page-table bookkeeping; keep the
+                // cursor and return only the unpublished root page to the arena.
+                self.release_arena_page(root, true, self.uvm_pt_epoch);
+            } else {
+                self.vram_cursor = saved_cursor;
+            }
+            return Err(status::NO_MEMORY);
         }
-        Some(root)
+        Ok(Some(root))
+    }
+
+    /// Drops the cached root of native VA space `space_id` after its last alias and hardware
+    /// reference retired, returning the unpublished root page to the arena free list.
+    #[inline(never)]
+    pub fn release_cached_native_space_pdb(&mut self, space_id: u64) {
+        if space_id == 0 {
+            return;
+        }
+        let Some(pos) = self
+            .native_space_pdbs
+            .as_slice()
+            .iter()
+            .position(|&(id, _)| id == space_id)
+        else {
+            return;
+        };
+        let (_, root) = self.native_space_pdbs.as_slice()[pos];
+        let last = self.native_space_pdbs.len() - 1;
+        if pos != last {
+            let tail = self.native_space_pdbs.as_slice()[last];
+            self.native_space_pdbs.as_mut_slice()[pos] = tail;
+        }
+        let _ = self.native_space_pdbs.pop();
+        self.release_arena_page(root, true, self.uvm_pt_epoch);
     }
 
     fn is_default_pdb(&self, pde3: u64) -> bool {
@@ -11802,8 +11840,12 @@ impl Engine for LiveEngine {
         self.ensure_rm_default_pdb()
     }
 
-    fn native_space_pdb(&mut self, _gpu: u32, space_id: u64) -> Option<u64> {
+    fn native_space_pdb(&mut self, _gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
         self.ensure_native_space_pdb(space_id)
+    }
+
+    fn release_native_space_pdb(&mut self, _gpu: u32, space_id: u64) {
+        self.release_cached_native_space_pdb(space_id);
     }
 
     fn map_default_sysmem(
@@ -15792,9 +15834,17 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu).and_then(|e| e.default_page_dir(gpu))
     }
 
-    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Option<u64> {
-        self.by_gpu_mut(gpu)
-            .and_then(|e| e.ensure_native_space_pdb(space_id))
+    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.ensure_native_space_pdb(space_id),
+            None => Ok(None),
+        }
+    }
+
+    fn release_native_space_pdb(&mut self, gpu: u32, space_id: u64) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.release_cached_native_space_pdb(space_id);
+        }
     }
 
     fn map_default_sysmem(
@@ -17122,23 +17172,38 @@ mod tests {
         engine.vram_floor = floor;
         engine.vram_cursor = cursor;
         let default_pdb = engine.ensure_rm_default_pdb().unwrap();
-        assert_eq!(engine.ensure_native_space_pdb(0), None, "space_id 0 is not per-space");
-        let pdb_a = engine.ensure_native_space_pdb(11).unwrap();
-        let pdb_b = engine.ensure_native_space_pdb(12).unwrap();
+        assert_eq!(
+            engine.ensure_native_space_pdb(0),
+            Ok(None),
+            "space_id 0 is not per-space"
+        );
+        let pdb_a = engine.ensure_native_space_pdb(11).unwrap().unwrap();
+        let pdb_b = engine.ensure_native_space_pdb(12).unwrap().unwrap();
         assert_ne!(pdb_a, 0);
         assert_ne!(pdb_b, 0);
         assert_ne!(pdb_a, pdb_b, "distinct native spaces need distinct roots");
         assert_ne!(pdb_a, default_pdb);
         assert_ne!(pdb_b, default_pdb);
-        assert_eq!(engine.ensure_native_space_pdb(11), Some(pdb_a), "cached root");
-        assert_eq!(engine.ensure_native_space_pdb(12), Some(pdb_b));
+        assert_eq!(
+            engine.ensure_native_space_pdb(11),
+            Ok(Some(pdb_a)),
+            "cached root"
+        );
+        assert_eq!(engine.ensure_native_space_pdb(12), Ok(Some(pdb_b)));
+        assert_eq!(engine.native_space_pdbs.len(), 2);
+        // Releasing the last alias drops the cache entry; the next map allocates a new root.
+        engine.release_cached_native_space_pdb(11);
+        assert_eq!(engine.native_space_pdbs.len(), 1);
+        let pdb_a2 = engine.ensure_native_space_pdb(11).unwrap().unwrap();
+        assert_ne!(pdb_a2, 0);
+        assert_ne!(pdb_a2, pdb_a);
         assert_eq!(engine.native_space_pdbs.len(), 2);
         // Deactivate/clear drops the cache; the space gets a freshly allocated root.
         engine.clear_and_free();
         engine.rm_default_pdb = 0;
         assert!(engine.native_space_pdbs.is_empty());
-        let pdb_a2 = engine.ensure_native_space_pdb(11).unwrap();
-        assert_ne!(pdb_a2, 0);
+        let pdb_a3 = engine.ensure_native_space_pdb(11).unwrap().unwrap();
+        assert_ne!(pdb_a3, 0);
         assert_eq!(engine.native_space_pdbs.len(), 1);
         engine.clear_and_free();
     }

@@ -5883,6 +5883,9 @@ pub struct Entry {
     /// created with `VASPACE_SIZE` is accepted here too; retrying page-table allocations
     /// in system memory or requesting ptable-PMA placement changes placement only.
     pub default_va_geometry: bool,
+    /// Device default VA space limit kept from `vaspace::device_space` when the allocation
+    /// requested `VASPACE_SIZE` (0: the chip's architecture default).
+    pub default_va_limit: u64,
     /// `0x2` (`NV01_CONTEXT_DMA`) byte offset and limit within the backing memory object.
     pub dma_offset: u64,
     pub dma_limit: u64,
@@ -6027,6 +6030,17 @@ struct CapSession {
     handle: u32,
     class: u32,
     token: u64,
+}
+
+fn incoming_space_root(old: SpaceEntry, removed: &mut Option<(u64, Option<PageDir>)>) {
+    match removed {
+        Some((sid, directory)) if *sid == old.space_id => {
+            if directory.is_none() {
+                *directory = old.directory;
+            }
+        }
+        _ => *removed = Some((old.space_id, old.directory)),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6936,6 +6950,29 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 break;
             }
         }
+    }
+
+    /// Releases the cached native root of a removed VA space once its last alias is gone and
+    /// no live channel still uses the root.
+    fn release_native_space_root(
+        &self,
+        space_id: u64,
+        directory: Option<PageDir>,
+        gpu: u32,
+        engine: &mut dyn Engine,
+    ) {
+        if space_id == 0 {
+            return;
+        }
+        if self.space_handle_with(space_id, |_, _| true).is_some() {
+            return;
+        }
+        if let Some(dir) = directory {
+            if dir.sysmem || self.channels.root_in_use(gpu, dir.address, false) {
+                return;
+            }
+        }
+        engine.release_native_space_pdb(gpu, space_id);
     }
 
     fn space_slot(&self, client: u32, handle: u32) -> Option<usize> {
@@ -8184,6 +8221,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -9430,13 +9468,46 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .any(|rec| rec.client == client && (rec.gpu == gpu_id || rec.phys_gpu == gpu_id))
     }
     pub fn remove_client(&mut self, os: &mut dyn OsMemory, client: u32) {
+        self.remove_client_inner(os, client, None);
+    }
+
+    pub fn remove_client_with_engine(
+        &mut self,
+        os: &mut dyn OsMemory,
+        client: u32,
+        engine: &mut dyn Engine,
+    ) {
+        self.remove_client_inner(os, client, Some(engine));
+    }
+
+    fn remove_client_inner(
+        &mut self,
+        os: &mut dyn OsMemory,
+        client: u32,
+        mut engine: Option<&mut dyn Engine>,
+    ) {
         if client == 0 {
             return;
         }
         if self.spaces_live > 0 {
             for idx in 0..self.spaces.len() {
                 if self.spaces[idx].is_some_and(|entry| entry.client == client) {
-                    let _ = self.clear_space_slot(idx);
+                    let removed = self.clear_space_slot(idx);
+                    if let Some(old) = removed {
+                        let gpu = self
+                            .find(client, old.handle)
+                            .map(|e| e.gpu_id)
+                            .or_else(|| self.ancestor_device(client, old.handle).map(|d| d.gpu_id))
+                            .unwrap_or(0);
+                        if let Some(engine) = engine.as_mut() {
+                            self.release_native_space_root(
+                                old.space_id,
+                                old.directory,
+                                gpu,
+                                &mut **engine,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -9510,6 +9581,24 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
     fn remove(&mut self, client: u32, handle: u32) -> Option<Entry> {
+        self.remove_inner(client, handle, None)
+    }
+
+    pub fn remove_with_engine(
+        &mut self,
+        client: u32,
+        handle: u32,
+        engine: &mut dyn Engine,
+    ) -> Option<Entry> {
+        self.remove_inner(client, handle, Some(engine))
+    }
+
+    fn remove_inner(
+        &mut self,
+        client: u32,
+        handle: u32,
+        mut engine: Option<&mut dyn Engine>,
+    ) -> Option<Entry> {
         let entry = self.entry_slot(client, handle).and_then(|slot| {
             let entry = self.entries.clear_slot(slot)?;
             self.entry_index.remove(client, handle, slot);
@@ -9521,14 +9610,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         });
         if entry.is_none_or(|e| e.kind != Kind::Memory) {
             let mut removed_sid = 0u64;
+            let mut removed_native = None;
             while let Some(s_slot) = self.space_slot(client, handle) {
                 if let Some(old) = self.clear_space_slot(s_slot) {
                     removed_sid = old.space_id;
+                    incoming_space_root(old, &mut removed_native);
                 }
             }
             if removed_sid != 0 {
                 let gpu = entry.map_or(0, |e| e.gpu_id);
                 self.refresh_virtual_roots_for_space(gpu, removed_sid);
+                if let Some((sid, directory)) = removed_native {
+                    if let Some(engine) = engine.as_mut() {
+                        self.release_native_space_root(sid, directory, gpu, &mut **engine);
+                    }
+                }
             }
             if let Some(dev) = entry.filter(|e| e.kind == Kind::Device) {
                 if dev.default_space_id != 0 {
@@ -9563,8 +9659,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 /// The space a device of VA mode 0 or 1 is constructed with, on its chip's format: what
 /// stock's `pDevice->pVASpace` is, for the client's view and for the instance block alike.
 fn device_default_space(gpus: &GpuTable, device: &Entry) -> VaSpace {
-    gpus.facts(device.gpu_id)
-        .map_or(VaSpace::DEVICE_DEFAULT, GpuFacts::default_space)
+    let mut space = gpus
+        .facts(device.gpu_id)
+        .map_or(VaSpace::DEVICE_DEFAULT, GpuFacts::default_space);
+    if device.default_va_limit != 0 {
+        space.limit = device.default_va_limit;
+    }
+    space
 }
 
 /// The other objects of a client as the channel classes look them up.
@@ -9783,10 +9884,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         // (RETRY_PTE_ALLOC_IN_SYS, VASPACE_PTABLE_PMA_MANAGED) do not change its geometry.
         // Before this, such a device was answered NOT_SUPPORTED by 0x801806, which aborted
         // libEGL_nvidia's 3D context creation (NV01_DEVICE_0 flags 0x100c, 1 TiB) with
-        // EGL_BAD_ALLOC. Validate the bound now; the exact limit is not kept on the entry
-        // yet (the space is the chip default 49-bit geometry). SHARED_MANAGEMENT/BIG_PAGE
-        // flags stay unsupported.
-        let custom_va_space = if share == object.client
+        // EGL_BAD_ALLOC. Validate the bound now and keep the resulting geometry on the entry
+        // for va_caps, channel resolution, aliases and virtual allocations.
+        // SHARED_MANAGEMENT/BIG_PAGE flags stay unsupported.
+        let custom_space = if share == object.client
             && flags & DEVICE_FLAG_VASPACE_SIZE != 0
             && flags & !DEVICE_FLAG_PLACEMENT == 0
         {
@@ -9797,15 +9898,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 ),
                 |facts| (facts.mmu_format(), facts.default_big_page()),
             );
-            if let Err(st) = vaspace::device_space(format, big_page, va_size) {
-                return st;
+            match vaspace::device_space(format, big_page, va_size) {
+                Ok(space) => Some(space),
+                Err(st) => return st,
             }
-            true
         } else {
-            false
+            None
         };
+        let custom_va_space = custom_space.is_some();
         let custom_geometry = custom_va_space;
-        let (default_space_id, default_pdb, default_va_geometry) =
+        let (default_space_id, default_pdb, default_va_geometry, default_va_limit) =
             if share != 0 && share != object.client {
                 self.classes
                     .shared_device_with_default_space(share, gpu_id)
@@ -9814,14 +9916,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                             owner.default_space_id,
                             owner.default_pdb,
                             default_geometry && owner.default_va_geometry,
+                            owner.default_va_limit,
                         )
                     })
-                    .unwrap_or_else(|| (self.classes.alloc_space_id(), None, va_plain))
+                    .unwrap_or_else(|| (self.classes.alloc_space_id(), None, va_plain, 0))
             } else {
                 // hClientShare == 0 names the GPU's global space, not this device's own space.
                 let known_geometry =
                     va_plain || (share == object.client && (default_geometry || custom_geometry));
-                (self.classes.alloc_space_id(), None, known_geometry)
+                (
+                    self.classes.alloc_space_id(),
+                    None,
+                    known_geometry,
+                    custom_space.map_or(0, |space| space.limit),
+                )
             };
         self.classes.insert(Entry {
             client: object.client,
@@ -9836,6 +9944,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             va_mode: get(params, 48),
             va_plain,
             default_va_geometry,
+            default_va_limit,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb,
@@ -9878,6 +9987,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -11541,6 +11651,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -11749,6 +11860,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -12350,8 +12462,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_NVDEC_GM107
             | channel::CLASS_NVENC_GM107
             | channel::CLASS_NVDEC_GP104
-            | channel::CLASS_NVDEC
             | channel::CLASS_NVENC_GP104
+            | channel::CLASS_NVDEC_PASCAL
+            | channel::CLASS_NVENC_PASCAL
+            | channel::CLASS_NVDEC
             | channel::CLASS_NVENC => self.engine_object(object, params),
             event::CLASS_OS_EVENT
             | event::CLASS_KERNEL_CALLBACK
@@ -12532,10 +12646,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let space_pdb_opt = match resolved_dir {
                         Ok(Some((_, dir))) if dir.sysmem => None,
                         Ok(Some((_, dir))) => Some(dir.address),
-                        // Destroy has no engine handle to allocate/query a native per-space
-                        // root; sparse virtual reservations are still recorded under the
-                        // default-key `(gpu, 0)` stamp, so cleanup matches allocation.
-                        Ok(None) => Some(0),
+                        // A native `GPU_NEW` space without a recorded directory never acquired
+                        // a per-space root; never substitute the shared default root (0), which
+                        // would clear unrelated default-space mappings at the same VA.
+                        Ok(None) => {
+                            let native_new = self
+                                .classes
+                                .find_space_entry(object.client, space)
+                                .is_some_and(|entry| {
+                                    matches!(
+                                        entry.space,
+                                        Constructed::New(space) if space.native_default_root
+                                    )
+                                });
+                            if native_new {
+                                None
+                            } else {
+                                Some(0)
+                            }
+                        }
                         Err(_) => None,
                     };
                     let space_id = self.classes.resolve_space_id(
@@ -12819,10 +12948,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             );
         }
         if object.client == object.handle {
-            self.classes.remove_client(self.os, object.client);
+            self.classes
+                .remove_client_with_engine(self.os, object.client, &mut *self.engine);
             return;
         }
-        let Some(entry) = self.classes.remove(object.client, object.handle) else {
+        let Some(entry) =
+            self.classes
+                .remove_with_engine(object.client, object.handle, &mut *self.engine)
+        else {
             return;
         };
         if entry.kind == Kind::SemaphoreSurface && entry.instance != 0 {
@@ -15607,6 +15740,7 @@ mod waiter_tests {
             va_mode: 0,
             va_plain: true,
             default_va_geometry: true,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: pdb,
@@ -15629,6 +15763,7 @@ mod waiter_tests {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -15917,6 +16052,7 @@ mod waiter_tests {
             va_mode: 0,
             va_plain: true,
             default_va_geometry: true,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: pdb,
@@ -16118,6 +16254,7 @@ mod lowest_indexed_slot_tests {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -16310,6 +16447,7 @@ mod lowest_indexed_slot_tests {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: Some(pdb_a),

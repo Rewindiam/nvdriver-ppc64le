@@ -1228,6 +1228,9 @@ pub(crate) struct Rtos {
     margin_uv: u32,
     /// Step 15: the rung the card is at (`NO_RUNG` before the ladder), held until `release`.
     rung: u32,
+    /// True only when `rung` was reached with a confirmed arrival (`Moved::Arrived`); a
+    /// recorded destination left unverified must keep descent "not clean" (`stuck`).
+    rung_verified: bool,
     holding: bool,
     hold_ns: u64,
     /// The guard window's voltages the ladder was checked against.
@@ -1454,6 +1457,7 @@ impl RtosStorage {
             (&raw mut (*rtos).hold_limit_s).write(hold_limit_s);
             (&raw mut (*rtos).margin_uv).write(margin_uv);
             (&raw mut (*rtos).rung).write(NO_RUNG);
+            (&raw mut (*rtos).rung_verified).write(false);
             (&raw mut (*rtos).holding).write(false);
             (&raw mut (*rtos).hold_ns).write(0);
             (&raw mut (*rtos).ladder_cap_uv).write([0; point::RAILS]);
@@ -3426,6 +3430,7 @@ impl Rtos {
             }
         };
         self.rung = from.map_or(NO_RUNG, |rung| rung as u32);
+        self.rung_verified = from.is_some_and(|rung| reached == Some(rung));
         note(pci, note::LADDER_SUMMARY, top as u32);
         note(pci, note::LADDER_SUMMARY, reached.map_or(NO_RUNG, |rung| rung as u32));
         note(pci, note::LADDER_SUMMARY, self.rung);
@@ -3891,6 +3896,7 @@ impl Rtos {
     ) -> Result<(usize, bool), i32> {
         let mut summary = Summary::default();
         let (mut rung, mut at, mut clean) = (rung, at, true);
+        let mut verified = self.rung == rung as u32 && self.rung_verified;
         while rung > 0 && !summary.stopped {
             let to = rung - 1;
             let moved = self.rung_move(
@@ -3905,9 +3911,12 @@ impl Rtos {
                 &mut summary,
             )?;
             match moved {
-                Moved::Arrived(point) => (rung, at) = (to, point),
+                Moved::Arrived(point) => {
+                    (rung, at) = (to, point);
+                    verified = true;
+                }
                 Moved::Sent(point, _) | Moved::HeldLow(point) => {
-                    (rung, at, clean) = (to, point, false)
+                    (rung, at, clean, verified) = (to, point, false, false)
                 }
                 Moved::NotSent => {
                     clean = false;
@@ -3916,7 +3925,8 @@ impl Rtos {
             }
         }
         self.rung = rung as u32;
-        Ok((rung, clean && rung == 0))
+        self.rung_verified = verified;
+        Ok((rung, clean && rung == 0 && verified))
     }
 
     /// Back to rung 0 from `rung` (the card at `at`): with the plan in one move, clocks first
@@ -3952,12 +3962,14 @@ impl Rtos {
             check,
             &mut summary,
         )?;
-        let (after, clean) = match moved {
-            Moved::Arrived(_) => (0, true),
-            Moved::Sent(..) | Moved::HeldLow(_) => (0, false),
-            Moved::NotSent => (rung, false),
+        let was_verified = self.rung == rung as u32 && self.rung_verified;
+        let (after, clean, verified) = match moved {
+            Moved::Arrived(_) => (0, true, true),
+            Moved::Sent(..) | Moved::HeldLow(_) => (0, false, false),
+            Moved::NotSent => (rung, false, was_verified),
         };
         self.rung = after as u32;
+        self.rung_verified = verified;
         Ok((after, clean))
     }
 
@@ -4663,6 +4675,8 @@ impl Rtos {
         let AfterLeg { rung, code, then } = move_watch::after_leg(leg, end);
         if let Some(rung) = rung {
             self.rung = rung as u32;
+            // A destination recorded after a failed arrival is not a confirmed rung.
+            self.rung_verified = matches!(end, LegEnd::Arrived) && rung == leg.rungs().1;
         }
         let (from, to) = (leg.from, leg.to);
         let blocked = gp100_app_clock::Blocked {
