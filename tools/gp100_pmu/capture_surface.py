@@ -34,7 +34,7 @@ HPQ_OFFSET, LPQ_OFFSET, MSGQ_OFFSET = 0x200, 0x8200, 0x10200
 COMMAND_ELEMENT, MESSAGE_ELEMENT, ELEMENTS = 0x800, 0x40, 16
 REQUEST_OFFSET = 0x14             # pmu_fbq::REQUEST_OFFSET
 QUEUE_DUMP_OFFSET = HPQ_OFFSET
-QUEUE_DUMP_BYTES = MSGQ_OFFSET - HPQ_OFFSET  # 0x10000: HPQ + LPQ
+QUEUE_DUMP_BYTES = MSGQ_OFFSET + ELEMENTS * MESSAGE_ELEMENT - HPQ_OFFSET  # 0x10400: HPQ + LPQ + MSGQ
 
 # IMAGE_ENTRIES member records (gp100_replay.rs:110-135): (stock, unit, class, offset, size)
 MEMBER_ENTRIES = [
@@ -178,6 +178,11 @@ def find_surface(mm, vram, scan_timeout, progress=True):
     return uniq, scanned
 
 
+def candidate_confirmed(ok_self, perf_ok):
+    """A surface candidate must have the self-pointer and at least one PERF/PMGR signature."""
+    return bool(ok_self and perf_ok >= 1)
+
+
 def describe_queues(mm, base):
     """Parse HPQ/LPQ/MSGQ elements in the surface (to find the latest requests and #11/#24/#40 bodies)."""
     out = {"hpq": [], "lpq": [], "msgq": []}
@@ -212,16 +217,51 @@ def describe_queues(mm, base):
     return out
 
 
+def selftest():
+    assert QUEUE_DUMP_BYTES == MSGQ_OFFSET + ELEMENTS * MESSAGE_ELEMENT - HPQ_OFFSET == 0x10400
+    buf = bytearray(SURFACE_BYTES)
+    # put a recognizable MSGQ element at index 3 and an LPQ request at index 2
+    msg_off = MSGQ_OFFSET + 3 * MESSAGE_ELEMENT
+    buf[msg_off: msg_off + 4] = b"\xaa\xbb\xcc\xdd"
+    lpq_off = LPQ_OFFSET + 2 * COMMAND_ELEMENT
+    buf[lpq_off + REQUEST_OFFSET + 1] = 0x0D
+    buf[lpq_off + REQUEST_OFFSET + 2] = 0x0B
+    data = bytes(buf)
+    q = describe_queues(data, 0)
+    assert [r["index"] for r in q["msgq"]] == [3], q["msgq"]
+    assert q["msgq"][0]["offset"] == msg_off
+    assert [r["index"] for r in q["lpq"]] == [2], q["lpq"]
+    assert q["lpq"][0]["request_unit"] == 0x0D
+    # queue-only artifact covers HPQ..end of MSGQ, including the captured MSGQ bytes
+    qdump = data[QUEUE_DUMP_OFFSET: QUEUE_DUMP_OFFSET + QUEUE_DUMP_BYTES]
+    assert len(qdump) == 0x10400
+    msg_rel = msg_off - QUEUE_DUMP_OFFSET
+    assert qdump[msg_rel: msg_rel + 4] == b"\xaa\xbb\xcc\xdd"
+    # zero-filled VRAM: self-pointer 0 == base 0 matches, but with no PERF/PMGR signatures it is rejected
+    ok_self, perf_ok, _member_ok, _details = surface_signature(bytes(SURFACE_BYTES), 0)
+    assert ok_self is True and perf_ok == 0
+    assert candidate_confirmed(ok_self, perf_ok) is False
+    assert candidate_confirmed(True, 1) is True
+    assert candidate_confirmed(False, 9) is False
+    print("SELFTEST OK", json.dumps({"queue_dump_bytes": QUEUE_DUMP_BYTES, "msgq_index": 3, "lpq_index": 2}))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Dump the P100 PMU super-surface from BAR1 (read-only)")
-    ap.add_argument("--bdf", required=True, help="PCI BDF, e.g. 0000:02:00.0")
-    ap.add_argument("--out", required=True, help="output directory for dumps")
+    ap.add_argument("--bdf", help="PCI BDF, e.g. 0000:02:00.0")
+    ap.add_argument("--out", help="output directory for dumps")
     ap.add_argument("--base", default=None, help="known FB address of the surface (hex), skip the scan")
     ap.add_argument("--scan-timeout", type=int, default=240, help="VRAM scan timeout, s (0 = none)")
     ap.add_argument("--label", default="", help="label in meta (e.g. bound/unbound)")
     ap.add_argument("--no-queue-dump", action="store_true")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--selftest", action="store_true", help="offline self-test (no BAR1 access)")
     args = ap.parse_args(argv)
+    if args.selftest:
+        return selftest()
+    if not (args.bdf and args.out):
+        ap.error("--bdf and --out are required (or --selftest)")
 
     outdir = Path(args.out)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -239,7 +279,7 @@ def main(argv=None):
             if not args.quiet:
                 print(f"{args.bdf}: base=0x{base:x} self={ok_self} perf={perf_ok}/9 member={member_ok}/{len(MEMBER_ENTRIES)}")
                 print(json.dumps(details, indent=2, ensure_ascii=False))
-            if not (ok_self and perf_ok >= 1):
+            if not candidate_confirmed(ok_self, perf_ok):
                 die(f"--base 0x{base:x}: signatures do not confirm the surface (self={ok_self}, perf={perf_ok}/9)", 3)
             candidates = [base]
         else:
@@ -259,6 +299,9 @@ def main(argv=None):
         if not args.quiet:
             print(f"{args.bdf}: selected surface base=0x{base:x}: self={ok_self} perf={perf_ok}/9 "
                   f"member={member_ok}/{len(MEMBER_ENTRIES)}; candidates total {len(candidates)}")
+        if not candidate_confirmed(ok_self, perf_ok):
+            die(f"{args.bdf}: selected base=0x{base:x} rejected: signatures do not confirm the surface "
+                f"(self={ok_self}, perf={perf_ok}/9); no dump written", 3)
         if perf_ok < 5:
             print(f"WARNING: {args.bdf}: only {perf_ok}/9 PERF/PMGR signatures — "
                   f"stock may not have finished init or the layout differs", file=sys.stderr)
@@ -284,7 +327,7 @@ def main(argv=None):
         if not args.no_queue_dump:
             qbin_path = outdir / f"queue-elements-{bus}.bin"
             qbin_path.write_bytes(data[QUEUE_DUMP_OFFSET: QUEUE_DUMP_OFFSET + QUEUE_DUMP_BYTES])
-            queue_info = describe_queues(mm, base)
+            queue_info = describe_queues(data, 0)
             (outdir / f"queues-{bus}.json").write_text(
                 json.dumps(queue_info, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
             if not args.quiet:

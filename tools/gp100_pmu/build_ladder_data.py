@@ -523,6 +523,7 @@ def analyze_card(card_dir, sample_dir, bus, root, extra_dirs, smi_rows_all):
         "hash41": hash41,
         "smi_samples": len(smi_rows), "regs_samples": len(regs),
         "window": parse_window_log(root / "window.log"),
+        "ladder_fits": {"all_ok": None, "records": []},
         "warnings": [],
     }
     warnings = result["warnings"]
@@ -698,7 +699,7 @@ def rust_snippets(result):
             + f", cap={h['cap_values']}, top={h['top_values']}\n"
             f"// own_range={rng}; evaluated_difference=range[1][0]-range[0][0]={h['ladder_difference_uv']} uV, "
             f"differences={h['difference_values']} (deviation {h['difference_max_deviation_uv']} <= {EVAL_DIFF_TOL}), "
-            f"ladder_fits_all_ok={result['ladder_fits']['all_ok']}\n"
+            f"ladder_fits_all_ok={(result.get('ladder_fits') or {}).get('all_ok')}\n"
             f"(0, 0x{bus}, 0, 0) => Some([[{rng[0][0]}, {rng[0][1]}], [{rng[1][0]}, {rng[1][1]}]]),")
     stable = result.get("rungs_stable") or []
     if stable:
@@ -731,6 +732,22 @@ def rust_snippets(result):
         todos.append("second_point_uv (1037 MHz) not confirmed (readback at -ac 1037 only)")
     out["todos"] = "\n".join("// TODO: " + t for t in todos)
     return out
+
+
+def clean_managed_snippets(rust_dir, buses=("02", "03")):
+    """Remove managed snippet files for the given buses; leave unrelated files alone."""
+    rust_dir = Path(rust_dir)
+    for bus in buses:
+        for stale in rust_dir.glob(f"{bus}_*.txt"):
+            stale.unlink()
+
+
+def write_rust_snippets(rust_dir, bus, result):
+    """Write current snippets, replacing the managed set for this bus."""
+    rust_dir = Path(rust_dir)
+    clean_managed_snippets(rust_dir, (bus,))
+    for name, text in rust_snippets(result).items():
+        (rust_dir / f"{bus}_{name}.txt").write_text(text + "\n", encoding="utf-8")
 
 
 def selftest():
@@ -790,6 +807,23 @@ def selftest():
             "nafll": {"GPC": {"ndiv": 32}, "XBAR": {"ndiv": 61}, "SYS": {"ndiv": 66}}}) + "\n")
         smi_all = parse_smi_rows(load_jsonl(sample / "smi.jsonl"), "02")
         res = analyze_card(card, sample, "02", root, [], smi_all)
+        # #56: stale managed snippets are removed, unrelated files are preserved
+        rust_dir = root / "out" / "rust"
+        rust_dir.mkdir(parents=True)
+        (rust_dir / "02_stale.txt").write_text("old\n", encoding="utf-8")
+        (rust_dir / "02_keep.bin").write_text("x\n", encoding="utf-8")
+        keep = rust_dir / "03_other.txt"
+        keep.write_text("other\n", encoding="utf-8")
+        (rust_dir / "notes.txt").write_text("keep\n", encoding="utf-8")
+        clean_managed_snippets(rust_dir)
+        assert not (rust_dir / "03_other.txt").exists()
+        assert (rust_dir / "notes.txt").exists()
+        assert (rust_dir / "02_keep.bin").exists()
+        (rust_dir / "02_stale.txt").write_text("old\n", encoding="utf-8")
+        write_rust_snippets(rust_dir, "02", res)
+        assert not (rust_dir / "02_stale.txt").exists()
+        assert (rust_dir / "02_evaluated_range.txt").exists()
+        assert (rust_dir / "02_ladder.txt").exists()
         assert res["first_point_uv"] == [706250, 712500], res["first_point_uv"]
         assert res["duty_cap_from_first"] == 66
         assert res["hash41"]["own_range"] == [[700100, 700100], [705100, 705100]]
@@ -800,6 +834,18 @@ def selftest():
         assert res["plan_top_khz"] == 2379000
         assert res["stage2_2657_present"] is False
         assert res["outer_limit_uv_from_target"] is None
+        # #55: hash41-only window (no CLK SET points) still produces the snippet
+        card2 = root / "03"
+        card2.mkdir()
+        (card2 / "hash41.jsonl").write_text(json.dumps({
+            "t": 2.5, "words": [EVAL_CAP_UV, 700100, EVAL_TOP_UV, EVAL_CAP_UV, 705100, EVAL_TOP_UV],
+            "valid": True}) + "\n")
+        (card2 / "queue-events.jsonl").write_text("")
+        res2 = analyze_card(card2, sample, "03", root, [], [])
+        assert res2["ladder_fits"] == {"all_ok": None, "records": []}, res2["ladder_fits"]
+        snippets2 = rust_snippets(res2)
+        assert "evaluated_range" in snippets2
+        assert "ladder_fits_all_ok=None" in snippets2["evaluated_range"]
         print("SELFTEST OK", json.dumps({"own_range": res["hash41"]["own_range"],
                                          "ladder_uv": res["hash41"]["ladder_difference_uv"],
                                          "rungs": gpc}))
@@ -826,6 +872,7 @@ def main(argv=None):
     out = Path(args.out) if args.out else root
     rust_dir = out / "rust"
     rust_dir.mkdir(parents=True, exist_ok=True)
+    clean_managed_snippets(rust_dir)
     all_res = {}
     for bus in ("02", "03"):
         card = root / bus
@@ -838,8 +885,7 @@ def main(argv=None):
                 smi_all = smi_all + parse_smi_rows(load_jsonl(ex_smi), bus)
         res = analyze_card(card, sample_dir, bus, root, extra_dirs, smi_all)
         all_res[bus] = res
-        for name, text in rust_snippets(res).items():
-            (rust_dir / f"{bus}_{name}.txt").write_text(text + "\n", encoding="utf-8")
+        write_rust_snippets(rust_dir, bus, res)
         h = res.get("hash41")
         print(f"bus {bus}: points={len(res.get('points', []))} rungs={len(res.get('rungs', []))} "
               f"stable={len(res.get('rungs_stable', []))} hash41={(h['count'] if h else 0)} "

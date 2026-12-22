@@ -12,11 +12,23 @@ distribution: `tools/extract_gv100_firmware.py`.
 
 | Script | Purpose |
 |---|---|
-| `capture_surface.py` | Capture the P100 PMU super-surface (22 member records) from your card. |
+| `capture_surface.py` | Read-only capture of the P100 PMU super-surface (22 member records) from BAR1 of your card. |
 | `build_replay.py` | Build `gp100-replay-<bus>.bin` (GP1RPLY2: 16-byte header, 25 entries with per-entry CRC32 and data) from captured records; `--check` validates an image. |
 | `build_ladder_data.py` | Build `ladder_data.json` (ladder rungs, evaluated ranges, first point, duty cap, guard, outer limit) from measured points. |
-| `capture_ladder_stock.py` | Measure the ladders on your card (stops STRATA, loads the stock 580 driver, runs the workload, records points, restores). |
-| `stock_load.py` | Workload for the ladder measurements (6 × 250 tokens through STRATA). |
+| `capture_ladder_stock.py` | Read-only capture on a card already running the stock 580 driver. Modes: `surface` (dump the super-surface), `sniff` (poll HPQ/LPQ/MSGQ queue elements and record request changes), `sample` (sample BAR0 registers and `nvidia-smi`). |
+| `stock_load.py` | Standalone short CUDA FMA burn workload (`--seconds`) launched by the external orchestration during ladder capture, not by the capture scripts. |
+
+`capture_ladder_stock.py` is read-only: it only opens sysfs resource files
+`O_RDONLY`, polls memory/registers and `nvidia-smi`, and writes files under
+`--out`. It does **not** stop STRATA, load or unload drivers, run workloads or
+restore services.
+
+External orchestration is required around the capture: a window script (run by
+the operator) stops STRATA, switches the card to the stock 580 driver, starts
+`capture_ladder_stock.py surface`/`sniff`/`sample` (using `--ready-file` after
+the baseline queue snapshot), runs the workload (`stock_load.py`),
+then reloads `nvidia_rs` firmware/modules and restarts STRATA. See the
+capture window logs for the exact sequence.
 
 Recorded per-card tables are device-specific: a PCI address is not a card
 identity, so the driver withholds them by default (`gp100_pmu_ladder=1`) and

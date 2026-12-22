@@ -9,8 +9,11 @@ Not run on the server (py_compile only).
 import argparse
 import ctypes
 import json
+import math
 import sys
 import time
+
+U64_MAX = (1 << 64) - 1
 
 PTX = r"""
 .version 6.0
@@ -51,13 +54,44 @@ LOOP:
 """
 
 
+def seconds_to_ns(seconds):
+    """Convert --seconds to u64 nanoseconds; raise ValueError if not finite/nonnegative/representable."""
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("--seconds must be a finite nonnegative number")
+    duration_ns = int(seconds * 1e9)
+    if duration_ns < 0 or duration_ns > U64_MAX:
+        raise ValueError("--seconds is not representable as 64-bit nanoseconds")
+    return duration_ns
+
+
+def selftest():
+    assert seconds_to_ns(0) == 0
+    assert seconds_to_ns(5) == 5_000_000_000
+    assert seconds_to_ns(1e9) == 10**18 <= U64_MAX
+    for bad in (-1, -0.5, float("nan"), float("inf"), float("-inf"), 1e12, 2e10):
+        try:
+            seconds_to_ns(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"invalid --seconds accepted: {bad!r}")
+    print("SELFTEST OK", json.dumps({"u64_max": U64_MAX}))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--devices", default="0,1")
     ap.add_argument("--seconds", type=float, default=5.0)
     ap.add_argument("--blocks", type=int, default=56)
     ap.add_argument("--threads", type=int, default=256)
+    ap.add_argument("--selftest", action="store_true", help="offline validation self-test")
     args = ap.parse_args(argv)
+    if args.selftest:
+        return selftest()
+    try:
+        duration_ns = seconds_to_ns(args.seconds)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     cu = ctypes.c_int
     u32 = ctypes.c_uint
@@ -95,7 +129,6 @@ def main(argv=None):
         return 2
     results = []
     img = ctypes.create_string_buffer(PTX.encode() + b"\x00")
-    duration_ns = int(args.seconds * 1e9)
     for text in args.devices.split(","):
         if not text.strip():
             continue
