@@ -11,7 +11,7 @@ use crate::inventory;
 use crate::mmu::ramin::Aperture;
 use crate::resources;
 use crate::rmapi::cache::{self, ControlCache, SYSTEM_INSTANCE};
-use crate::rmapi::channel::{self, Engine, NoEngine};
+use crate::rmapi::channel::{self, Engine, NoEngine, PageDir};
 use crate::rmapi::client::{self, AttachedGpu, ProbedGpu, SystemView, UserWrites};
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::escape::{self, Route};
@@ -2044,6 +2044,87 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes).
     /// `flags` is at `+0x20`, `flags2` at `+0x24`, `kindOverride` at `+0x28`,
     /// `dmaOffset` at `+0x30`, `status` at `+0x38`.
+    /// Upper VA limit of the target space: an explicit space keeps its geometry, a device
+    /// default space its `VASPACE_SIZE` limit, otherwise the architecture VA limit.
+    #[inline(never)]
+    fn space_limit_for_map(
+        &self,
+        client: u32,
+        va_space_handle: u32,
+        dev_handle: u32,
+        dma: u32,
+    ) -> u64 {
+        if va_space_handle != 0 {
+            self.classes
+                .space(client, va_space_handle)
+                .map_or(crate::mmu::v2_map::VA_LIMIT, |space| space.limit)
+        } else {
+            self.classes
+                .ancestor_device(client, dev_handle)
+                .or_else(|| self.classes.ancestor_device(client, dma))
+                .map_or(crate::mmu::v2_map::VA_LIMIT, |device| {
+                    if device.default_va_limit != 0 {
+                        device.default_va_limit
+                    } else {
+                        crate::mmu::v2_map::VA_LIMIT
+                    }
+                })
+        }
+    }
+
+    /// Resolves the per-space native root for an explicit `native_default_root` VA space after
+    /// the request was validated (PR #2277 #51); records the root on the space so sparse
+    /// cleanup and teardown find it. Out of line to keep `map_memory_dma`'s frame bounded.
+    #[inline(never)]
+    fn reserve_native_space_pdb(
+        &mut self,
+        client: u32,
+        va_space_handle: u32,
+        space_id: u64,
+        space_pdb: u64,
+        gpu: u32,
+        engine: &mut dyn Engine,
+    ) -> Result<u64, NvStatus> {
+        if space_pdb != 0
+            || va_space_handle == 0
+            || !self
+                .classes
+                .space(client, va_space_handle)
+                .is_some_and(|s| s.native_default_root)
+        {
+            return Ok(space_pdb);
+        }
+        let space_gpu = self
+            .classes
+            .find(client, va_space_handle)
+            .map(|e| e.gpu_id)
+            .or_else(|| {
+                self.classes
+                    .ancestor_device(client, va_space_handle)
+                    .map(|d| d.gpu_id)
+            })
+            .unwrap_or(0);
+        if space_gpu != 0 && space_gpu != gpu {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        match engine.native_space_pdb(space_gpu, space_id) {
+            Ok(Some(pdb)) => {
+                let _ = self.classes.set_split_vas_directory(
+                    client,
+                    va_space_handle,
+                    Some(PageDir {
+                        address: pdb,
+                        entries: 0,
+                        sysmem: false,
+                    }),
+                );
+                Ok(pdb)
+            }
+            Ok(None) => Err(status::NO_MEMORY),
+            Err(st) => Err(st),
+        }
+    }
+
     fn map_memory_dma(
         &mut self,
         os: &mut dyn OsMemory,
@@ -2114,7 +2195,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let space_id = self
             .classes
             .resolve_space_id(client, va_space_handle, dev_handle, dma);
-        let (mut space_dir_gpu, mut space_pdb) = match self
+        let (space_dir_gpu, mut space_pdb) = match self
             .classes
             .resolve_space_page_dir_checked_with_gpu(client, va_space_handle, dev_handle, dma)
         {
@@ -2123,33 +2204,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(None) => (0, 0),
             Err(st) => return st,
         };
-        // P0-3: on a pre-GSP GPU an explicit native space (`native_default_root`) gets its own
-        // root page directory in VRAM instead of sharing the GPU default root, so two clients
-        // cannot collide at the same VA (0x51 NO_MEMORY in the shared default root). This runs
-        // before any VA accounting so records key `(gpu, space_pdb)` per space.
-        if space_pdb == 0
-            && va_space_handle != 0
-            && self
-                .classes
-                .space(client, va_space_handle)
-                .is_some_and(|s| s.native_default_root)
-        {
-            let space_gpu = self
-                .classes
-                .find(client, va_space_handle)
-                .map(|e| e.gpu_id)
-                .or_else(|| {
-                    self.classes
-                        .ancestor_device(client, va_space_handle)
-                        .map(|d| d.gpu_id)
-                })
-                .unwrap_or(0);
-            let Some(pdb) = engine.native_space_pdb(space_gpu, space_id) else {
-                return status::NO_MEMORY;
-            };
-            space_dir_gpu = space_gpu;
-            space_pdb = pdb;
-        }
         let (mem_h, ctx_off) = self.classes.resolve_memory_with_offset(client, handle);
         let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
             return status::INVALID_ARGUMENT;
@@ -2243,6 +2297,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
+        space_pdb = match self.reserve_native_space_pdb(
+            client,
+            va_space_handle,
+            space_id,
+            space_pdb,
+            gpu,
+            engine,
+        ) {
+            Ok(pdb) => pdb,
+            Err(st) => return st,
+        };
         // Without GSP-RM, scope cross-client overlap checks to the target hardware page
         // directory: `(gpu, 0)` is the shared default directory, while `(gpu, space_pdb)`
         // isolates independent externally-owned UVM page directories.
@@ -2321,16 +2386,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
         }
+        let space_limit = self.space_limit_for_map(client, va_space_handle, dev_handle, dma);
         if map_len_aligned != 0 {
             let Some(va_end) = va_aligned.checked_add(map_len_aligned) else {
                 rollback_va_table(self);
                 return status::INVALID_ARGUMENT;
             };
-            if va_end > crate::mmu::v2_map::VA_LIMIT {
+            if va_end > crate::mmu::v2_map::VA_LIMIT || va_end.saturating_sub(1) > space_limit {
                 rollback_va_table(self);
                 return status::INVALID_ARGUMENT;
             }
-        } else if va_aligned >= crate::mmu::v2_map::VA_LIMIT {
+        } else if va_aligned >= crate::mmu::v2_map::VA_LIMIT || va_aligned > space_limit {
             rollback_va_table(self);
             return status::INVALID_ARGUMENT;
         }
@@ -5504,6 +5570,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -5560,6 +5627,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -6098,6 +6166,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -8401,6 +8470,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -9042,6 +9112,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -9100,6 +9171,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -9124,6 +9196,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -9296,6 +9369,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -9375,6 +9449,7 @@ mod version_negotiation_tests {
                     va_mode: 0,
                     va_plain: false,
                     default_va_geometry: false,
+                    default_va_limit: 0,
                     dma_offset: 0,
                     dma_limit: 0,
                     default_pdb: None,
@@ -9399,6 +9474,7 @@ mod version_negotiation_tests {
                     va_mode: 0,
                     va_plain: false,
                     default_va_geometry: false,
+                    default_va_limit: 0,
                     dma_offset: 0,
                     dma_limit: 0,
                     default_pdb: None,

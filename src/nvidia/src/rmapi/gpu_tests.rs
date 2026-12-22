@@ -1138,7 +1138,10 @@ fn device_default_va_caps_with_pte_retry() {
         u64::from_le_bytes(alias_block[40..48].try_into().unwrap()),
         0x10_0000
     );
-    assert!(u64::from_le_bytes(alias_block[8..16].try_into().unwrap()) >= 1u64 << 40);
+    assert_eq!(
+        u64::from_le_bytes(alias_block[8..16].try_into().unwrap()),
+        (1u64 << 40) - 0x10_0000
+    );
     // A named VASpace handle asked through 0x801806 still resolves and answers the same.
     let mut alias_request2 = [0u8; 32];
     alias_request2[0..4].copy_from_slice(&client.to_le_bytes());
@@ -7485,6 +7488,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -7509,6 +7513,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -7548,6 +7553,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -8710,6 +8716,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -8734,6 +8741,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -8795,6 +8803,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -12490,6 +12499,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -12525,6 +12535,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -17653,17 +17664,21 @@ mod pr10_tests {
         fn default_page_dir(&mut self, _: u32) -> Option<u64> {
             self.allow_channel_alloc.then_some(0x7_fdf6_4000)
         }
-        fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Option<u64> {
+        fn native_space_pdb(
+            &mut self,
+            gpu: u32,
+            space_id: u64,
+        ) -> Result<Option<u64>, nv_rs_abi::NvStatus> {
             self.native_pdb_calls.push((gpu, space_id));
             if self.fail_native_pdb {
-                return None;
+                return Err(status::NO_MEMORY);
             }
             if let Some(&(_, pdb)) = self.native_pdbs.iter().find(|&&(id, _)| id == space_id) {
-                return Some(pdb);
+                return Ok(Some(pdb));
             }
             let pdb = 0x7_fdf7_0000u64 + space_id * 0x1000;
             self.native_pdbs.push((space_id, pdb));
-            Some(pdb)
+            Ok(Some(pdb))
         }
         fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
             RamfcPolicy {
@@ -29458,6 +29473,7 @@ fn host_side_control_resolves_a_classes_only_device_and_subdevice() {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
