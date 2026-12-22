@@ -936,20 +936,16 @@ void nv_rs_uvm_hold_note(u64 ns)
     nv_rs_hold_note(-1, NV_RS_NOTE_UVM_HOLD, 0, ns);
 }
 
-/* mutex_lock_interruptible(&nv_rs_rmapi_lock) for an ioctl of the file on minor (-1: control). */
-static int nv_rs_rmapi_lock_ioctl(int minor, u32 escape)
+/* An ioctl of the file on minor (-1: control) has taken nv_rs_rmapi_lock, for which it waited
+ * since start (ktime_get_ns()). */
+static void nv_rs_rmapi_lock_wait_note(int minor, u32 escape, u64 start)
 {
-    u64 start = ktime_get_ns();
-    u64 ms;
+    u64 ms = div_u64(ktime_get_ns() - start, NSEC_PER_MSEC);
 
-    if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
-        return -ERESTARTSYS;
-    ms = div_u64(ktime_get_ns() - start, NSEC_PER_MSEC);
     if (ms >= NV_RS_HOLD_NOTE_MIN_MS &&
         atomic_add_unless(&nv_rs_lock_wait_notes, 1, NV_RS_LOCK_WAIT_NOTE_CAP))
         nv_rs_hold_note_print(minor, NV_RS_NOTE_LOCK_WAIT,
                               ((escape & 0xffu) << 24) | (u32)min_t(u64, ms, 0xffffffu));
-    return 0;
 }
 
 #define NV_RS_NV_MAJOR 195
@@ -11480,13 +11476,15 @@ static int nv_rs_rmapi_ctrl_prepare_fallback(struct nv_rs_rmapi_file *context,
                                              const struct nv_rs_request *request,
                                              u8 *top, int *result)
 {
-    u64 addr = 0;
+    u64 addr = 0, lock_start;
     size_t len = 0;
     u32 gpu_access;
     int step;
 
+    lock_start = ktime_get_ns();
     if (nv_rs_rmapi_lock_acquire_interruptible())
         return -ERESTARTSYS;
+    nv_rs_rmapi_lock_wait_note(context->gpu, request->command, lock_start);
     if (context->control)
         owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
     gpu_access = nv_rs_rmapi_gpu_access(access);
@@ -11641,7 +11639,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     u8 params_buf[192];
     u8 *top = NULL, *params = NULL, *nested = NULL;
     u64 address = 0, owner = context->owner, file_owner = context->owner;
-    u64 nested_in = 0, nested_out = 0;
+    u64 nested_in = 0, nested_out = 0, lock_start;
     size_t length = 0, nested_len = 0;
     u32 write_count = 0, index, build_major = 0;
     bool reply_copied = true;
@@ -11784,10 +11782,12 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             goto out;
         }
         if (length == 368u) {
+            lock_start = ktime_get_ns();
             if (nv_rs_rmapi_lock_acquire_interruptible()) {
                 result = -ERESTARTSYS;
                 goto out;
             }
+            nv_rs_rmapi_lock_wait_note(context->gpu, request.command, lock_start);
             if (context->control)
                 owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
             owner_resolved = true;
@@ -11893,10 +11893,12 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     result = nv_rs_rmapi_hint_for_build_version(file_owner, request.command, top, request.size);
     if (result)
         goto out;
+    lock_start = ktime_get_ns();
     if (nv_rs_rmapi_lock_acquire_interruptible()) {
         result = -ERESTARTSYS;
         goto out;
     }
+    nv_rs_rmapi_lock_wait_note(context->gpu, request.command, lock_start);
     /* Keep the owner selected during prepare() when prepare() ran under lock
      * (RM_CONTROL or channel RM_ALLOC) so a concurrent REGISTER_FD between
      * prepare and execute cannot split preflight and execution across two
