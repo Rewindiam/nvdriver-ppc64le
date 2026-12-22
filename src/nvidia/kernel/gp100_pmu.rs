@@ -2147,6 +2147,10 @@ impl Rtos {
                 bytes,
             );
         }
+        // The requests of this session set the core voltage and the clocks. After a reply that
+        // did not arrive the transport takes nothing more (`has_failed`): the queries, the
+        // moves, the hold's ticks and the walk down at teardown all stop on that.
+        unsafe { &mut *storage }.stop_after_lost_reply();
         self.transport = storage;
         Ok(storage)
     }
