@@ -3125,13 +3125,13 @@ unsafe fn populate_live_inforom(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn refresh_gp100_inforom_ecc(
-    rd32: impl FnMut(u64) -> u32,
+    mut rd32: impl FnMut(u64) -> u32,
     ir: &mut nv_rs_core::gpu::gp100_inforom::Gp100InfoRom,
 ) {
     ir.ecc_v41_valid = false;
     let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
     if let Some(len) =
-        nv_rs_core::gpu::gp100_inforom::read_object_into(rd32, b"ECC", &mut scratch.obj_buf)
+        nv_rs_core::gpu::gp100_inforom::read_object_into(&mut rd32, b"ECC", &mut scratch.obj_buf)
     {
         ir.ecc_v41_valid =
             nv_rs_core::gpu::vbios_devinit::parse_inforom_ecc_v41_into_with_checksum(
@@ -3139,6 +3139,21 @@ unsafe fn refresh_gp100_inforom_ecc(
                 false,
                 &mut ir.ecc_v41,
             );
+    }
+    // ECC mode current for GP100 (`0x20800133`): stock `_nv057868rm` reads it from the
+    // InfoROM `EEN` object, id 0xf, parity of its first non-zero word (`_nv037256rm` ->
+    // `_nv037098rm`), not from FBPA `ECC_CONTROL` `0x9a050c` bit 0.
+    ir.een_valid = false;
+    ir.een_ecc_enabled = false;
+    if let Some(len) =
+        nv_rs_core::gpu::gp100_inforom::read_object_into(&mut rd32, b"EEN", &mut scratch.obj_buf)
+    {
+        if let Some(enabled) =
+            nv_rs_core::gpu::gp100_inforom::een_ecc_enabled_from_object(&scratch.obj_buf[..len])
+        {
+            ir.een_valid = true;
+            ir.een_ecc_enabled = enabled;
+        }
     }
 }
 
@@ -4136,7 +4151,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
             }
-            let rd = |off: u64| -> u32 {
+            let mut rd = |off: u64| -> u32 {
                 let mut v = 0u32;
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
                 v
@@ -4375,7 +4390,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     Some(slot) => {
                         let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
                         if nv_rs_core::gpu::gp100_inforom::read_into(&rd, ir) {
-                            refresh_gp100_inforom_ecc(&rd, ir);
+                            refresh_gp100_inforom_ecc(&mut rd, ir);
                             facts.gp100_inforom = Some(&*ir);
                         }
                         let objects = u32::from(ir.version_count)
@@ -4402,6 +4417,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
             let ecc_ctl = rd(0x9a_050c);
             if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
                 facts.ecc_enabled = (ecc_ctl & 1) != 0;
+            }
+            // GP100: stock answers ECC mode current from the InfoROM `EEN` object parity
+            // (`_nv037256rm` -> `_nv037098rm`), not from the FBPA ECC control bit.
+            if facts.is_gp100() {
+                if let Some(ir) = facts.gp100_inforom {
+                    if ir.een_valid {
+                        facts.ecc_enabled = ir.een_ecc_enabled;
+                    }
+                }
             }
             refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &rd);
