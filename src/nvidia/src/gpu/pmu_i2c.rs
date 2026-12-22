@@ -211,6 +211,12 @@ pub struct P100PowerPoller {
     stopped: Option<u8>,
 }
 
+impl Default for P100PowerPoller {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl P100PowerPoller {
     pub const NEW: Self = Self {
         good: 0,
@@ -600,7 +606,7 @@ mod tests {
             0xfe => MFG_ID_TI,
             0xff => DIE_ID_INA3221,
             0x01 | 0x05 => 10 << 3,
-            0x02 => 3300 / 8 << 3,
+            0x02 => (3300 / 8) << 3,
             0x06 => 1541 << 3,
             _ => 0,
         };
@@ -889,7 +895,7 @@ mod tests {
             0xfe => MFG_ID_TI,
             0xff => DIE_ID_INA3221,
             0x01 | 0x05 => 10 << 3,
-            0x02 => 3300 / 8 << 3,
+            0x02 => (3300 / 8) << 3,
             0x06 => 1541 << 3,
             _ => 0,
         };
