@@ -1,11 +1,11 @@
 # Rewindiam integration build — P100 / GP100 (2026-12-22)
 
-This branch (`p100/integration-20261221`) is a **personal integration build** in the
+This branch (`p100/integration-20261222`, tag `p100-integration-20261222`) is a **personal integration build** in the
 `Rewindiam/nvdriver` fork. It combines open community PRs for the GP100/Tesla P100 with our
-P100 work (PMU clock plan, per-card tables, P13 board power, NVML ECC/clocks/persistence,
-EGL/OpenGL context support, tests) on top of the verified `p100/master` tree. It is **not**
-affiliated with or endorsed by the upstream `nvdriver` project. License and copyright
-notices of the original project are preserved (MIT; see `LICENSE`, `NOTICE.txt`, `licenses/`).
+P100 work (PMU clock plan, per-card tables, P13 board power, tests) on top of the verified
+`p100/master` tree. It is **not** affiliated with or endorsed by the upstream `nvdriver`
+project. License and copyright notices of the original project are preserved (MIT; see
+`LICENSE`, `NOTICE.txt`, `licenses/`).
 
 ## Base
 
@@ -18,15 +18,10 @@ notices of the original project are preserved (MIT; see `LICENSE`, `NOTICE.txt`,
 | Commit | What | Author / PR |
 |---|---|---|
 | `81a102b8` | `gp100_pmu_ladder` defaults to 1 (recorded per-card tables are opt-in) | Rewindiam, PR #5 |
-| `92d59b5d` | Merge P13 LS PMU I2C board power: 7 commits from PR #2034 (GP104/Pascal INA3221 over LS PMU I2C RPC) + GP100 build fixes `8f0a9ec0` + GP100 port `6dc4c374`, `367c2dbe` | Rewindiam + forkymcforkface (PR #2034) |
+| `92d59b5d` | Merge P13 LS PMU I2C board power: 7 commits from PR #2034 (GP104/Pascal INA3221 over LS PMU I2C RPC) + GP100 build fixes `8f0a9ec0` + GP100 port `6dc4c374`, `367c2dbe` (real PMU RTOS FBQ session, `gp100_pmu_i2c=1`) | forkymcforkface (PR #2034), Rewindiam (P13) |
 | `7d635602` | Merge D2 tests: 9 tests for PMU plan replay/ladder/image parsing/defaults | Rewindiam (`4bd599b6`) |
 | `145777e5` | `tools/gp100_pmu/`: capture per-card PMU data, build replay and ladder tables | Rewindiam, PR #6 (`434a55e5`) |
 | `32bb0c00` | Adapt default test to `gp100_pmu_ladder=1`, apply rustfmt | Rewindiam |
-| `ee2aacf7` | P0-1: accept VASPACE_SIZE device default space for `0x801806` (GLES EGL contexts on P100) | Rewindiam |
-| `57909cd2` | NVML `clocks.max.memory` follows a tuned HBM2 clock (837 MHz when ndiv=62) | Rewindiam |
-| `7bb22d85` | GP100 NVML ECC blocks as stock 580.178.04 (zeros, headers); persistence admin from the RM file opener (`file_ns_capable(CAP_SYS_ADMIN)`) | Rewindiam |
-| `a99af62b` | P0-2: map pre-GSP explicit VASpace through the native default directory (`native_default_root`); GL/default + GLES es2/es3 EGL contexts | Rewindiam |
-| `c0e635f5` | Refresh `reports/kernel-module-codegen-validation.json` for the integrated KO | Rewindiam |
 
 ## Deliberately not included
 
@@ -40,48 +35,115 @@ notices of the original project are preserved (MIT; see `LICENSE`, `NOTICE.txt`,
 
 - `gp100_pmu_ladder=1` (default): recorded per-card tables (ladders, built-in plan, outer
   limits) are **withheld**; set `gp100_pmu_ladder=0` to opt in on cards for which the recorded
-  tables match (BDF + VBIOS). Our 2x P100 run with `gp100_pmu_ladder=0`.
+  tables match (BDF + VBIOS).
 - `gp100_pmu_i2c=0` (default): opt-in board power over LS PMU I2C RPC. Requires the card's
   built-in clock plan (`gp100_pmu_rtos=4`, Stock plan). On our P100 (VBIOS 86.00.41.00.06)
   the VBIOS layout selects port 2, INA3221 addresses 0x40/0x41, inputs 0/2, offset 400 mA.
-  Confirmed on hardware; the poller stops itself on timeout/bus error/transport failure and
-  after 3 NACK/bad ID.
-- `p100_hbm_ndiv=0` (default = stock 715.5 MHz); `62` (837 MHz HBM2) was tested and is kept
-  for the stability margin and +21% D2D copy on our cards.
-- P2P on P100: with the default translated IOMMU `pcie_p2p_allowed_pair` stays false
-  (`CanAccessPeer=0`). Boot with `iommu=pt` (Passthrough) on the kernel command line:
-  `cuDeviceCanAccessPeer=1`, `cuCtxEnablePeerAccess=0`, peer copy **10.24 GB/s** both ways on
-  our 2x P100 (stock driver in the same window: 0.2 GB/s), no code option required.
-- Persistence: `nvidia-persistenced` service is run as `nvdrv-persistenced.service` without
-  `--no-persistence-mode` to start with persistence enabled (matches stock default);
-  `nvidia-smi -pm 0/1` works in both directions.
+  The poller stops itself on timeout/bus error/transport failure and after 3 NACK/bad ID.
+- `p100_hbm_ndiv=0` (default = stock 715.5 MHz); `62` (837 MHz) was tested and is kept for
+  the stability margin on our cards.
 
 ## Verification on 2x Tesla P100-PCIE-16GB (kernel 7.0.0-48-generic)
 
-Build (integration `c0e635f5`, KO sha256 `8d855ee1…`): `make modules` passed (`passed: true`,
-largest_stack 1016/1024); `cargo fmt --all -- --check` clean;
-`cargo test -p nv-rs-core --lib`: **4033 passed, 0 failed, 174 ignored**.
+Build: `make modules` passed (`passed: true`, stack 1016); `cargo fmt --all -- --check` clean;
+`cargo test -p nv-rs-core --lib`: **4030 passed, 0 failed, 174 ignored**.
 
-On-silicon:
+On-silicon (KO built from P13 branch `367c2dbe`, `gp100_pmu_i2c=1`, Stock plan,
+`p100_hbm_ndiv=62`):
 
-- PMU plan / HBM: plan holds (HUB_ON `87100003`, guard 000c96a8, held=2), HBM2 837 MHz
-  (`p100_hbm_ndiv=62`); board power via P13 LS PMU I2C: idle **55.6–57.0 W**, load max
-  **101–158 W** (limit 250 W), `hwmon power1_average` matches.
-- NVML: power.draw follows I2C board power; `clocks.max.memory` 837; ECC query
-  `0,0,0,0,0` on both cards (stock: GPU0 ECC disabled/N/A, GPU1 aggregate 33/102 — aggregate
-  counters remain recorded zeros; `nvidia-smi -q -d ECC` shows 0s, L1/CBU N/A);
-  persistence enabled at boot, `-pm 0/1` works.
-- 3D/EGL: `s-egl-probe-20261221.py all` **passed=6** — GL/default + GLES es2/es3 contexts
-  makeCurrent on both P100 (same set as stock 580.196.07; explicit GL 4.5/3.3 attributes in
-  the probe return 0x3004 on stock too). GLES render: ES3.0 clear/readback OK; `glDrawArrays`
-  still SIGSEGV in libnvidia-eglcore (open item P0-3).
-- CUDA/API/LLM (same-window comparison vs stock 580.196.07): cuda_microbench launch 4.31–4.36 µs
-  (stock 4.31), FMA 8566–8568 GFLOPS (stock 8564), D2D 322 GB/s (stock 266), cuBLAS 5176–5216
-  (stock 5273), cuFFT 1427–1430/678–693/615–617 (stock 1331/622/576), cuRAND 80/84/37 (stock
-  81/85/37), OpenCL 64/64, API OK=17 (4.36 vs 4.39 µs), LLM bench N=5 **75.1–75.5 tok/s**
-  (stock 71.8–72.8). Soak: 65 requests under iommu=pt med **72.29** (err 0); long soak 72.95
-  (2439 requests, err 0); Xid/AER 0.
-- Acceptance: **22 PASS / 0 FAIL / 0 WARN**; `e1_cuda_probe --single/--p2p` OK; P2P 10.24 GB/s.
+- Board power (`nvidia-smi --query-gpu=power.draw`): idle **56.3 / 57.8 W**;
+  bench load max **101.0 / 131.8 W**; 15-min soak sampler median **83.2 / 120.9 W**,
+  max **118.8 / 157.5 W**; limit 250 W. `hwmon` `nvdriver` `power1_average` matches
+  (e.g. 56.317 / 57.761 W idle). dmesg: “board power ... W from the LS PMU I2C RPC path”.
+- Performance: bench N=3 median **76.3 tok/s** (+7.2% vs 71.2 baseline), TTFT 0.06 s.
+- Stability: 7 h 40 min soak (PMU plan, ndiv=62, 6038 requests) median 72.46 tok/s, 0 errors;
+  15-min P13 soak (200 requests) median 72.43 tok/s, 0 errors; Xid/AER 0.
+- Acceptance: **22 PASS / 0 FAIL / 0 WARN**; `e1_cuda_probe --single`: PROBE OK (devices=2);
+  SM 1328 MHz, MEM 837 MHz.
+
+## Current integration tip (2026-12-22 13:15 UTC)
+
+Tip `p100/integration-20261222` = `87e6934e` (+ docs commit), KO sha256 `d75668a2...` on the test
+server; tagged `p100-integration-20261222-3d` (code) and `p100-integration-20261222` (docs).
+`cargo fmt --all -- --check` clean;
+`cargo test -p nv-rs-core --lib`: **4050 passed, 0 failed, 174 ignored**; `make modules`: `passed: true`, largest stack 1016/1024.
+
+Added on top of the P13/P13 fixes since 2026-12-21:
+
+| Area | Commits (short) | Result on 2x P100 |
+|---|---|---|
+| NVML GP100 clocks/memory/persistence | P13/H1/H2 + `persist_default_enable` | `persistence_mode=Enabled` on both after reboot; SM 1328 / MEM 837 MHz |
+| EGL/GLES context (P0-1/P0-2) | `8d855ee1` | `s-egl-probe all` passed=6 (GL/default, GLES es2/es3) on both, same as stock |
+| Per-space native PDB (P0-3) | `d40c2b8b` | GLES context/clear path reaches rendering; EGL tests green |
+| Channel native_dirs allocator (P0-3b) | `2e19d170` | `RM_ALLOC class=0xc06f status=0x51` eliminated |
+| BAR1 framebuffer maps outside USERD span (P0-3c) | `939b0101` | GLES `clear+readPixels` OK `(64,128,191,255)` for ES3 and ES3.0 on both cards |
+| NVML ECC aggregate from InfoROM ECC v4.1 (0xc0e10105) | `7fe4b950`, `65d9e801` | GPU 03:00.0 Aggregate SBE 33 / DBE 102 (matches stock); GPU 02:00.0 all 0 (erased records rejected) |
+| PCIe P2P via `iommu=pt` | GRUB option on server, not a commit | `CanAccessPeer/EnablePeerAccess` OK, 10.24 GB/s peer copy (stock 0.2 GB/s), D2D 322 GB/s |
+| Stock comparison | 2-phase stock boot | LLM bench rs 75.1-75.5 vs stock 71.8-72.8 tok/s; soak 72.3-72.9 vs 69.4; cuFFT on par/better; OpenCL 64/64 |
+| GP100 GR engine classes (P0-3d/P0-3e) | `0e9c2aab`, `38704fe8` | I2M `0xa140` and 3D `0xc097` admitted as GR classes (`RM_ALLOC 0xa140/0xc097 0x56` gone) |
+| ECC Mode from InfoROM EEN parity (P0-4) | `38caed6b`, `37d1e6d9` | GPU 02:00.0 ECC Mode Disabled/Disabled + N/A counters, GPU 03:00.0 Enabled 33/102 — exact stock parity |
+| FIFO17 0x801707 returns OK with zero engine maxima (P0-3f) | `f3d9a59a` | `0x801707 0x56` gone; GLES `glBufferData` path clear |
+| Engine partnerlist 0x20800147 and CE caps v2 0x20802a03 (P0-3g) | `8b9138c2` | Both controls return OK on GP100; `0x906f0101 0x57` on 0x9072 objects is not a blocker |
+| FIFO17 0x801707 ZCULL graphics context properties (P0-3h) | `a2aec82d` | `0x801707 0x56` gone (alignment 0x1000, size 0x4000); draw still SIGSEGV, Vulkan -3, no new RM errors (P0-3i) |
+| GR_CTXSW_ZCULL_BIND 0x20801208 returns OK (P0-3i) | `324382ff` | GR init completes and GPU work is submitted; now hits Xid 31 (`warp_esr=0x100500`, `mthd=0x1b0c`), clear=0, ~22 s steps, Vulkan -4 DEVICE_LOST; clean reboot recovers (P0-3j) |
+| Graphics TSG preemption + time correlation 0x20800406 (P0-3j) | `4e191b60` | `0x20801210` and `0x20800406` return OK; first GPU work still hits Xid 31 MMU fault (`warp_esr=0x110803`, ExDetail VA `0x34ef8f000`/`0x2001df000`, channel 0) then FECS watchdog (P0-3k) |
+| Native PDB for global GR ctx buffers (P0-3k) | `1f73f62f` | Golden/bundle/pagepool mapped in native root; on silicon no change: PE_2 faults on phys `off@68+0x7f000` (`0x34ef8f000`/`0x2001df000`) — eglcore addresses the buffer physically (P0-3l) |
+| Native GR per-TSG MAIN context mapping (P0-3l) | `eb1faaa1` | Per-group MAIN mapped at `0x7f_0000_0000+group*0x20_0000`, instance+0x210/0x214, RAMFC bit16; on silicon no change: same Xid 31 MMU fault (`ExDetail 0x34f3cf000`/`0x2001df000`, `gr_st=0`) (P0-3m) |
+| BAR1 root identity-maps full VRAM, VA limit = vram_end-1 (P0-3m) | `eb128074` | **Xid 31 eliminated (0 Xid per boot)**; P2P, acceptance, ECC all good; GLES clear still zero with ~22 s steps (timeouts, no Xid) and Vulkan `vkCreateDevice` -3 — P0-3n |
+| P0-3n ZCULL bind MAIN + GR alloc bracket — **REVERTED** | `790a913f` (reverted in `57d80136`) | GLES unchanged; Vulkan probe triggered Xid 31 (`warp_esr=0xc02`, VA `0x4734000`, Ch 0x10), P2P/acceptance failed → reverted; stable KO is `951f249d` (P0-3m) (P0-3o) |
+| Cloned GR header second VA pair + PBDMA 4-slot device-method clear (P0-3o/P0-3p) | `28c3f336`, `24e36f74` | Xid 0 and stable; GPU still stalls on the first GPFIFO entries (PBDMA device-method slots / channel start) — GLES ~22 s steps, clear 0, Vulkan -3 (P0-3q) |
+| PFIFO stall bit 8 in gp100_events (P0-3q) | `f59c9655` | Xid 0 and stable; still GLES ~22 s steps, clear 0, Vulkan -3 — PBDMA device-method IRQ/handler likely still not invoked (`arm_pgraph_irq` not bound on serve_gp107_runtime) (P0-3r) |
+| Enable PFIFO/PBDMA interrupts in gp100_events (P0-3r) | `e9e5bf1e` | **GLES 3D rendering works on both P100s**: s-egl passed=6, GLES probe passed:true (ES3/ES3.0), 20.1/19.1 µs/frame (ES3) vs stock 29.9/26.7, readback 55.9-58.8 µs vs 60.9/56.3; NVRM Xid 0; P2P/ECC OK. Open: expected PBDMA SW-method traps logged as `Xid-like pbdma` (acceptance 21/1) and Vulkan `vkCreateDevice` -3 (P0-3s) |
+| Quiet routine PBDMA DEVICE traps + rc PBDMA_DEVICE bits (P0-3s) | `5c0b763b` | **GLES 3D passed:true on both cards (20.6/19.9 µs ES3 vs stock 29.9/26.7), s-egl passed=6, acceptance 22/0/0, xid_aer=0, P2P/ECC OK.** Open: Vulkan `vkCreateDevice` -3 (inside Vulkan ICD; `0x90960106` ZBC 0x56, `0x20800301` 0x40 event 0x23) — P0-3t |
+| EVENT_SET_NOTIFICATION 0x20800301 OK (P0-3t) | `cd0f9e0e` | **Vulkan `vkCreateDevice` rc=0; `vkQueueSubmit`/`vkWaitForFences` OK; clear+copy+readback `CLEAR_RESULT rc=0` (clear=True).** Open: `vkCreateComputePipelines`/`vkCreateGraphicsPipelines` rc=-13 (VK_ERROR_UNKNOWN) — P0-3u. GLES 3D passed:true (18.6-23.0 µs/frame), acceptance 22/0/0, xid_aer=0 |
+| Vulkan pipelines verified (probe SPIR-V header fix, no driver change) | — | **Vulkan clear=True compute=True graphics=True on both P100s** (`vkCreateComputePipelines`/`vkCreateGraphicsPipelines` rc=0, compute readback mismatches=0, graphics center=(0,255,0,255) green=1); S-EGL 6, acceptance 22/0/0, xid_aer=0, P2P OK |
+
+3D status: GLES (ES3/ES3.0 on both cards, ~18.6-23.0 µs/frame vs stock 29.9/26.7) and Vulkan
+(clear+copy+readback, compute dispatch+SSBO readback, graphics draw) both work on 2x P100;
+acceptance 22/0/0, xid_aer=0, ECC mode/counters match stock; P2P, CUDA/STRATA unaffected.
+Verification on final KO `d75668a2` (S-3D-VERIFY, 2026-12-22 13:18-13:27 UTC): 180/180 3D runs
+pass (30 cycles x 6 probes), GLES medians 20.15-20.75 us/frame, Vulkan clear/compute/graphics
+True 30/30, Xid 0; LLM bench N=5 median 75.1 tok/s (73.0-76.9), 6-min soak errors=0 median 72.57
+tok/s — parity with previous rs builds and better than stock (71.8-72.8 / 69.4).
+Final 1-hour mixed soak on KO `d75668a2` (2026-12-22 13:27-14:27 UTC): LLM 809 cycles,
+errors=0, median 72.48 tok/s (min 47.53, max 78.45); 3D 12/12 cycles OK (GLES 24/24 passed:true,
+Vulkan 24/24 clear/compute/graphics True); Xid 0, health 200, power 57.53/62.11 W, 43/51 C.
+Remaining: longer 12-24 h soak, HBM66/L2 decode timing, D3cold, fan/idle power. `gp100_pmu_ladder=0`, `p100_hbm_ndiv=62`, `gp100_pmu_i2c=1`,
+`gp100_pmu_rtos=4` used on the test server.
+
+## One-command build from this fork (verified 2026-12-22 14:41 UTC)
+
+Prerequisites on the build host: Linux kernel headers (`/lib/modules/$(uname -r)/build`),
+Rust toolchain from `rust-toolchain.toml` (1.100.0) and the NVIDIA userspace libraries
+(`libcuda.so`, `nvidia-smi`). GP100 firmware (`gp100.fw`) is not redistributed: it must be
+present under `/lib/firmware/nvidia/gp100/` on the target machine.
+
+```sh
+git clone --depth 1 --branch p100/integration-20261222 https://github.com/Rewindiam/nvdriver.git && cd nvdriver && make modules
+```
+
+Verified on the test server (x86_64, kernel 7.0.0-48-generic, fresh shallow clone, default
+non-login PATH, no extra options): `rc=0`, 2 min 53 s, `tools/check_kernel_module.py`
+`{"passed": true, ...}`, artifact `kernel-open/nvidia_rs.ko` 22,589,896 bytes,
+sha256 `171b476de5fcd1a68c00d103...`. Code sections of this fresh-clone KO are identical to
+the installed one (`d75668a2...`): `.text` sha256 `a3cf2927172dbb649c3aa7b9...` and `.rodata`
+sha256 `b57fd5872375c7de892cf37c...` match, symbol count 21,551/21,551; only the size differs
+(22,589,896 vs 22,591,240 bytes, debug/path metadata).
+
+Companion bridges (optional for the base module; built the same way as upstream):
+
+```sh
+make uvm-bridge modeset-bridge
+```
+
+The conformance step compares exported symbols with the installed stock 580.x modules
+(`modinfo -n nvidia-uvm` etc.). If the stock modules are disabled on the host (as on the test
+server, `*.ko.zst.disabled-*`), point the check at decompressed 580.196.07 modules:
+`NV_RS_STOCK_UVM_KO`, `NV_RS_STOCK_MODESET_KO`, `NV_RS_STOCK_DRM_KO`,
+`NV_RS_STOCK_NVIDIA_KO`. Verified: both bridges build and conformance passes
+(`passed: true`, reference 580.178.04 vs stock 580.196.07). No driver install or reboot is
+performed by the build; the installed production KO on the test server remains the verified
+`d75668a2...`.
 
 ## Build / install / rollback
 
@@ -89,12 +151,11 @@ On-silicon:
 make modules && make uvm-bridge && make modeset-bridge
 # options: ... gp100_pmu_rtos=4 gp100_pmu_step=15 gp100_pmu_perf=1 gp100_pmu_hub=1 gp100_pmu_plan_top=0
 #          p100_hbm_ndiv=62 gp100_pmu_i2c=1 gp100_pmu_ladder=0
-# P2P: add iommu=pt to GRUB_CMDLINE_LINUX_DEFAULT and update-grub
 ```
 
 Rollback: restore the previous `nvidia_rs.ko` and `/etc/modprobe.d/nvdriver.conf` from a
 backup and reload (or reboot). For `gp100_pmu_i2c`, clearing the option returns to the
-previous behaviour (power telemetry N/A). For P2P, remove `iommu=pt` and update-grub.
+previous behaviour (power telemetry N/A).
 
 ## Attribution
 
