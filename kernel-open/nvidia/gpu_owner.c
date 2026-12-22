@@ -3222,6 +3222,9 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->diagnostic_open);
     init_waitqueue_head(&owner->diagnostic_wait);
     mutex_init(&owner->runtime_lock);
+    mutex_init(&owner->diagnostic_open_lock);
+    mutex_init(&owner->runtime_clock_lock);
+    init_completion(&owner->runtime_clock_done);
     mutex_init(&owner->runtime_gr_reset_lock);
     spin_lock_init(&owner->runtime_gr_reset_spin);
     atomic_set(&owner->runtime_gr_reset_state, 0);
