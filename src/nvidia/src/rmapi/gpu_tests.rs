@@ -5873,6 +5873,26 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     );
     assert_eq!(&bf804[0x208..0x20a], &[0, 0]);
 
+    // 0x9096_0106 GET_ZBC_CLEAR_TABLE_SIZE (physical `_nv061405rm`/`_nv061412rm`).
+    // Every table type answers OK with indexStart=1, indexEnd=0xf, tableType preserved.
+    for table_type in [0u32, 1, 2, 3, 0xffff_ffff] {
+        let mut zbc = [0xAAu8; 12];
+        zbc[8..12].copy_from_slice(&table_type.to_le_bytes());
+        assert_eq!(
+            ctrl_ext10::dispatch(ctrl_ext10::CMD_CLS_9096_0106, &mut zbc),
+            Some(status::OK)
+        );
+        assert_eq!(&zbc[0..4], &1u32.to_le_bytes());
+        assert_eq!(&zbc[4..8], &0xfu32.to_le_bytes());
+        assert_eq!(&zbc[8..12], &table_type.to_le_bytes());
+    }
+    let mut zbc_short = [0xAAu8; 8];
+    assert_eq!(
+        ctrl_ext10::dispatch(ctrl_ext10::CMD_CLS_9096_0106, &mut zbc_short),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+    assert_eq!(zbc_short, [0xAA; 8]);
+
     // 4. Unknown command returns None
     assert_eq!(ctrl_ext9::dispatch(0xDEAD_BEEF, &mut []), None);
     assert_eq!(ctrl_ext10::dispatch(0xDEAD_BEEF, &mut []), None);
