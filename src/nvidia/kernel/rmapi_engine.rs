@@ -338,6 +338,92 @@ impl FatalFaultSink for FatalFaultBatch {
     }
 }
 
+/// `FatalFaultSink` for one `StormGuardedServicer` pass: forwards fatal PGRAPH/PBDMA
+/// records to the optional `FatalFaultBatch` and captures Pascal MMU fault units for RC
+/// with the GPU/runtime generation of the servicing context (live IRQ thread, arm or
+/// refresh path). Pending `0x259c` units are queued before their W1C and only captured
+/// units are returned for clearing.
+struct ServiceFaultSink<'a> {
+    batch: Option<&'a mut FatalFaultBatch>,
+    gpu_id: u32,
+    runtime_gen: u64,
+}
+
+impl FatalFaultSink for ServiceFaultSink<'_> {
+    fn can_accept(&mut self) -> bool {
+        match self.batch.as_deref_mut() {
+            Some(batch) => batch.can_accept(),
+            None => true,
+        }
+    }
+
+    fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+        if let Some(batch) = self.batch.as_deref_mut() {
+            batch.record(summary, xid_code);
+        }
+    }
+
+    fn capture_pascal_mmu_faults<R: RegisterIo>(&mut self, io: &mut R, units: u32) -> u32 {
+        let mut read = |reg: u32| io.read32(reg).ok();
+        capture_pascal_mmu_fault_units(self.gpu_id, self.runtime_gen, units, &mut read)
+    }
+}
+
+/// Captures the Pascal MMU fault `units` pending in `NV_PFIFO_INTR_MMU_FAULT_ID` (`0x259c`):
+/// reads each unit's `0x2800 + unit * 0x10` record and queues it for the RC worker as Xid 31.
+/// Returns the mask of units actually captured; only those may be W1C-cleared (a unit the RC
+/// ring has no room for, or whose record cannot be read, stays pending). Shared by the polled
+/// path (`queue_pascal_mmu_faults`), the live IRQ thread and the arm/refresh paths.
+fn capture_pascal_mmu_fault_units(
+    gpu_id: u32,
+    runtime_gen: u64,
+    units: u32,
+    read: &mut dyn FnMut(u32) -> Option<u32>,
+) -> u32 {
+    let mut queued = 0u32;
+    for unit in 0..32u32 {
+        if units & (1 << unit) == 0 {
+            continue;
+        }
+        let base = 0x2800 + unit * 0x10;
+        // The PRI-error heuristic fits the INST word (bits 31:30 unused) but not the payload:
+        // a fault VA such as 0x1_bad00000 is data.
+        let inst = read(base).filter(|&value| value != u32::MAX && value >> 20 != 0xbad);
+        let (Some(inst), Some(va_lo), Some(va_hi), Some(info)) = (
+            inst,
+            read(base + 4),
+            read(base + 8),
+            read(base + 0xc),
+        ) else {
+            continue;
+        };
+        let inst_ptr = u64::from(inst & 0x0fff_ffff) << 12;
+        #[cfg(not(nv_rs_edu_guest))]
+        if inst_ptr != 0 && gpu_id != 0 {
+            let epoch = unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id, true) };
+            if epoch == 0 {
+                continue;
+            }
+            unsafe {
+                nv_rs_rmapi_schedule_pgraph_rc_fault(
+                    gpu_id,
+                    runtime_gen,
+                    inst_ptr,
+                    nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT,
+                    va_hi,
+                    va_lo,
+                    info,
+                    epoch,
+                );
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (inst_ptr, va_lo, va_hi, info);
+        queued |= 1 << unit;
+    }
+    queued
+}
+
 /// Submits every fatal PGRAPH fault captured in `batch` to the deferred RC worker,
 /// consuming epoch-scoped queue-owned reservations and releasing any unused ones.
 /// Callers must invoke this ONLY after dropping any `&mut LiveEngine` borrow.
@@ -565,12 +651,17 @@ impl LiveIrqContext {
         let mut succeeded = false;
         let base_servicer = self.load_servicer();
         let mut final_servicer = base_servicer;
+        let mut sink = ServiceFaultSink {
+            batch: Some(batch),
+            gpu_id,
+            runtime_gen,
+        };
         for attempt in 0..4u32 {
             if attempt > 0 {
                 unsafe { nv_rs_os_busy_us(50) };
             }
             let mut servicer = base_servicer;
-            match servicer.thread_service_into_with_sink(&mut io, &mut outcome, batch) {
+            match servicer.thread_service_into_with_sink(&mut io, &mut outcome, &mut sink) {
                 Ok(()) => {
                     final_servicer = servicer;
                     succeeded = true;
@@ -2950,16 +3041,22 @@ impl LiveEngine {
             release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
             return;
         }
+        let gpu_id = self.gpu_id;
+        let runtime_gen = self.runtime_gen;
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-        let drained = if let Some(batch) = follow_up {
-            batch.set_gpu_id(self.gpu_id);
-            let mut outcome = ServiceOutcome::default();
-            servicer
-                .drain_masked_into_with_sink(self, &mut outcome, batch)
-                .is_ok()
-        } else {
-            servicer.drain_masked(self).is_ok()
+        let mut outcome = ServiceOutcome::default();
+        let mut follow_up = follow_up;
+        if let Some(batch) = follow_up.as_deref_mut() {
+            batch.set_gpu_id(gpu_id);
+        }
+        let mut sink = ServiceFaultSink {
+            batch: follow_up,
+            gpu_id,
+            runtime_gen,
         };
+        let drained = servicer
+            .drain_masked_into_with_sink(self, &mut outcome, &mut sink)
+            .is_ok();
         if (servicer.active_mask & PMC_BIT_PFIFO) == 0 {
             release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
         }
@@ -3104,12 +3201,19 @@ impl LiveEngine {
             return;
         }
         let mask_ok = StormGuardedServicer::mask_all(self).is_ok();
+        let gpu_id = self.gpu_id;
+        let runtime_gen = self.runtime_gen;
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-        batch.set_gpu_id(self.gpu_id);
+        batch.set_gpu_id(gpu_id);
         let mut outcome = ServiceOutcome::default();
+        let mut sink = ServiceFaultSink {
+            batch: Some(batch),
+            gpu_id,
+            runtime_gen,
+        };
         let drained = mask_ok
             && servicer
-                .drain_masked_into_with_sink(self, &mut outcome, batch)
+                .drain_masked_into_with_sink(self, &mut outcome, &mut sink)
                 .is_ok();
         if (servicer.active_mask & PMC_BIT_PFIFO) == 0 {
             release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
@@ -10980,46 +11084,8 @@ impl LiveEngine {
         if units == 0 {
             return 0;
         }
-        let mut queued = 0u32;
-        for unit in 0..32u32 {
-            if units & (1 << unit) == 0 {
-                continue;
-            }
-            let base = 0x2800 + unit * 0x10;
-            // The PRI-error heuristic fits the INST word (bits 31:30 unused) but not the payload:
-            // a fault VA such as 0x1_bad00000 is data.
-            let (Some(inst), Some(va_lo), Some(va_hi), Some(info)) = (
-                self.read_pri_register(base),
-                self.read_pci_checked(u64::from(base + 4)),
-                self.read_pci_checked(u64::from(base + 8)),
-                self.read_pci_checked(u64::from(base + 0xc)),
-            ) else {
-                continue;
-            };
-            let inst_ptr = u64::from(inst & 0x0fff_ffff) << 12;
-            #[cfg(not(nv_rs_edu_guest))]
-            if inst_ptr != 0 && self.gpu_id != 0 {
-                let epoch = unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) };
-                if epoch == 0 {
-                    continue;
-                }
-                unsafe {
-                    nv_rs_rmapi_schedule_pgraph_rc_fault(
-                        self.gpu_id,
-                        self.runtime_gen,
-                        inst_ptr,
-                        nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT,
-                        va_hi,
-                        va_lo,
-                        info,
-                        epoch,
-                    );
-                }
-            }
-            #[cfg(nv_rs_edu_guest)]
-            let _ = (inst_ptr, va_lo, va_hi, info);
-            queued |= 1 << unit;
-        }
+        let mut read = |reg: u32| self.read_pci_checked(u64::from(reg));
+        let queued = capture_pascal_mmu_fault_units(self.gpu_id, self.runtime_gen, units, &mut read);
         if queued != 0 {
             let _ = self.write_pascal_register(0x259c, queued);
         }
@@ -17846,6 +17912,34 @@ mod tests {
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         assert!(mock_writes_to(0x259c).is_empty());
         assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
+        eng.clear_and_free();
+    }
+
+    /// The IRQ sink used by the live IRQ/arm/refresh paths captures a pending Pascal MMU unit
+    /// into RC before the caller W1C-clears it, and reports nothing captured while the RC ring
+    /// is full so the unit stays pending.
+    #[test]
+    fn service_fault_sink_captures_pascal_mmu_unit_for_rc() {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        let gpu_id = eng.gpu_id;
+        let mut io = IrqCheckedIo(mock.pci());
+        let mut sink = ServiceFaultSink {
+            batch: None,
+            gpu_id,
+            runtime_gen: 0x55,
+        };
+        assert_eq!(sink.capture_pascal_mmu_faults(&mut io, 1 << 3), 1 << 3);
+        assert_eq!(
+            SCHEDULED_RC.with(|v| v.borrow().clone()),
+            vec![(0x1234_5000, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 0, 0xdead_0000, 0x80)]
+        );
+        RC_RING_FULL.with(|f| f.set(true));
+        SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+        assert_eq!(sink.capture_pascal_mmu_faults(&mut io, 1 << 3), 0);
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        RC_RING_FULL.with(|f| f.set(false));
         eng.clear_and_free();
     }
 
