@@ -9740,6 +9740,14 @@ impl LiveEngine {
         self.pascal_userd_bar1.is_some()
     }
 
+    /// BAR1 range (`[va, va + bytes)`) that PFIFO's Pascal USERD root redirects to the
+    /// driver-owned USERD pool instead of VRAM, once that root is bound.
+    pub(crate) fn pascal_userd_bar1_span(&self) -> Option<(u64, u64)> {
+        use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
+        self.pascal_userd_bar1
+            .map(|binding| (Span::VA, binding.bytes))
+    }
+
     fn live_pascal_userd(&self) -> Option<PascalUserdBar1> {
         use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
 
