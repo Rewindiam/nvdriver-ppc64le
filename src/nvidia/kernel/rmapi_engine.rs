@@ -12479,7 +12479,63 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn gr_object_alloc(&mut self, _gpu: u32, _object: &GrObject) -> NvStatus {
+    fn gr_object_alloc(&mut self, _gpu: u32, object: &GrObject) -> NvStatus {
+        if object.external_space
+            || !self.active
+            || self.pci.is_null()
+            || !self.has_gp107_graphics()
+            || self.arch_mode != EngineArchMode::Pascal(ChipId::Gp100)
+        {
+            return status::OK;
+        }
+        // A native (non-UVM) GP100 graphics channel gets no promote_ctx call from
+        // eglcore; stock's class constructor maps a per-TSG MAIN context into the
+        // channel VAS and commits its VA to instance+0x210/0x214 itself. Without
+        // that pointer FECS runs the first GR work without the cloned golden
+        // context. Use a fixed high VA range reserved for this internal mapping.
+        struct NativeGrOwner;
+        impl RunlistOwner for NativeGrOwner {
+            fn submit_runlist(&self, _: &mut dyn Engine, _: u32, _: u32) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn gp107_compute_preemption(&self, _: u32, _: u32) -> Option<ComputePreemptMode> {
+                Some(ComputePreemptMode::Wfi)
+            }
+        }
+        let (vram, size) = match self.gr_context_buffer_for_group(object.group, &NativeGrOwner) {
+            Ok(pair) => pair,
+            Err(st) => return st,
+        };
+        if vram == 0 || size == 0 {
+            return status::INVALID_STATE;
+        }
+        let pdb_lo = self.pramin_read32(object.instance.address + 0x200);
+        let pdb_hi = self.pramin_read32(object.instance.address + 0x204);
+        if pdb_lo == u32::MAX || pdb_hi == u32::MAX {
+            return status::INVALID_STATE;
+        }
+        let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
+        if pde3 == 0 {
+            return status::INVALID_STATE;
+        }
+        const MAIN_CTX_VA_BASE: u64 = 0x7f_0000_0000;
+        const MAIN_CTX_VA_STRIDE: u64 = 0x20_0000;
+        let Some(va) = MAIN_CTX_VA_BASE
+            .checked_add(u64::from(object.group) * MAIN_CTX_VA_STRIDE)
+        else {
+            return status::INVALID_ARGUMENT;
+        };
+        let st = self.map_vram_in_pdb_full(pde3, va, vram, size, 0, false, false, false);
+        if st != status::OK {
+            return st;
+        }
+        self.pramin_write32(object.instance.address + 0x210, ((va as u32) & !0xfff) | 0x4);
+        self.pramin_write32(object.instance.address + 0x214, ((va >> 32) as u32) & 0xff);
+        let ramfc_ac = self.pramin_read32(object.instance.address + 0xac);
+        self.pramin_write32(object.instance.address + 0xac, ramfc_ac | 0x1_0000);
+        if self.flush_bus_checked().is_err() {
+            return status::INVALID_STATE;
+        }
         status::OK
     }
 
