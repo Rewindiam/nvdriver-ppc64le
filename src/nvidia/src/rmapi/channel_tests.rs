@@ -53,6 +53,8 @@ pub(super) struct RecordingEngine {
     pub time: u64,
     /// Sample `time_correlation` answers with (None: the trait default zeros).
     pub time_corr: Option<(u64, u64)>,
+    /// When set, [`Engine::read_ptimer_checked`] fails with it instead of returning `time`.
+    pub ptimer_error: Option<NvStatus>,
     pub log: Vec<String>,
     /// Words of each instance block, by (address, offset).
     pub words: BTreeMap<(u64, u32), u32>,
@@ -144,6 +146,7 @@ impl Default for RecordingEngine {
             },
             time: 0x1122_3344_5566_7788,
             time_corr: None,
+            ptimer_error: None,
             log: Vec::new(),
             words: BTreeMap::new(),
             buffers: Vec::new(),
@@ -215,6 +218,12 @@ impl Engine for RecordingEngine {
     }
     fn gp107_has_gr_main(&self, _: u32, _: u32) -> Result<bool, NvStatus> {
         Ok(false)
+    }
+    fn read_ptimer_checked(&mut self, _: u32) -> Result<u64, NvStatus> {
+        match self.ptimer_error {
+            Some(st) => Err(st),
+            None => Ok(self.time),
+        }
     }
     fn map_default_sysmem(
         &mut self,
