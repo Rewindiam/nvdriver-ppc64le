@@ -24,7 +24,7 @@
 #include "hwmon_adapter.h"
 #include "acpi_power_adapter.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
-                               u16 subvendor, u16 subdevice);
+                               u16 subvendor, u16 subdevice, bool named);
 extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
                                       bool runtime_was_active, u32 *out_gpu_id);
 extern void nv_rs_gpu_pm_suspend_rollback(void *storage);
@@ -35,7 +35,9 @@ extern void nv_rs_gpu_pm_resume_fail(void *storage);
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
-extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
+extern bool nv_rs_gpu_is_diagnostic_only(const void *storage);
+extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active,
+                                        const bool *worker_parked);
 extern int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags);
 extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
@@ -61,6 +63,8 @@ static char *pci_target = "";
 static char *pci_target = "*";
 #endif
 module_param(pci_target, charp, 0400);
+MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
+/* stock divergence SD-83: opt-in, and only while no client has the GPU open. */
 static bool rtd3_enable = false;
 module_param(rtd3_enable, bool, 0444);
 MODULE_PARM_DESC(rtd3_enable, "Opt-in runtime PM (RTD3 / D3cold) autosuspend for mobile dGPUs (default: 0)");
@@ -72,7 +76,15 @@ static inline bool nv_rs_rtd3_active(void)
 {
     return rtd3_enable && rtd3_delay_ms <= (unsigned int)INT_MAX;
 }
-MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
+
+static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
+{
+    if (!pdev || !pdev->bus)
+        return 0;
+    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
+           ((u32)pdev->bus->number << 8) |
+           (u32)PCI_SLOT(pdev->devfn);
+}
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {
@@ -256,7 +268,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 #endif
     if (!nv_rs_pci_admitted((pdev->class >> 16) & 0xff,
             (pdev->class >> 8) & 0xff, pdev->vendor, pdev->device,
-            pdev->subsystem_vendor, pdev->subsystem_device)) {
+            pdev->subsystem_vendor, pdev->subsystem_device,
+            strcmp(pci_target, "*") != 0)) {
         dev_info(&pdev->dev,
                  "nvdriver: pci_admitted rejected class=0x%02x subclass=0x%02x vendor=0x%04x device=0x%04x subsys=0x%04x:0x%04x\n",
                  (pdev->class >> 16) & 0xff, (pdev->class >> 8) & 0xff,
@@ -309,9 +322,6 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * runtime-suspended GPUs still preserve direct_complete. */
     dev_pm_set_driver_flags(&pdev->dev, DPM_FLAG_SMART_PREPARE);
 #endif
-    /* Runtime PM stays off: probe keeps local_pci_probe's usage reference and never
-     * allows runtime PM. A runtime suspend forgets the client heap zero, so
-     * enabling RTD3 would re-zero the whole heap (~95 GiB on GB202) per resume. */
     /* RM API inventory (NV_ESC_CARD_INFO, probed ids). Failure only hides the GPU there. */
     error = nv_rs_rmapi_node_gpu_add_owned(pdev, info.boot0, owner);
     if (error < 0)
@@ -332,16 +342,16 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  ? "Rust PCI/DMA preparation complete; runtime engines armed for first open\n"
                  : "Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)\n");
 #ifdef CONFIG_PM
+    /* Without rtd3_enable runtime PM stays off: probe keeps local_pci_probe's usage reference and
+     * never allows runtime PM. A runtime suspend forgets the client heap zero, so RTD3 re-zeroes
+     * the whole heap (~95 GiB on GB202) per resume. */
     if (nv_rs_rtd3_active()) {
-        u32 rtd3_gpu_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
-                          (((u32)pdev->bus->number & 0xffu) << 8) |
-                          ((u32)PCI_SLOT(pdev->devfn) & 0xffu);
+        nv_rs_rmapi_set_rtd3_enabled(nv_rs_pdev_gpu_id(pdev), true);
         pm_runtime_set_autosuspend_delay(&pdev->dev, (int)rtd3_delay_ms);
         pm_runtime_use_autosuspend(&pdev->dev);
         pm_runtime_mark_last_busy(&pdev->dev);
         pm_runtime_allow(&pdev->dev);
         pm_runtime_put_autosuspend(&pdev->dev);
-        nv_rs_rmapi_set_rtd3_enabled(rtd3_gpu_id, true);
         dev_info(&pdev->dev, "RTD3 runtime PM armed (autosuspend=%u ms, d3cold_allowed=%u)\n",
                  rtd3_delay_ms, pdev->d3cold_allowed ? 1u : 0u);
     } else if (rtd3_enable) {
@@ -402,15 +412,6 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
     kfree(dw);
 }
 #endif
-
-static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
-{
-    if (!pdev || !pdev->bus)
-        return 0;
-    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
-           ((u32)pdev->bus->number << 8) |
-           (u32)PCI_SLOT(pdev->devfn);
-}
 
 static void nv_rs_remove(struct pci_dev *pdev)
 {
@@ -655,7 +656,7 @@ static void nv_rs_pm_mark_runtime_suspended_for_retry(struct device *dev,
     }
 }
 
-static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev, bool allow_d3cold)
+static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev, bool runtime)
 {
     pci_power_t state;
     int error;
@@ -666,24 +667,31 @@ static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev, bool allow_d3cold)
         pci_disable_device(pdev);
     if (error)
         return error;
-    error = pci_set_power_state(pdev, (allow_d3cold && nv_rs_rtd3_active() && pdev->d3cold_allowed) ? PCI_D3cold : PCI_D3hot);
+    /* A runtime suspend leaves the power state to the PCI core, as stock's callback does: with the
+     * configuration not marked saved, pci_pm_runtime_suspend() saves it, arms wake-up and enters
+     * the state that the platform, the bridge and d3cold_allowed permit (D3cold or D3hot). */
+    if (runtime) {
+        pdev->state_saved = false;
+        return 0;
+    }
+    error = pci_set_power_state(pdev, PCI_D3hot);
     if (error)
         return error;
 
     state = READ_ONCE(pdev->current_state);
-    if (state != PCI_D3cold && state != PCI_D3hot)
+    if (state != PCI_D3hot)
         dev_warn(&pdev->dev,
-                 "PM suspend did not reach D3 (state=%d); device left with bus mastering disabled\n",
+                 "PM suspend did not reach D3hot (state=%d); device left with bus mastering disabled\n",
                  (int)state);
 
     /* A device left in D0 is already quiesced. Resume still restores PCI
      * configuration and verifies the device before enabling Bus Master. */
-    return (state == PCI_D3cold || state == PCI_D3hot || state == PCI_D0) ? 0 : -EIO;
+    return state == PCI_D3hot || state == PCI_D0 ? 0 : -EIO;
 }
 
 static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
                                   struct nv_rs_gpu_owner *owner, u32 gpu_id,
-                                  bool allow_d3cold)
+                                  bool runtime)
 {
     struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
     int stop_err, clean_err;
@@ -706,12 +714,12 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
 
     nv_rs_pci_advance_suspend_dma_gen(lease);
     nv_rs_pci_put(lease);
-    return nv_rs_pm_enter_d3hot(pdev, allow_d3cold);
+    return nv_rs_pm_enter_d3hot(pdev, runtime);
 }
 
 static int nv_rs_pm_suspend_lost(struct pci_dev *pdev,
                                  struct nv_rs_gpu_owner *owner, u32 gpu_id,
-                                 bool allow_d3cold)
+                                 bool runtime)
 {
     struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
@@ -727,7 +735,7 @@ static int nv_rs_pm_suspend_lost(struct pci_dev *pdev,
     } else if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000)) {
         dev_warn(&pdev->dev, "runtime worker did not retire during lost-GPU PM suspend\n");
     }
-    return nv_rs_pm_enter_d3hot(pdev, allow_d3cold);
+    return nv_rs_pm_enter_d3hot(pdev, runtime);
 }
 
 static int nv_rs_pm_do_resume(struct device *dev);
@@ -844,17 +852,20 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
             return -EIO;
         }
     }
-    was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
-    error = nv_rs_pci_bus_master(lease, true);
-    if (error) {
-        if (was_revoked)
-            nv_rs_pci_revoke_bus_master_for_suspend(lease);
-        nv_rs_pci_put(lease);
-        dev_err(dev,
-                "PM resume Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); leaving device in D3hot with bus mastering disabled\n",
-                gpu_id, error);
-        nv_rs_pm_return_to_d3hot(pdev, true);
-        return -EIO;
+    /* A diagnostic-only GPU keeps Bus Master off, so its DMA stays revoked too. */
+    if (!nv_rs_gpu_is_diagnostic_only(gpu)) {
+        was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
+        error = nv_rs_pci_bus_master(lease, true);
+        if (error) {
+            if (was_revoked)
+                nv_rs_pci_revoke_bus_master_for_suspend(lease);
+            nv_rs_pci_put(lease);
+            dev_err(dev,
+                    "PM resume Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); leaving device in D3hot with bus mastering disabled\n",
+                    gpu_id, error);
+            nv_rs_pm_return_to_d3hot(pdev, true);
+            return -EIO;
+        }
     }
     nv_rs_pci_put(lease);
     if (out_was_revoked)
@@ -1255,7 +1266,8 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
 
     gpu = nv_rs_gpu_owner_state(owner);
     gpu_id = nv_rs_pdev_gpu_id(pdev);
-    decision = nv_rs_gpu_pm_runtime_suspend(gpu, nv_rs_gpu_owner_runtime_active(owner));
+    decision = nv_rs_gpu_pm_runtime_suspend(gpu, nv_rs_gpu_owner_runtime_active(owner),
+                                            nv_rs_gpu_owner_runtime_pm_parked(owner));
     if (decision == 1) {
         if (nv_rs_gpu_pm_verify_alive(gpu)) {
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, true);
@@ -1560,6 +1572,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
             return PCI_ERS_RESULT_DISCONNECT;
         }
         {
+            bool diagnostic_only = nv_rs_gpu_is_diagnostic_only(nv_rs_gpu_owner_state(owner));
             bool was_revoked = false;
             int bm_err;
 
@@ -1575,20 +1588,24 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                             gpu_id);
                     return PCI_ERS_RESULT_DISCONNECT;
                 }
-                was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
+                /* A diagnostic-only GPU keeps Bus Master off, so its DMA stays revoked too. */
+                if (!diagnostic_only)
+                    was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
             }
-            bm_err = nv_rs_pci_bus_master(lease, true);
-            if (bm_err) {
-                if (was_revoked)
-                    nv_rs_pci_revoke_bus_master_for_suspend(lease);
-                nv_rs_pci_put(lease);
-                pci_clear_master(pdev);
-                if (pci_is_enabled(pdev))
-                    pci_disable_device(pdev);
-                dev_err(&pdev->dev,
-                        "nvidia_rs: AER slot_reset Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); disconnecting device\n",
-                        gpu_id, bm_err);
-                return PCI_ERS_RESULT_DISCONNECT;
+            if (!diagnostic_only) {
+                bm_err = nv_rs_pci_bus_master(lease, true);
+                if (bm_err) {
+                    if (was_revoked)
+                        nv_rs_pci_revoke_bus_master_for_suspend(lease);
+                    nv_rs_pci_put(lease);
+                    pci_clear_master(pdev);
+                    if (pci_is_enabled(pdev))
+                        pci_disable_device(pdev);
+                    dev_err(&pdev->dev,
+                            "nvidia_rs: AER slot_reset Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); disconnecting device\n",
+                            gpu_id, bm_err);
+                    return PCI_ERS_RESULT_DISCONNECT;
+                }
             }
             nv_rs_pci_put(lease);
             if (was_revoked)

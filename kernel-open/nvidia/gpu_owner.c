@@ -1940,8 +1940,8 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         nv_rs_rm_api_unlock();
         /* Release with_open_power()'s runtime-PM reference while parked so closing the last
          * client fd allows RTD3 autosuspend into D3cold; balanced on exit via get_noresume. */
+        smp_store_release(&owner->runtime_pm_parked, true);
         nv_rs_pci_power_put_autosuspend(pci);
-        owner->runtime_pm_parked = true;
     }
     /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
      * live power-cap enforcement (#853) converges within <= 2 s while idle
@@ -1986,7 +1986,7 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     if (owner->runtime_pm_parked) {
         nv_rs_pci_power_get_noresume(pci);
-        owner->runtime_pm_parked = false;
+        smp_store_release(&owner->runtime_pm_parked, false);
     }
     nv_rs_rm_api_lock();
     return READ_ONCE(owner->runtime_abandon) ? 5 : 0;
@@ -2557,6 +2557,11 @@ static bool runtime_lock_until(struct nv_rs_gpu_owner *owner, unsigned long dead
         msleep(10);
     }
     return true;
+}
+
+const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner)
+{
+    return &owner->runtime_pm_parked;
 }
 
 static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,

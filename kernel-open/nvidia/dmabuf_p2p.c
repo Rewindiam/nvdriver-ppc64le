@@ -55,6 +55,7 @@ struct nv_rs_dmabuf_priv {
     u64 total_size;
     u64 filled_size;
     bool allow_mmap;
+    bool may_sleep;
     bool revoked;
     /* live importer mappings (map_dma_buf not yet unmapped); a revoke waits for 0 */
     u32 mapped;
@@ -419,12 +420,41 @@ out_unlock:
     return ret;
 }
 
-static void nv_rs_dmabuf_free_priv(struct nv_rs_dmabuf_priv *priv)
+/* Keeps the GPU of a new dma-buf out of runtime suspend. It never resumes the GPU: the PCI device
+ * may have been bound again since the caller chose it. -EAGAIN asks the caller to wake its binding. */
+static int nv_rs_dmabuf_pm_hold(struct nv_rs_dmabuf_priv *priv)
+{
+    int rc;
+
+    if (priv->may_sleep) {
+        /* Raw BAR1 export runs in a sleepable context: wait for the GPU to be
+         * active so the export owns a runtime-PM reference before publishing. */
+        if (nv_rs_pci_dev_power_get(priv->pdev) < 0)
+            return -ENODEV;
+        priv->pm_held = true;
+        return 0;
+    }
+    rc = nv_rs_pci_dev_power_get_if_active(priv->pdev);
+
+    /* Negative: runtime PM is disabled, so there is nothing to hold, unless its error recovery is
+     * about to enable it again. */
+    if (rc == 0 || (rc < 0 && nv_rs_pci_dev_pm_may_need_wake(priv->pdev)))
+        return -EAGAIN;
+    priv->pm_held = rc > 0;
+    return 0;
+}
+
+static void nv_rs_dmabuf_pm_drop(struct nv_rs_dmabuf_priv *priv)
 {
     if (priv->pm_held) {
         priv->pm_held = false;
         nv_rs_pci_dev_power_put_autosuspend(priv->pdev);
     }
+}
+
+static void nv_rs_dmabuf_free_priv(struct nv_rs_dmabuf_priv *priv)
+{
+    nv_rs_dmabuf_pm_drop(priv);
     pci_dev_put(priv->pdev);
     kvfree(priv->pins);
     kvfree(priv->extents);
@@ -470,18 +500,21 @@ static void nv_rs_dmabuf_release(struct dma_buf *dmabuf)
 
     /* Leaving the list and queuing the unpin happen in one hold of the list lock: a GPU-removal
      * revoke that finds the dma-buf gone from the list then finds its pins queued, and flushes
-     * them before the GPU leaves the RM. */
+     * them before the GPU leaves the RM. Without pins the runtime-PM hold goes here too, before
+     * the device can be bound again. The count drops last: a revoke that reads 0 skips the lock. */
     mutex_lock(&nv_rs_dmabuf_list_lock);
     if (!list_empty(&priv->list))
         list_del_init(&priv->list);
-    atomic_dec(&nv_rs_dmabuf_live_count);
     if (priv->pins && priv->filled_objects && !priv->pins_dropped) {
         spin_lock(&nv_rs_dmabuf_unpin_lock);
         list_add_tail(&priv->list, &nv_rs_dmabuf_unpin_list);
         spin_unlock(&nv_rs_dmabuf_unpin_lock);
         schedule_work(&nv_rs_dmabuf_unpin_work);
         priv = NULL;
+    } else {
+        nv_rs_dmabuf_pm_drop(priv);
     }
+    atomic_dec(&nv_rs_dmabuf_live_count);
     atomic_inc(&nv_rs_dmabuf_release_seq);
     mutex_unlock(&nv_rs_dmabuf_list_lock);
     wake_up_all(&nv_rs_dmabuf_release_wq);
@@ -681,6 +714,7 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
     struct dma_buf *dmabuf;
     u64 batch_size;
     bool has_dyn_bar1;
+    int error;
 
     if (!pins)
         num_pins = total_objects;
@@ -709,43 +743,6 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
         memcpy(priv->pins, pins, (size_t)num_pins * sizeof(*pins));
     }
 
-    if (may_sleep) {
-        if (nv_rs_pci_dev_power_get(pdev)) {
-            kvfree(priv->pins);
-            kvfree(priv->extents);
-            mutex_destroy(&priv->lock);
-            kfree(priv);
-            return ERR_PTR(-ENODEV);
-        }
-        priv->pm_held = true;
-    } else {
-        int pm_rc = nv_rs_pci_dev_power_get_if_active(pdev);
-        if (pm_rc == 0) {
-            kvfree(priv->pins);
-            kvfree(priv->extents);
-            mutex_destroy(&priv->lock);
-            kfree(priv);
-            return ERR_PTR(-EAGAIN);
-        }
-#ifdef CONFIG_PM
-        if (pm_rc < 0) {
-            /* If runtime PM is enabled or in runtime-error recovery on this PCI device,
-             * route through the unlocked wake-and-retry path rather than exporting unprotected. */
-            if (nv_rs_pci_dev_pm_may_need_wake(pdev)) {
-                kvfree(priv->pins);
-                kvfree(priv->extents);
-                mutex_destroy(&priv->lock);
-                kfree(priv);
-                return ERR_PTR(-EAGAIN);
-            }
-            priv->pm_held = false;
-        } else {
-            priv->pm_held = true;
-        }
-#else
-        priv->pm_held = false;
-#endif
-    }
     priv->pdev = pci_dev_get(pdev);
     priv->owner = owner;
     priv->h_client = h_client;
@@ -755,6 +752,7 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
     priv->total_size = total_size;
     priv->filled_size = batch_size;
     priv->allow_mmap = allow_mmap;
+    priv->may_sleep = may_sleep;
     has_dyn_bar1 = nv_rs_dmabuf_pins_have_dyn_bar1(pins, num_pins);
     priv->has_dyn_bar1 = has_dyn_bar1;
     memcpy(priv->extents, extents, (size_t)num_extents * sizeof(*extents));
@@ -789,8 +787,16 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
             }
         }
     }
+    /* Taken and, if the export fails, given back under the list lock, as in the release. */
+    error = nv_rs_dmabuf_pm_hold(priv);
+    if (error) {
+        mutex_unlock(&nv_rs_dmabuf_list_lock);
+        nv_rs_dmabuf_free_priv(priv);
+        return ERR_PTR(error);
+    }
     dmabuf = dma_buf_export(&exp_info);
     if (IS_ERR(dmabuf)) {
+        nv_rs_dmabuf_pm_drop(priv);
         mutex_unlock(&nv_rs_dmabuf_list_lock);
         nv_rs_dmabuf_free_priv(priv);
         return dmabuf;
@@ -1061,18 +1067,9 @@ static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev,
         nv_rs_dmabuf_wait_idle(dmabuf, priv);
         /* Importers are drained and mappings revoked; retire the runtime-PM hold now so a
          * lingering revoked dma-buf fd from an old binding cannot block RTD3 after rebind. */
-        {
-            bool drop_pm = false;
-
-            mutex_lock(&priv->lock);
-            if (priv->pm_held) {
-                priv->pm_held = false;
-                drop_pm = true;
-            }
-            mutex_unlock(&priv->lock);
-            if (drop_pm)
-                nv_rs_pci_dev_power_put_autosuspend(priv->pdev);
-        }
+        mutex_lock(&priv->lock);
+        nv_rs_dmabuf_pm_drop(priv);
+        mutex_unlock(&priv->lock);
         /* Nothing reaches the memory any more: its frames may go with the GPU. */
         mutex_lock(&nv_rs_dmabuf_list_lock);
         list_del_init(&priv->list);

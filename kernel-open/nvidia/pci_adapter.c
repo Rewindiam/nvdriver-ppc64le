@@ -990,10 +990,10 @@ int nv_rs_pci_dev_power_get_if_active(struct pci_dev *pdev)
 {
     if (!pdev)
         return -ENODEV;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
-    return pm_runtime_get_if_active(&pdev->dev);
-#else
+#ifdef NV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE
     return pm_runtime_get_if_active(&pdev->dev, true);
+#else
+    return pm_runtime_get_if_active(&pdev->dev);
 #endif
 }
 
@@ -1055,18 +1055,13 @@ int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *p, struct nv_rs_pci_pm_hold *hol
     INIT_LIST_HEAD(&hold->node);
     hold->pci = NULL;
     hold->active = false;
-    if (!nv_rs_pci_get(p))
-        return -ENODEV;
     error = nv_rs_pci_power_get(p);
-    if (error) {
-        nv_rs_pci_put(p);
+    if (error)
         return error;
-    }
     spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
     if (p->pm_holds_retired) {
         spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
         nv_rs_pci_power_put(p);
-        nv_rs_pci_put(p);
         return -ENODEV;
     }
     hold->pci = p;
@@ -1078,30 +1073,26 @@ int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *p, struct nv_rs_pci_pm_hold *hol
 
 void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold)
 {
-    struct nv_rs_pci *p = NULL;
     unsigned long flags;
 
     if (!hold)
         return;
     spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
     if (hold->active && hold->pci) {
-        p = hold->pci;
+        /* Under the lock (it only queues the suspend): the unbind takes it to retire the holds,
+         * so this reference is back before the PCI device can be bound again. */
+        nv_rs_pci_power_put_autosuspend(hold->pci);
         hold->active = false;
         hold->pci = NULL;
         list_del_init(&hold->node);
     }
     spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
-    if (p) {
-        nv_rs_pci_power_put_autosuspend(p);
-        nv_rs_pci_put(p);
-    }
 }
 
 void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *p)
 {
     struct nv_rs_pci_pm_hold *hold, *tmp;
     unsigned long flags;
-    unsigned int retired = 0;
 
     if (!p)
         return;
@@ -1113,13 +1104,9 @@ void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *p)
         hold->active = false;
         hold->pci = NULL;
         list_del_init(&hold->node);
-        retired++;
+        nv_rs_pci_power_put(p);
     }
     spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
-    while (retired--) {
-        nv_rs_pci_power_put(p);
-        nv_rs_pci_put(p);
-    }
 }
 #endif
 

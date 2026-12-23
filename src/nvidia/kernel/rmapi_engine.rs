@@ -10476,6 +10476,11 @@ impl LiveEngine {
         graphics: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
         golden_image: Option<&[u8]>,
     ) -> Result<(), i32> {
+        if profile.id.is_kepler() {
+            // The 470 Kepler FIFO/MMU/GR HAL is not ported; never enter the
+            // Maxwell/Pascal runtime mode with a Kepler chip profile.
+            return Err(-95);
+        }
         if self.pt_quiescence_unconfirmed {
             self.active = false;
             self.pci = core::ptr::null_mut();

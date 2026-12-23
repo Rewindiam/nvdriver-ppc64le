@@ -583,14 +583,16 @@ class ProcfsSuspendTest(unittest.TestCase):
         self.assertRegex(pci, r"static bool rtd3_enable = false;")
         self.assertIn("module_param(rtd3_enable, bool, 0444);", pci)
         self.assertIn("module_param(rtd3_delay_ms, uint, 0444);", pci)
-        # D3cold only on runtime suspend: allow_d3cold is false on the system path.
+        # Runtime suspend leaves D3cold/D3hot to the PCI core; system suspend uses D3hot.
         system_path = function(pci, "nv_rs_pm_do_suspend")
         self.assertIn("nv_rs_pm_suspend_alive(pdev, owner, gpu_id, false)", system_path)
         self.assertIn("nv_rs_pm_suspend_lost(pdev, owner, gpu_id, false)", system_path)
         runtime_path = function(pci, "nv_rs_pmops_runtime_suspend")
         self.assertIn("nv_rs_pm_suspend_alive(pdev, owner, gpu_id, true)", runtime_path)
         enter = function(pci, "nv_rs_pm_enter_d3hot")
-        self.assertIn("(allow_d3cold && nv_rs_rtd3_active() && pdev->d3cold_allowed) ? PCI_D3cold : PCI_D3hot", enter)
+        self.assertIn("pdev->state_saved = false;", enter)
+        self.assertIn("pci_set_power_state(pdev, PCI_D3hot);", enter)
+        self.assertNotIn("PCI_D3cold", enter)
         # Delay is validated before pm_runtime_set_autosuspend_delay.
         active = function(pci, "nv_rs_rtd3_active")
         self.assertIn("INT_MAX", active)
@@ -598,7 +600,7 @@ class ProcfsSuspendTest(unittest.TestCase):
         self.assertIn('proc_create("suspend_depth", 0644, nv_rs_proc_nvidia, &nv_rs_proc_suspend_depth_ops);', rmapi)
         self.assertIn('proc_create("suspend", 0644, nv_rs_proc_nvidia, &nv_rs_proc_suspend_ops);', rmapi)
         # procfs power reports opt-in RTD3 arming.
-        self.assertIn("Enabled (fine-grained)", function(rmapi, "nv_rs_proc_gpu_power_show"))
+        self.assertIn("Enabled (coarse-grained)", function(rmapi, "nv_rs_proc_gpu_power_show"))
 
     def test_procfs_suspend_closes_entry_gate(self):
         pci = PCI.read_text()
