@@ -209,6 +209,42 @@ directory header validation, #2413 VBIOS Fan Cooler Table extent) and then
   runtime-PM reference), real s2idle and `p2p_iommu=2` not validated; S3 absent /
   S4 blocked by swap on the test host.
 
+### Upstream b5c281ec merge (2026-12-23, KO `1e7e36c8`)
+
+The branch merges upstream master through `b5c281ec` (#2249 Tesla P40 clock
+controls from the VBIOS tables, #2415 PROM BIT count limit, #2426 retired page 0
+kept out of the video memory pool, #2424 bridge fixture single-thread, #2427
+ga10x command push test, #2419 runtime worker lifecycle tests, #2423 PMU tagged
+rail SET ownership, #2425 BIT token slot sizing). Conflicts resolved:
+`rmapi_node.rs` keeps the P100 InfoROM scope beside the P40 Tesla clocks;
+`inforom_spi.rs` takes the bounded PBL scratch and the shared `PblEntries`;
+`pmu_fbq.rs` keeps `lost_reply_fails` and adds `in_poll`; `gpu.rs` keeps the
+recorded-board/P40 2x-domain scope (`is_gp100_recorded_board` or
+`tesla_clocks`) while preserving the GP100 vpstates plan gate and the recorded
+P100 vpstates; `nvml_ctrl.rs` keeps the tuned-HBM2 MCLK rule on the upstream
+`put_pstate_rows` rows. Other GP100 boards keep their previous 1x answers;
+the upstream P40 scope test runs the recorded P100 with `gp100_plan` held.
+- Final KO: `nvidia_rs.ko` sha256
+  `1e7e36c8f22f4e0bd7b59460687d1e50dd9fe2c228db38d5d72f41c2722c09b8`
+  (21,903,912 B); modeset `39c6d28f…` (2,794,408 B), drm `8196a8b3…` (1,603,776 B),
+  peermem `2d570113…` (372,248 B).
+- Gates: `make check` rc=0; `cargo test --workspace` rc=0;
+  `tools/test_kernel_unit.sh` 556/0; `make modules` + `check_kernel_module.py`
+  passed (largest stack 1016 B); EDU guest build rc=0 (maxframe 1016 B).
+- Hardware revalidation on 2× Tesla P100-PCIE-16GB with KO `1e7e36c8`:
+  `iommu=pt` / `p2p_iommu=0` B-state PASS 45/0 (P2P 10.2/10.2 GB/s verify
+  ok=True, acceptance 22/0/0, LLM bench N=5 median 75.2 tok/s); translated
+  IOMMU A-state (`p2p_iommu=1`) PASS 47/0 (10.2/10.2, 22/0/0, bench median
+  76.0); return-B PASS 44/0 (`--no-bench`); PM window PASS 39/0; headless RTD3
+  pass (both GPUs `runtime_status=suspended`, PCI D3/D3, `d3cold_allowed=1`,
+  wake `nvidia-smi -L` rc=0, CUDA probe OK, faults=0; D3cold specifically not
+  established; a first attempt right after the PM window hit `refcnt=34` on
+  `rmmod nvidia_rs`, restored conf and rebooted, the retry from clean boot
+  passed); conf/initramfs/full modules restored; final smoke PASS 49/0
+  (LLM bench median 75.7 tok/s, GLES ES3/ES30, Vulkan clear/compute/graphics,
+  s-egl dev0/dev1, fan N/A, ECC parity, faults=0). Test host left in the B
+  state on this KO.
+
 ## Base
 
 - `p100/master` `43370c6b` = `origin/master` `7649b91c` merged into `p100/master`
