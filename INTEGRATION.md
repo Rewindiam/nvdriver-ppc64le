@@ -129,6 +129,46 @@ optimization-safe Python self-tests and offline PM test mocks.
   runtime-PM reference), real s2idle and `p2p_iommu=2` not validated; S3 absent /
   S4 blocked by swap on the test host.
 
+### Upstream 0dbf61fa merge and full-review fixes (2026-12-23, KO `6e011aaf`)
+
+The branch merges upstream master through `0dbf61fa` (#2395 late RC record
+notification, #2099 Quadro RTX 4000 Mobile field report, #2397 GV100 PMGR
+channel polling, #2396 PMU FixedSurface fan/therm slots, #2398 GV100 PMGR
+type-0 TGP policies, #2399 `rmapi` live fan telemetry under a leaf spinlock)
+and includes the PR #2277 full-review fixes: runtime-PM reference across the
+procfs suspend classification, unmapping retained allocations under the
+allocation lock, P2P readiness cleared before peer maps are removed, pending
+event restore for a new activation, counting the `ActiveAcrCycle` lease in
+the runtime-suspend discount, stale GP100 dump removal on failed emit, link
+training settle before the legacy BIF baseline, `enable_staged` preserved on
+GP107 context stop, aligned first dynamic VA candidate,
+`reported_mclk_khz` for both GP100 P-state handlers, shared-root fallback on
+`native_space_pdb` `Ok(None)`, expansion-ROM pointer relocation for the GP100
+P-state table, `NOT_SUPPORTED` for `0xc0e1_0105` without valid ECC v4.1
+data, `request_firmware_direct` for the optional GP100 image, and the
+firmware pack path in this file.
+
+- Final KO: `nvidia_rs.ko` sha256
+  `6e011aaf528ccb7e886c7982d74a6c096281ce9289c142ee8c575c634d52e0a6`
+  (21,762,568 B); modeset `39c6d28f…` (2,794,408 B), drm `8196a8b3…` (1,603,776 B),
+  peermem `2d570113…` (372,248 B).
+- Gates: `make check` rc=0; `cargo test --workspace` rc=0;
+  `tools/test_kernel_unit.sh` 544/0; `make modules` + `check_kernel_module.py`
+  rc=0; EDU guest build rc=0 (largest conservative fixed stack 1016 B <= 1024 B).
+- Hardware revalidation on 2× Tesla P100-PCIE-16GB with the final KO:
+  `iommu=pt` / `p2p_iommu=0` B-state PASS 45/0 (P2P 10.2/10.2 GB/s verify
+  ok=True, acceptance 22/0/0, LLM bench N=5 median 75.3 tok/s); translated
+  IOMMU A-state (`p2p_iommu=1`) PASS 47/0 (10.2/10.2, 22/0/0, bench median
+  75.8); return-B PASS 44/0 (`--no-bench`); PM window PASS 39/0; headless RTD3
+  pass (both GPUs `runtime_status=suspended`, PCI D3/D3, `d3cold_allowed=1`,
+  wake `nvidia-smi -L` rc=0, CUDA probe OK, faults=0; D3cold specifically not
+  established; conf/initramfs/full modules restored); final smoke PASS 49/0
+  (GLES ES3/ES30, Vulkan clear/compute/graphics, s-egl dev0/dev1, fan N/A, ECC
+  parity, faults=0). Test host left in the B state on this KO.
+- Constraints unchanged: RTD3 with `nvidia_rs_drm` loaded (DRM probe holds a
+  runtime-PM reference), real s2idle and `p2p_iommu=2` not validated; S3 absent /
+  S4 blocked by swap on the test host.
+
 ## Base
 
 - `p100/master` `43370c6b` = `origin/master` `7649b91c` merged into `p100/master`
