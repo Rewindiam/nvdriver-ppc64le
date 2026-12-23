@@ -60,7 +60,10 @@ unsafe extern "C" {
 const ENODEV: i32 = -19;
 /// Tries of the RM API node lock from the IRQ thread, about 75 us apart (about 150-200 ms).
 const LOCK_TRIES: u32 = 2000;
-const MAX_GP100: usize = 4;
+/// One slot per live GPU, like the other live-engine tables (`MAX_LIVE_GPUS` = 8).
+/// Fixed at 4 before 2026-12-23: a host with 5+ P100s left the extra cards without
+/// events (bring-up note `4c4703e0 3`, then 8 x 1 s per context create).
+const MAX_GP100: usize = crate::rmapi_engine::MAX_LIVE_GPUS;
 /// `note::PARK` and `note::KICK` lines taken this module load (`ns::EVERY_NOTE_CAP` each, all
 /// GPUs together; not reset per activation).
 static PARK_NOTES: AtomicU32 = AtomicU32::new(0);
