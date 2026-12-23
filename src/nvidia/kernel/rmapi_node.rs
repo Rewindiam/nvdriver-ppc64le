@@ -836,6 +836,17 @@ pub(crate) unsafe fn release_bar1_mappings_locked(gpu_id: u32) {
     }
 }
 
+/// Tells the channels of every program that its GPU goes away ([`crate::gsp_route::fail_user_channels`]).
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and no reference to the node.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn fail_user_channels_locked(g: &mut crate::ga10x::Ga10xGpu) {
+    // SAFETY: the caller's contract
+    let node = unsafe { live_rmapi_node_mut() };
+    crate::gsp_route::fail_user_channels(g, node.map(|n| &n.classes));
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_dynamic_stats(gpu_id: u32) -> Option<(u64, u64)> {
     unsafe {
@@ -2925,27 +2936,21 @@ pub(crate) unsafe fn bind_channel_context(
     }
 }
 
+/// Whether the live engine's checked evict leaves a channel stop unconfirmed: a failed register
+/// access does, a TSG preempt that timed out (0x65) does not (see [`stop_channel_context`]).
 #[cfg(not(nv_rs_edu_guest))]
-fn stop_retained_channel(
-    engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
-    info: nv_rs_core::rmapi::channel::ChannelInfo,
-    evict_main: bool,
-) -> nv_rs_abi::NvStatus {
-    use nv_rs_core::rmapi::status;
-
-    if evict_main {
-        return engine.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
-    }
-    let disabled = engine.disable(info.gpu, info.id);
-    if disabled != status::OK {
-        return disabled;
-    }
-    engine.preempt_group(info.gpu, info.group_id, true, None)
+fn live_stop_unconfirmed(evict: NvStatus) -> bool {
+    evict != nv_rs_core::rmapi::status::OK && evict != NvStatus(0x65)
 }
 
-/// Stops a channel during UVM unregister. Forward the immediate flag and
-/// confirmation result for GSP-RM channels. For GP107 copy channels, stop FIFO
-/// work without evicting a graphics context.
+/// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`. `immediate` is UVM's
+/// `bImmediate` for STOP_CHANNEL (`nvUvmInterfaceStopChannel`), sent only for a channel in GSP-RM. `Unconfirmed`
+/// for a GSP-RM channel whose STOP_CHANNEL and EVICT_CTX both went unanswered (`ga10x_objects::stop_channel`), and for
+/// a channel of the live engine whose disable or TSG preempt could not be done (a register access failed,
+/// `LiveEngine::evict_ctx_checked`). A TSG preempt that timed out (a kernel that does not end) is a stop, as in
+/// stock, whose UVM unmaps whatever RM answered: unmapping makes a channel that still runs fault, and RC stops it.
+/// Keeping its mappings instead let such a kernel run on into the preempt-timeout recovery, which lost a GV100
+/// (#2107: a killed kernel storing to memory).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(
     client: u32,
@@ -2966,13 +2971,18 @@ pub(crate) unsafe fn stop_channel_context(
         if let Some(info) = node.classes.channels.channel_info(client, handle) {
             let _ = node.classes.channels.mark_stopped(client, handle);
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
+                // Only a stop that could not be made is unconfirmed; a preempt timeout is a stop.
                 if eng.active {
                     let gp107 = eng.has_gp107_graphics();
                     if gp107 {
                         node.classes.channels.mark_gp107_context_stopped(client, handle);
                     }
-                    let stop = stop_retained_channel(eng, info, !gp107 || info.has_graphics_object);
-                    if gp107 && stop != nv_rs_core::rmapi::status::OK {
+                    let stop = if gp107 && !info.has_graphics_object {
+                        eng.stop_copy_channel_checked(info.gpu, info.group_id, info.id)
+                    } else {
+                        eng.evict_ctx_checked(info.gpu, info.group_id, info.id, info.instance)
+                    };
+                    if live_stop_unconfirmed(stop) {
                         return ChannelStop::Unconfirmed;
                     }
                 }
@@ -3365,7 +3375,18 @@ pub(crate) fn check_runtime_recovery(
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 mod recovery_tests {
-    use super::{check_runtime_recovery, deactivate_runtime_gpu, LiveEnginePool};
+    use super::{check_runtime_recovery, deactivate_runtime_gpu, live_stop_unconfirmed, LiveEnginePool};
+
+    /// #2107: a TSG preempt that timed out is a channel stop (UVM then unmaps, the channel
+    /// faults and RC stops it, as on master and in stock); only a failed access holds memory.
+    #[test]
+    fn a_preempt_timeout_is_a_stop_a_failed_access_is_not() {
+        use nv_rs_abi::NvStatus;
+        use nv_rs_core::rmapi::status;
+        assert!(!live_stop_unconfirmed(status::OK));
+        assert!(!live_stop_unconfirmed(NvStatus(0x65)));
+        assert!(live_stop_unconfirmed(status::INVALID_STATE));
+    }
 
     #[test]
     fn runtime_recovery_blocks_only_the_gpu_with_retained_state() {

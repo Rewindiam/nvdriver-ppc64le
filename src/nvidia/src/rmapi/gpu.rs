@@ -2723,8 +2723,9 @@ pub struct GpuFacts {
     pub fb_topology: Option<FbTopology>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
     pub gr_fs: Option<GrFloorsweeping>,
-    /// Pascal: PES masks the graphics bring-up read and made its SM order from
-    /// (`gpu::pascal_sm_order`); `0x2080121b` answers that order. `None` on other chips.
+    /// Pascal: the PES masks the graphics bring-up read and numbered the SMs from
+    /// (`gpu::pascal_sm_order`); `0x2080121b` answers that order. `None` until a Pascal
+    /// runtime publishes them, and on every other chip.
     pub gr_pes: Option<crate::gpu::pascal_sm_order::PesMasks>,
     /// The loaded GV100 runtime has published KernelGraphics static information.
     pub gv100_gr_static_info_loaded: bool,
@@ -14885,7 +14886,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
                 Some(fs) => gpu
                     .gr_pes
-                    .filter(|_| gpu.is_pascal())
+                    .filter(|_| gpu.arch()[0] == 0x130)
                     .and_then(|pes| gr_global_sm_order_pascal(&pes, params))
                     .unwrap_or_else(|| gr_global_sm_order_for_arch(gpu.arch(), fs, params)),
                 None => status::NOT_SUPPORTED,
