@@ -20,14 +20,14 @@ distribution: `tools/extract_gv100_firmware.py`.
 
 `capture_ladder_stock.py` is read-only: it only opens sysfs resource files
 `O_RDONLY`, polls memory/registers and `nvidia-smi`, and writes files under
-`--out`. It does **not** stop STRATA, load or unload drivers, run workloads or
+`--out`. It does **not** stop the inference service, load or unload drivers, run workloads or
 restore services.
 
 External orchestration is required around the capture: a window script (run by
-the operator) stops STRATA, switches the card to the stock 580 driver, starts
+the operator) stops the inference service, switches the card to the stock 580 driver, starts
 `capture_ladder_stock.py surface`/`sniff`/`sample` (using `--ready-file` after
 the baseline queue snapshot), runs the workload (`stock_load.py`),
-then reloads `nvidia_rs` firmware/modules and restarts STRATA. See the
+then reloads `nvidia_rs` firmware/modules and restarts the inference service. See the
 capture window logs for the exact sequence.
 
 Recorded per-card tables are device-specific: a PCI address is not a card

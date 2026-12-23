@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# DRAFT (stage 17; not run on server 123, only py_compile and --selftest checked).
+# DRAFT (stage 17; not run on the test host, only py_compile and --selftest checked).
 #
 # Build a per-card GP1RPLY2 replay image for nvidia_rs (gp100_replay::Image) from:
 #   - a dump of the super-surface after stock init (surface-<bus>.bin, capture_surface.py);

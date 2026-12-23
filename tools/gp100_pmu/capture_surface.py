@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# DRAFT (not run on server 123; scaffold only for the stage 17 window).
+# DRAFT (not run on the test host; scaffold only for the stage 17 window).
 # Usage: root, python3 capture_surface.py --bdf 0000:02:00.0 --out DIR [--base 0x...]
 #
 # What it does (READ-ONLY):

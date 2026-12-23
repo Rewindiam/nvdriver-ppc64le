@@ -183,7 +183,7 @@ Added on top of the P13/P13 fixes since 2026-12-21:
 
 3D status: GLES (ES3/ES3.0 on both cards, ~18.6-23.0 µs/frame vs stock 29.9/26.7) and Vulkan
 (clear+copy+readback, compute dispatch+SSBO readback, graphics draw) both work on 2x P100;
-acceptance 22/0/0, xid_aer=0, ECC mode/counters match stock; P2P, CUDA/STRATA unaffected.
+acceptance 22/0/0, xid_aer=0, ECC mode/counters match stock; P2P, CUDA/inference unaffected.
 Verification on final KO `d75668a2` (S-3D-VERIFY, 2026-12-22 13:18-13:27 UTC): 180/180 3D runs
 pass (30 cycles x 6 probes), GLES medians 20.15-20.75 us/frame, Vulkan clear/compute/graphics
 True 30/30, Xid 0; LLM bench N=5 median 75.1 tok/s (73.0-76.9), 6-min soak errors=0 median 72.57
