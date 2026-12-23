@@ -52,6 +52,32 @@ pci_target=0000:02:00.0,0000:03:00.0 gp100_cold_post=1 gp100_pmu_rtos=4 gp100_pm
 gp100_pmu_perf=1 gp100_pmu_hub=1 gp100_pmu_plan_top=0 p100_hbm_ndiv=62 gp100_pmu_i2c=1
 gp100_pmu_ladder=0` (B state: `iommu=pt`, no `p2p_iommu`, no `rtd3_enable`).
 
+### Master merge validation (2026-12-23, commit `5d349eb1`)
+
+PR #2277 head `p100/gles-render17-20261222`, `p100/pr2277-release-20261222` and
+`p100/integration-20261222` fast-forwarded to merge commit `5d349eb1` (`9e528dc9` +
+upstream master `91c71a14`, 134 files). Conflict resolution keeps our P2P/PM/RTD3/GP100
+line and origin's new tests/helpers; one stale upstream GP100 no-CUDA warning was not
+taken because GP100 CUDA works on this line, and origin's duplicate helper was renamed
+(`prom_bit_token_v2`) or dropped (`is_gp100_pcie_16gb`).
+
+- `nvidia_rs.ko` sha256 `0568b03d2aa97731e82dbf24d3c5d8d2fe67783b46a2948bedce25a12faed141`
+  (21,517,272 B); modeset `3cbe2261…` (2,793,872 B), drm `604961a2…` (1,604,096 B),
+  peermem `2d570113…` (372,248 B).
+- Gates: `make check` rc=0; `cargo test --workspace` rc=0; `tools/test_kernel_unit.sh`
+  505/0; `make modules` + `check_kernel_module.py` rc=0; kernel-module-gate gate_cases
+  37 / archive 6 / symbol-conformance 27 OK; EDU `nv_rs_edu_test.ko` builds.
+- Hardware revalidation on 2x Tesla P100-PCIE-16GB with the merged KO: `iommu=pt` /
+  `p2p_iommu=0` B-state PASS 45/0 (P2P 10.2/10.2 GB/s, acceptance 22/0/0) + final smoke
+  PASS 49/0; translated IOMMU / `p2p_iommu=1` A-state PASS 47/0 (acceptance 22/0/0);
+  PM window PASS 39/0; RTD3/D3cold headless PASS (both GPUs `runtime_status=suspended`
+  + PCI D3/D3; wake `nvidia-smi -L` rc=0 in ~30.1 s with a 90 s timeout; CUDA probe OK;
+  faults=0), conf/initramfs/full modules restored; return to B verified PASS 45/0 and
+  final smoke PASS 49/0.
+- Constraints unchanged: RTD3 not validated with `nvidia_rs_drm` loaded (DRM probe holds
+  a runtime-PM usage reference); real s2idle and `p2p_iommu=2` not validated; S3 absent /
+  S4 blocked by swap on the host.
+
 ## Base
 
 - `p100/master` `43370c6b` = `origin/master` `7649b91c` merged into `p100/master`
