@@ -32,9 +32,20 @@ Build/validation on 2x Tesla P100-PCIE-16GB, Ubuntu kernel 7.0.0-48-generic:
   final smoke PASS 49/0 (bench 76.0, GLES ES3/ES30, Vulkan clear/compute/graphics,
   s-egl dev0/dev1, fan N/A, ECC parity); prior 12 h soak on base `12a76d52`: 9,650
   cycles, median 72.29 tok/s, errors=0, 3D 72/72.
-- Not validated on hardware: RTD3/D3cold (separate opt-in window; no BMC/IPMI on test
-  host), real s2idle, `p2p_iommu=2` fallback mode. S3 absent / S4 blocked by swap on the
-  test host.
+- RTD3/D3cold window (2026-12-23): PASS on headless config without `nvidia_rs_drm` —
+  `rtd3_enable=1 rtd3_delay_ms=500`, both GPUs `runtime_status=suspended` + PCI D3
+  (`d3cold_allowed=1`; ACPI node exposes no `power_resources_D3cold`, so D3hot is likely),
+  wake by `nvidia-smi -L` rc=0 (~30 s), CUDA probe OK, faults=0, then conf/initramfs and
+  full modules restored. Known limitations found: `gpu-fan-control` polling nvidia-smi and
+  `nvidia_rs_drm` probe (holds runtime PM usage=1) prevent autosuspend — follow-up.
+- Not validated on hardware: real s2idle, `p2p_iommu=2` fallback mode, RTD3 with
+  `nvidia_rs_drm` loaded. S3 absent / S4 blocked by swap on the test host.
+
+RTD3/D3cold evidence (2026-12-23): runtime R3 status Enabled (fine-grained) on both GPUs;
+without `nvidia_rs_drm` both suspended immediately, lspci D3/D3, wake `nvidia-smi -L`
+rc=0, probe OK, faults=0; after restore health 200 and acceptance 22/0/0. With
+`nvidia_rs_drm` loaded, runtime PM `runtime_usage=1` after DRM probe (diag log), so
+autosuspend does not engage until DRM is unloaded or fixed.
 
 Production options used on the test host: `uvm_sysfs_compat=1 runtime_engines=1
 pci_target=0000:02:00.0,0000:03:00.0 gp100_cold_post=1 gp100_pmu_rtos=4 gp100_pmu_step=15
