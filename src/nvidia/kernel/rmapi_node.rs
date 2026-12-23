@@ -4807,7 +4807,9 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
             if let Some(uuid) = released_uuid {
-                crate::uvm_interface_ffi::release_live_gpu(&uuid);
+                // Called under the rm_api lock re-acquired above: the locked variant avoids
+                // re-taking LockGuard on this thread (self-deadlock in runtime teardown).
+                crate::uvm_interface_ffi::release_live_gpu_locked(&uuid);
             }
             if !retired {
                 return Err(-5);

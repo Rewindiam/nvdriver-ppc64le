@@ -1101,11 +1101,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unregister_gpu(uuid: *const [u8; 16]) {
 /// UVM references the slot stays until the last `unregister_gpu`.
 ///
 /// # Safety
+/// Caller holds `nv_rs_rm_api_lock` (the UVM bridge lock, e.g. runtime teardown).
+pub(crate) unsafe fn release_live_gpu_locked(uuid: &[u8; 16]) {
+    unsafe {
+        iface_mut().release_probed_gpu(uuid);
+    }
+}
+
+/// [`release_live_gpu_locked`] for callers that do not already hold `nv_rs_rm_api_lock`.
+///
+/// # Safety
 /// Caller holds no UVM interface lock.
 pub(crate) unsafe fn release_live_gpu(uuid: &[u8; 16]) {
     unsafe {
         let _guard = LockGuard::acquire();
-        iface_mut().release_probed_gpu(uuid);
+        release_live_gpu_locked(uuid);
     }
 }
 
