@@ -51,6 +51,11 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
+
+def _check(condition, message=None):
+    if not condition:
+        raise AssertionError(message if message is not None else "check failed")
+
 STEP_UV = 6250
 EVAL_CAP_UV = 1_068_750
 EVAL_TOP_UV = 1_125_000
@@ -816,24 +821,24 @@ def selftest():
         keep.write_text("other\n", encoding="utf-8")
         (rust_dir / "notes.txt").write_text("keep\n", encoding="utf-8")
         clean_managed_snippets(rust_dir)
-        assert not (rust_dir / "03_other.txt").exists()
-        assert (rust_dir / "notes.txt").exists()
-        assert (rust_dir / "02_keep.bin").exists()
+        _check(not (rust_dir / "03_other.txt").exists())
+        _check((rust_dir / "notes.txt").exists())
+        _check((rust_dir / "02_keep.bin").exists())
         (rust_dir / "02_stale.txt").write_text("old\n", encoding="utf-8")
         write_rust_snippets(rust_dir, "02", res)
-        assert not (rust_dir / "02_stale.txt").exists()
-        assert (rust_dir / "02_evaluated_range.txt").exists()
-        assert (rust_dir / "02_ladder.txt").exists()
-        assert res["first_point_uv"] == [706250, 712500], res["first_point_uv"]
-        assert res["duty_cap_from_first"] == 66
-        assert res["hash41"]["own_range"] == [[700100, 700100], [705100, 705100]]
-        assert res["hash41"]["ladder_difference_uv"] == 5000
-        assert res["ladder_fits"]["all_ok"] is True
+        _check(not (rust_dir / "02_stale.txt").exists())
+        _check((rust_dir / "02_evaluated_range.txt").exists())
+        _check((rust_dir / "02_ladder.txt").exists())
+        _check(res["first_point_uv"] == [706250, 712500], res["first_point_uv"])
+        _check(res["duty_cap_from_first"] == 66)
+        _check(res["hash41"]["own_range"] == [[700100, 700100], [705100, 705100]])
+        _check(res["hash41"]["ladder_difference_uv"] == 5000)
+        _check(res["ladder_fits"]["all_ok"] is True)
         gpc = sorted(r["clocks"][0] for r in res["rungs"])
-        assert gpc == [810000, 2379000], gpc
-        assert res["plan_top_khz"] == 2379000
-        assert res["stage2_2657_present"] is False
-        assert res["outer_limit_uv_from_target"] is None
+        _check(gpc == [810000, 2379000], gpc)
+        _check(res["plan_top_khz"] == 2379000)
+        _check(res["stage2_2657_present"] is False)
+        _check(res["outer_limit_uv_from_target"] is None)
         # #55: hash41-only window (no CLK SET points) still produces the snippet
         card2 = root / "03"
         card2.mkdir()
@@ -842,10 +847,10 @@ def selftest():
             "valid": True}) + "\n")
         (card2 / "queue-events.jsonl").write_text("")
         res2 = analyze_card(card2, sample, "03", root, [], [])
-        assert res2["ladder_fits"] == {"all_ok": None, "records": []}, res2["ladder_fits"]
+        _check(res2["ladder_fits"] == {"all_ok": None, "records": []}, res2["ladder_fits"])
         snippets2 = rust_snippets(res2)
-        assert "evaluated_range" in snippets2
-        assert "ladder_fits_all_ok=None" in snippets2["evaluated_range"]
+        _check("evaluated_range" in snippets2)
+        _check("ladder_fits_all_ok=None" in snippets2["evaluated_range"])
         print("SELFTEST OK", json.dumps({"own_range": res["hash41"]["own_range"],
                                          "ladder_uv": res["hash41"]["ladder_difference_uv"],
                                          "rungs": gpc}))

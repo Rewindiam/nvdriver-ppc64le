@@ -209,6 +209,9 @@ pub fn read_prom_bios_version(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, 
 /// One byte of the VBIOS through the PROM window (BAR0 0x300000); `None` on a PRI error.
 fn prom_byte(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> Option<u8> {
     const PROM_BASE: u64 = 0x30_0000;
+    if off >= PROM_BYTES {
+        return None;
+    }
     let w = rd32(PROM_BASE + u64::from(off & !3));
     if (w >> 20) == 0xbad {
         return None;
@@ -297,7 +300,7 @@ pub const GP100_VIDEO_DOMAIN: u32 = 4;
 pub fn read_prom_gp100_p0_max_khz(mut rd32: impl FnMut(u64) -> u32, domain: u32) -> Option<u32> {
     let mut rd_u8 = |off: u32| prom_byte(&mut rd32, off);
     let (data, size) = prom_bit_token(&mut rd_u8, b'P', 2)?;
-    if size < 4 || data == 0 {
+    if size < 4 || data == 0 || data > PROM_BYTES.saturating_sub(4) {
         return None;
     }
     let mut u32_at = |off: u32| -> Option<u32> {

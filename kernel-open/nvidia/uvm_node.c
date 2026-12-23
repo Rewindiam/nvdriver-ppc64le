@@ -42,7 +42,7 @@ struct nv_rs_external_map_diagnostic {
 
 static unsigned int uvm_pt_vidmem;
 module_param(uvm_pt_vidmem, uint, 0400);
-MODULE_PARM_DESC(uvm_pt_vidmem, "Pascal only: 1 = every page-table page of a UVM client address space (root and all lower levels) in video memory, PDEs with the video aperture and VOL clear, instance-block PDB targeting video memory with VOL clear; 2 = the same with VOL set in the PDEs (as NVIDIA's public UVM source writes them); 0 = page tables in system memory as before; other values are taken as 0 (default: 0)");
+MODULE_PARM_DESC(uvm_pt_vidmem, "Pascal only: 0 = page tables in system memory. This build supports only 0; nonzero values are rejected at module init (default: 0)");
 unsigned int nv_rs_uvm_pt_vidmem(void);
 unsigned int nv_rs_uvm_pt_vidmem(void) { return uvm_pt_vidmem; }
 

@@ -417,6 +417,10 @@ struct SysmemPageTree {
     has_pending_splits: bool,
     /// An external-map rollback TLB invalidate failed: block further GPU use until an invalidate succeeds.
     tlb_rollback_pending: bool,
+    /// A cached-system-memory L2 eviction failed after its mapping was rolled back or unmapped:
+    /// the GPU may still hold dirty lines, so keep the backing pinned and block GPU use until an
+    /// eviction succeeds.
+    l2_evict_pending: bool,
     /// True after one or more `map_channel_resource` PTE writes until the batched
     /// `flush_channel_resources` (or another confirmed full-tree TLB invalidate) succeeds.
     channel_tlb_dirty: bool,
@@ -465,6 +469,7 @@ impl SysmemPageTree {
             unmapped_lost: false,
             has_pending_splits: false,
             tlb_rollback_pending: false,
+            l2_evict_pending: false,
             channel_tlb_dirty: false,
             pdb_detached: false,
             quarantine_unset_pending: false,
@@ -946,6 +951,7 @@ impl SysmemPageTree {
         self.ga10x_leaf = ga10x_leaf(gpu_id);
         self.vid = None;
         self.vid_lost = false;
+        self.l2_evict_pending = false;
         self.channel_tlb_dirty = false;
         self.closed_owner = 0;
         if let Some(root) = self.alloc_page(0) {
@@ -1082,6 +1088,7 @@ impl SysmemPageTree {
         self.unmapped_lost = false;
         self.has_pending_splits = false;
         self.tlb_rollback_pending = false;
+        self.l2_evict_pending = false;
         self.channel_tlb_dirty = false;
         self.pdb_detached = false;
         self.quarantine_unset_pending = false;
@@ -2464,7 +2471,10 @@ impl SysmemPageTree {
     }
 
     fn is_quarantined(&self) -> bool {
-        self.tlb_rollback_pending || self.pdb_detached || self.quarantine_unset_pending
+        self.tlb_rollback_pending
+            || self.l2_evict_pending
+            || self.pdb_detached
+            || self.quarantine_unset_pending
     }
 
     /// Completes one checked GPU TLB invalidate while `nv_rs_rmapi_lock` is held, shared by both
@@ -2529,15 +2539,25 @@ impl SysmemPageTree {
     /// unmap or a teardown and before the backing pages can be released. The caller holds
     /// `nv_rs_rmapi_lock`, as for [`Self::flush_tlb_checked`]. On an error the GPU may still
     /// write such a line back: the caller keeps the pages.
-    fn evict_cached_sysmem(&self) -> Result<(), NvStatus> {
+    fn evict_cached_sysmem(&mut self) -> Result<(), NvStatus> {
         if !self.has_cached_sysmem {
+            self.l2_evict_pending = false;
             return Ok(());
         }
         #[cfg(test)]
-        let st = status::OK;
+        let st = tests::evict_cached_sysmem_status();
         #[cfg(not(test))]
         let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(self.gpu_id) };
-        if st == status::OK { Ok(()) } else { Err(st) }
+        if st == status::OK {
+            self.l2_evict_pending = false;
+            Ok(())
+        } else {
+            // Record the unconfirmed eviction on the tree: callers that only see the error (the
+            // external-map failure path, pool release retries) keep the pin/backing and quarantine
+            // until an eviction succeeds.
+            self.l2_evict_pending = true;
+            Err(st)
+        }
     }
 
     /// Widens the span of cached system memory external mappings by `[base, base + length)`.
@@ -2566,6 +2586,10 @@ impl SysmemPageTree {
 
     fn ensure_ready(&mut self) -> Result<(), NvStatus> {
         self.ensure_tlb_clean()?;
+        if self.l2_evict_pending {
+            // Retry the unconfirmed L2 eviction before allowing GPU use or releasing backing.
+            self.evict_cached_sysmem()?;
+        }
         if self.pdb_detached || self.quarantine_unset_pending {
             return Err(status::INVALID_STATE);
         }
@@ -3652,6 +3676,14 @@ impl SemaphorePoolTable {
 }
 
 fn invalidate_semaphore_tlb(gpu_id: u32, root_phys: u64) -> Result<(), NvStatus> {
+    #[cfg(test)]
+    if let Some(ok) = tests::tlb_invalidate_result() {
+        return if ok {
+            Ok(())
+        } else {
+            Err(nv_rs_core::rmapi::status::TIMEOUT)
+        };
+    }
     unsafe { rmapi_node::flush_gpu_tlb_checked(gpu_id, root_phys) }
 }
 
@@ -4385,6 +4417,9 @@ impl Backend for KernelUvmBackend {
                 let mut stage = c"tlb-flush";
                 // A cacheable system memory mapping starts from an evicted L2; when the
                 // eviction fails the mapping is taken back like one whose invalidate failed.
+                // `evict_cached_sysmem` records `l2_evict_pending` on the tree, so a successful
+                // rollback still reports `external_map_rollback_pending` and VaSpace keeps the pin
+                // and quarantines instead of freeing pages that may hold dirty L2 lines.
                 if st == status::OK && cached && let Err(evict) = tree.evict_cached_sysmem() {
                     st = finish_or_rollback_external_map(tree, base, length, Some(evict));
                     stage = c"l2-evict";
@@ -4406,7 +4441,8 @@ impl Backend for KernelUvmBackend {
                     failure.mapped_bytes,
                     Some(failure.status),
                 );
-                // the pages of a cacheable mapping written in part leave L2 with the rollback
+                // the pages of a cacheable mapping written in part leave L2 with the rollback;
+                // a failed eviction stays recorded on the tree for `external_map_rollback_pending`
                 let evicted = if cached && failure.mapped_bytes > 0 {
                     tree.evict_cached_sysmem()
                 } else {
@@ -4898,10 +4934,11 @@ impl Backend for KernelUvmBackend {
         // A cacheable pool starts from an evicted L2. When the eviction fails the pool is
         // unmapped again and the tree keeps its memory.
         if cached && let Err(st) = tree.evict_cached_sysmem() {
+            // Roll back the mapping and retry the eviction. Keep `hold` unchanged: an unresolved
+            // eviction (`l2_evict_pending`) keeps the pool reference until a later unmap/free
+            // retry succeeds, without turning the tree into an unconfirmed-channel-stop hold
+            // that would make `unmap_semaphore_pool` skip the retry forever.
             let _ = tree.unmap_semaphore_pool(pool_idx, pool, invalidate_semaphore_tlb);
-            if tree.hold == TreeHold::Normal {
-                tree.hold = TreeHold::Unstopped;
-            }
             return Ok(st);
         }
         Ok(status::OK)
@@ -5275,7 +5312,8 @@ impl Backend for KernelUvmBackend {
     }
 
     fn external_map_rollback_pending(&self, gpu_va_space: u64) -> bool {
-        find_tree(gpu_va_space).is_some_and(|tree| tree.tlb_rollback_pending)
+        find_tree(gpu_va_space)
+            .is_some_and(|tree| tree.tlb_rollback_pending || tree.l2_evict_pending)
     }
 
     fn flush_pending_external_rollback(
@@ -6933,10 +6971,39 @@ mod tests {
         static TLB_INVALIDATE: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
         static TLB_INVALIDATE_HOOK: core::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { core::cell::RefCell::new(None) };
+        static L2_EVICT_FAILURES: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
         static PEEK_DMA_HOOK: core::cell::RefCell<Option<PeekDmaHook>> =
             const { core::cell::RefCell::new(None) };
         static EAGER_FAULT_BUF_OVERRIDE: core::cell::RefCell<Vec<(u32, bool)>> =
             const { core::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Result of [`SysmemPageTree::evict_cached_sysmem`] in host tests: the next
+    /// `L2_EVICT_FAILURES` calls fail with `TIMEOUT`, later ones succeed.
+    pub(super) fn evict_cached_sysmem_status() -> NvStatus {
+        L2_EVICT_FAILURES.with(|left| {
+            let n = left.get();
+            if n == 0 {
+                NvStatus::OK
+            } else {
+                left.set(n - 1);
+                nv_rs_core::rmapi::status::TIMEOUT
+            }
+        })
+    }
+
+    struct L2EvictFailGuard(u32);
+
+    impl L2EvictFailGuard {
+        fn times(failures: u32) -> Self {
+            Self(L2_EVICT_FAILURES.with(|left| left.replace(failures)))
+        }
+    }
+
+    impl Drop for L2EvictFailGuard {
+        fn drop(&mut self) {
+            L2_EVICT_FAILURES.with(|left| left.set(self.0));
+        }
     }
 
     pub(super) fn eager_fault_buffer_override(gpu_id: u32) -> Option<bool> {
@@ -12949,5 +13016,253 @@ mod tests {
         assert!(!find_tree_mut(TOKEN).unwrap().channel_tlb_dirty);
         assert_eq!(backend.flush_channel_resources(TOKEN), Ok(status::OK));
         assert_eq!(flushes.get(), 2);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    struct TestPageDmaBatchGuard;
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl TestPageDmaBatchGuard {
+        fn enable() -> Self {
+            unsafe extern "C" {
+                fn nv_rs_test_page_dma_batch(on: bool);
+            }
+            unsafe { nv_rs_test_page_dma_batch(true) };
+            Self
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl Drop for TestPageDmaBatchGuard {
+        fn drop(&mut self) {
+            unsafe extern "C" {
+                fn nv_rs_test_page_dma_batch(on: bool);
+            }
+            unsafe { nv_rs_test_page_dma_batch(false) };
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn cached_external_map_evict_failure_keeps_rollback_pending_until_evicted() {
+        let _tlb = TlbInvalidateGuard::completes();
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let page_trees = PageTreesTestGuard::lock();
+        let caller = nv_rs_core::rmapi::server::Caller {
+            owner: 1,
+            pid: std::process::id(),
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut alloc = nv_rs_core::rmapi::server::Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        let mut noop = NoOpObjects;
+        assert_eq!(
+            unsafe {
+                (&mut *rm_node.node)
+                    .server
+                    .alloc(&caller, &mut alloc, false, &mut [], &mut noop)
+            },
+            status::OK
+        );
+        let client = alloc.new;
+        let mut device = 0x2000u32;
+        assert!(
+            unsafe {
+                (&mut *rm_node.node).server.import_resource(
+                    &caller,
+                    client,
+                    client,
+                    &mut device,
+                    0x0080,
+                    0xe0ac20,
+                    false,
+                )
+            }
+            .is_ok()
+        );
+        const HANDLE: u32 = 0x3001;
+        assert_eq!(
+            unsafe {
+                (&mut *rm_node.node).register_external_user_pages(
+                    client,
+                    device,
+                    HANDLE,
+                    0x13,
+                    0xCAFE,
+                    PAGE_4K,
+                )
+            },
+            status::OK
+        );
+        let _dma = TestPageDmaBatchGuard::enable();
+        const TOKEN: u64 = 0xfeed_1005u64;
+        let base = 0x2_0000_0000u64;
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = TOKEN;
+        tree.owner = 1;
+        tree.gpu_id = 0x13;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        page_trees.push(tree);
+        let memory = RmUserObject {
+            control_fd: -1,
+            client,
+            object: HANDLE,
+        };
+        let attrs = MappingAttributes {
+            gpu_uuid: [0; 16],
+            mapping_type: 1,
+            caching_type: 2, // ForceCached: exercises the cached-sysmem L2 eviction path
+            format_type: 0,
+            element_bits: 0,
+            compression_type: 0,
+        };
+        let mut backend = KernelUvmBackend::default();
+
+        // The map succeeds, its eviction fails, and the rollback unmap+invalidate succeeds.
+        // The tree must still report the unconfirmed eviction so VaSpace keeps the pin and
+        // quarantines instead of unpinning pages with possible dirty L2 lines.
+        {
+            let _evict = L2EvictFailGuard::times(2);
+            assert_eq!(
+                backend.map_external(TOKEN, &memory, base, PAGE_4K, 0, &attrs),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+            assert!(backend.external_map_rollback_pending(TOKEN));
+            assert_eq!(
+                backend.map_external(TOKEN, &memory, base, PAGE_4K, 0, &attrs),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT),
+                "ensure_ready must keep rejecting while the L2 eviction is unconfirmed"
+            );
+            assert!(backend.external_map_rollback_pending(TOKEN));
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert!(tree.l2_evict_pending);
+            assert!(tree.is_quarantined());
+            assert_eq!(read_pte(tree, base), 0);
+        }
+
+        // A confirmed eviction clears the flag and the next map proceeds.
+        assert_eq!(
+            backend.map_external(TOKEN, &memory, base, PAGE_4K, 0, &attrs),
+            Ok(status::OK)
+        );
+        assert!(!backend.external_map_rollback_pending(TOKEN));
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert!(!tree.l2_evict_pending);
+            assert!(!tree.is_quarantined());
+            assert_ne!(read_pte(tree, base) & mmu_v2::PTE_VALID_TRUE, 0);
+        }
+    }
+
+    #[test]
+    fn cached_semaphore_pool_map_evict_failure_keeps_normal_hold_and_retries_eviction() {
+        const OWNER: usize = 0x77c;
+        const TOKEN: u64 = 0xfeed_1006u64;
+        const BASE1: u64 = 0x3_0000_0000u64;
+        const BASE2: u64 = 0x3_0000_1000u64;
+        let _tlb = TlbInvalidateGuard::completes();
+        let page_trees = PageTreesTestGuard::lock();
+
+        struct CurrentFileGuard(usize);
+        impl CurrentFileGuard {
+            fn set(owner: usize) -> Self {
+                unsafe {
+                    let prev = *ptr::addr_of!(CURRENT_UVM_FILE);
+                    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
+                    Self(prev)
+                }
+            }
+        }
+        impl Drop for CurrentFileGuard {
+            fn drop(&mut self) {
+                unsafe { *ptr::addr_of_mut!(CURRENT_UVM_FILE) = self.0 };
+            }
+        }
+        let _file = CurrentFileGuard::set(OWNER);
+        let (idx1, idx2) = {
+            let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
+            assert_eq!(table.alloc(OWNER, BASE1, PAGE_4K), status::OK);
+            assert_eq!(table.alloc(OWNER, BASE2, PAGE_4K), status::OK);
+            (
+                table.find_pool(OWNER, BASE1).unwrap(),
+                table.find_pool(OWNER, BASE2).unwrap(),
+            )
+        };
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = TOKEN;
+        tree.gpu_id = 0x14;
+        tree.owner = OWNER;
+        tree.root_phys = 0x8000;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        page_trees.push(tree);
+        let mut backend = KernelUvmBackend::default();
+
+        // Initial eviction fails, but the rollback unmap's eviction succeeds: the tree must
+        // stay Normal, not be turned into an unconfirmed channel-stop hold.
+        {
+            let _evict = L2EvictFailGuard::times(1);
+            assert_eq!(
+                backend.semaphore_pool_map_user(BASE1, TOKEN, Protection::ReadWrite, true),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert_eq!(tree.hold, TreeHold::Normal);
+            assert!(!tree.l2_evict_pending);
+            assert_eq!(tree.semaphore_mapping_index(idx1), None);
+            let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+            assert_eq!(table.pools.as_slice()[idx1].tree_refs, 0);
+            assert!(!table.pools.as_slice()[idx1].pages.is_empty());
+        }
+        assert_eq!(backend.semaphore_pool_free(BASE1), Ok(status::OK));
+        {
+            let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+            assert_eq!(table.pools.as_slice()[idx1].tree_refs, 0);
+            assert!(table.pools.as_slice()[idx1].pages.is_empty());
+        }
+
+        // Initial and rollback evictions both fail: the tree stays Normal, records
+        // l2_evict_pending, and keeps the pool reference. The later pool free retries the
+        // eviction and releases the reference/backing.
+        {
+            let _evict = L2EvictFailGuard::times(2);
+            assert_eq!(
+                backend.semaphore_pool_map_user(BASE2, TOKEN, Protection::ReadWrite, true),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert_eq!(tree.hold, TreeHold::Normal);
+            assert!(tree.l2_evict_pending);
+            assert!(tree.semaphore_mapping_index(idx2).is_some());
+            let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+            assert_eq!(table.pools.as_slice()[idx2].tree_refs, 1);
+            assert!(!table.pools.as_slice()[idx2].pages.is_empty());
+        }
+        assert_eq!(backend.semaphore_pool_free(BASE2), Ok(status::OK));
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert_eq!(tree.hold, TreeHold::Normal);
+            assert!(!tree.l2_evict_pending);
+            assert_eq!(tree.semaphore_mapping_index(idx2), None);
+            let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+            assert_eq!(table.pools.as_slice()[idx2].tree_refs, 0);
+            assert!(table.pools.as_slice()[idx2].pages.is_empty());
+        }
+        unsafe { (&mut *ptr::addr_of_mut!(SEM_POOLS)).pools.clear_and_free() };
     }
 }

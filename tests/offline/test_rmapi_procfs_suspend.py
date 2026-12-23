@@ -85,8 +85,10 @@ static int copy_from_user(void *to, const void *from, size_t n)
     (void)from;
     if (mock_copy_fail)
         return 1;
-    if (n > mock_user_len)
-        n = mock_user_len;
+    if (n > mock_user_len) {
+        memcpy(to, mock_user_buf, mock_user_len);
+        return (int)(n - mock_user_len);
+    }
     memcpy(to, mock_user_buf, n);
     return 0;
 }
@@ -128,8 +130,6 @@ static void reset_calls(void)
 {
     calls_suspend = 0;
     calls_resume = 0;
-    mock_suspend_rc = 0;
-    mock_resume_rc = 0;
 }
 
 static void try_write(ssize_t (*fn)(struct file *, const char __user *, size_t, loff_t *),
@@ -140,7 +140,7 @@ static void try_write(ssize_t (*fn)(struct file *, const char __user *, size_t, 
     ssize_t rc;
 
     mock_user_buf = text;
-    mock_user_len = strlen(text);
+    mock_user_len = strlen(text) + 1;
     mock_capable = cap;
     mock_copy_fail = 0;
     reset_calls();
@@ -159,6 +159,8 @@ static void try_write(ssize_t (*fn)(struct file *, const char __user *, size_t, 
 int main(void)
 {
     struct seq_file m = {0};
+    mock_suspend_rc = 0;
+    mock_resume_rc = 0;
     struct seq_file d = {0};
 
     nv_rs_proc_show_suspend(&m, NULL);
@@ -190,6 +192,8 @@ int main(void)
     try_write(nv_rs_proc_write_suspend, "suspend\n", 8, 1);   /* driver error -> -EIO */
     mock_resume_rc = -5;
     try_write(nv_rs_proc_write_suspend, "resume\n", 7, 1);    /* driver error -> -EIO */
+    mock_suspend_rc = 0;
+    mock_resume_rc = 0;
 
     /* depth */
     try_write(nv_rs_proc_write_suspend_depth, "modeset\n", 8, 1);
@@ -230,7 +234,7 @@ static void mutex_unlock(struct mutex *m) { (void)m; }
 
 struct device { int id; };
 struct pci_dev { struct device dev; };
-struct nv_rs_gpu_owner { int x; };
+struct nv_rs_gpu_owner { int x; int runtime_suspended; };
 
 #define NV_RS_MAX_PM_DEVICES 32
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -264,11 +268,13 @@ static void nv_rs_gate_open(const void *closer)
 static DEFINE_MUTEX(nv_rs_system_power_state_lock);
 static u32 nv_rs_system_power_state = NV_RS_POWER_STATE_RUNNING;
 static u32 nv_rs_system_pm_active_depth = NV_RS_SYSTEM_PM_DEPTH_DEFAULT;
+static bool nv_rs_system_pm_recovery_pending;
 static const char nv_rs_procfs_suspend_closer;
 
 static struct pci_dev fake_devs[2];
 static struct nv_rs_gpu_owner fake_owners[2];
 static int mock_suspend_fail_id = -1;
+static int mock_resume_fail_id = -1;
 static int events_n;
 static char events[64][48];
 
@@ -282,7 +288,8 @@ static void event(const char *what, int id, int arg)
 static void dump_events(const char *tag)
 {
     int i;
-    printf("%s state=%u events=", tag, nv_rs_system_power_state);
+    printf("%s state=%u pending=%d events=", tag, nv_rs_system_power_state,
+           nv_rs_system_pm_recovery_pending ? 1 : 0);
     for (i = 0; i < events_n; i++)
         printf("%s%s", i ? "," : "", events[i]);
     printf("\n");
@@ -301,7 +308,16 @@ static void nv_rs_pm_snapshot_put(struct pci_dev **devs, int n) { (void)devs; (v
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev) { return (u32)pdev->dev.id; }
 static void device_lock(struct device *d) { (void)d; }
 static void device_unlock(struct device *d) { (void)d; }
-static struct nv_rs_gpu_owner *pci_get_drvdata(struct pci_dev *p) { return &fake_owners[p->dev.id]; }
+static struct nv_rs_gpu_owner *pci_get_drvdata(struct pci_dev *p)
+{
+    return p == &fake_devs[0] ? &fake_owners[0] : &fake_owners[1];
+}
+static void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return owner; }
+static bool nv_rs_gpu_pm_is_runtime_suspended(const void *gpu)
+{
+    const struct nv_rs_gpu_owner *owner = gpu;
+    return owner->runtime_suspended;
+}
 static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
 {
     event("susp", dev->id, (int)action);
@@ -310,7 +326,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
 static int nv_rs_pm_do_resume(struct device *dev)
 {
     event("res", dev->id, 0);
-    return 0;
+    return dev->id == mock_resume_fail_id ? -5 : 0;
 }
 static void nv_rs_modeset_notify_suspend(u32 gpu_id) { event("ms_s", (int)gpu_id, 0); }
 static void nv_rs_modeset_notify_resume(u32 gpu_id) { event("ms_r", (int)gpu_id, 0); }
@@ -366,6 +382,39 @@ int main(void)
     printf("r=%d\n", nv_rs_system_pm_suspend(7u, NV_RS_SYSTEM_PM_DEPTH_DEFAULT));
     printf("r=%d\n", nv_rs_system_pm_suspend(NV_RS_SYSTEM_PM_ACTION_STANDBY, 9u));
     dump_events("invalid_depth");
+    /* 8. rollback failure keeps recovery pending; public resume retries it */
+    mock_suspend_fail_id = 3;
+    mock_resume_fail_id = 2;
+    printf("r=%d\n", nv_rs_system_pm_suspend(NV_RS_SYSTEM_PM_ACTION_STANDBY, NV_RS_SYSTEM_PM_DEPTH_DEFAULT));
+    dump_events("susp_rollback_fail");
+    printf("r=%d\n", nv_rs_system_pm_suspend(NV_RS_SYSTEM_PM_ACTION_HIBERNATE, NV_RS_SYSTEM_PM_DEPTH_DEFAULT));
+    dump_events("susp_while_recovery");
+    printf("r=%d\n", nv_rs_system_pm_resume());
+    dump_events("resume_recovery_fail");
+    mock_suspend_fail_id = -1;
+    mock_resume_fail_id = -1;
+    printf("r=%d\n", nv_rs_system_pm_resume());
+    dump_events("resume_recovery_ok");
+    printf("r=%d\n", nv_rs_system_pm_resume());
+    dump_events("resume_recovery_repeat");
+    /* 9. partial resume failure blocks same-state fast path until resume retry */
+    printf("r=%d\n", nv_rs_system_pm_suspend(NV_RS_SYSTEM_PM_ACTION_STANDBY, NV_RS_SYSTEM_PM_DEPTH_DEFAULT));
+    dump_events("susp_partial_setup");
+    mock_resume_fail_id = 3;
+    printf("r=%d\n", nv_rs_system_pm_resume());
+    dump_events("resume_partial_fail");
+    printf("r=%d\n", nv_rs_system_pm_suspend(NV_RS_SYSTEM_PM_ACTION_STANDBY, NV_RS_SYSTEM_PM_DEPTH_DEFAULT));
+    dump_events("susp_after_partial");
+    mock_resume_fail_id = -1;
+    printf("r=%d\n", nv_rs_system_pm_resume());
+    dump_events("resume_partial_ok");
+    /* 10. runtime-suspended GPU is skipped by procfs default suspend/resume */
+    fake_owners[0].runtime_suspended = 1;
+    printf("r=%d\n", nv_rs_system_pm_suspend(NV_RS_SYSTEM_PM_ACTION_STANDBY, NV_RS_SYSTEM_PM_DEPTH_DEFAULT));
+    dump_events("susp_rtd3_skip");
+    printf("r=%d\n", nv_rs_system_pm_resume());
+    dump_events("resume_rtd3_skip");
+    fake_owners[0].runtime_suspended = 0;
     return 0;
 }
 """
@@ -416,9 +465,9 @@ class ProcfsSuspendTest(unittest.TestCase):
                 "copyfail rc=-1",
                 "write rc=-22 susp=0 act=-1 depth=99 res=0",
                 "copyfail rc=-14",
-                "write rc=8 susp=1 act=1 depth=0 res=0",
+                "write rc=-5 susp=1 act=1 depth=0 res=0",
                 "copyfail rc=-14",
-                "write rc=7 susp=0 act=-1 depth=99 res=1",
+                "write rc=-5 susp=0 act=-1 depth=99 res=1",
                 "copyfail rc=-14",
                 "write rc=8 susp=0 act=-1 depth=99 res=0",
                 "copyfail rc=-14",
@@ -471,32 +520,54 @@ class ProcfsSuspendTest(unittest.TestCase):
             lines,
             [
                 "r=0",
-                "susp1 state=1 events=susp:2:1,susp:3:1",
+                "susp1 state=1 pending=0 events=susp:2:1,susp:3:1",
                 "r=0",
-                "susp1_repeat state=1 events=",
+                "susp1_repeat state=1 pending=0 events=",
                 "r=-22",
-                "susp_other state=1 events=",
+                "susp_other state=1 pending=0 events=",
                 "r=0",
-                "resume1 state=2 events=res:2:0,res:3:0",
+                "resume1 state=2 pending=0 events=res:2:0,res:3:0",
                 "r=0",
-                "resume1_repeat state=2 events=",
+                "resume1_repeat state=2 pending=0 events=",
                 "r=0",
-                "susp_modeset state=1 events=ms_s:2:0,ms_s:3:0",
+                "susp_modeset state=1 pending=0 events=ms_s:2:0,ms_s:3:0",
                 "r=0",
-                "resume_modeset state=2 events=ms_r:2:0,ms_r:3:0",
+                "resume_modeset state=2 pending=0 events=ms_r:2:0,ms_r:3:0",
                 "r=0",
-                "susp_uvm state=1 events=ms_s:2:0,rev:2:0,ms_s:3:0,rev:3:0",
+                "susp_uvm state=1 pending=0 events=ms_s:2:0,rev:2:0,ms_s:3:0,rev:3:0",
                 "r=0",
-                "resume_uvm state=2 events=rdy:2:0,ms_r:2:0,rdy:3:0,ms_r:3:0",
+                "resume_uvm state=2 pending=0 events=rdy:2:0,ms_r:2:0,rdy:3:0,ms_r:3:0",
                 "r=-5",
-                "susp_fail state=2 events=susp:2:1,susp:3:1,res:2:0,res:3:0",
+                "susp_fail state=2 pending=0 events=susp:2:1,susp:3:1,res:2:0,res:3:0",
                 "r=0",
-                "susp_after_fail state=0 events=susp:2:0,susp:3:0",
+                "susp_after_fail state=0 pending=0 events=susp:2:0,susp:3:0",
                 "r=0",
-                "resume_hibernate state=2 events=res:2:0,res:3:0",
+                "resume_hibernate state=2 pending=0 events=res:2:0,res:3:0",
                 "r=-22",
                 "r=-22",
-                "invalid_depth state=2 events=",
+                "invalid_depth state=2 pending=0 events=",
+                "r=-5",
+                "susp_rollback_fail state=2 pending=1 events=susp:2:1,susp:3:1,res:2:0,res:3:0",
+                "r=-16",
+                "susp_while_recovery state=2 pending=1 events=",
+                "r=-5",
+                "resume_recovery_fail state=2 pending=1 events=res:2:0,res:3:0",
+                "r=0",
+                "resume_recovery_ok state=2 pending=0 events=res:2:0,res:3:0",
+                "r=0",
+                "resume_recovery_repeat state=2 pending=0 events=",
+                "r=0",
+                "susp_partial_setup state=1 pending=0 events=susp:2:1,susp:3:1",
+                "r=-5",
+                "resume_partial_fail state=1 pending=1 events=res:2:0,res:3:0",
+                "r=-16",
+                "susp_after_partial state=1 pending=1 events=",
+                "r=0",
+                "resume_partial_ok state=2 pending=0 events=res:2:0,res:3:0",
+                "r=0",
+                "susp_rtd3_skip state=1 pending=0 events=susp:3:1",
+                "r=0",
+                "resume_rtd3_skip state=2 pending=0 events=res:3:0",
             ],
         )
 

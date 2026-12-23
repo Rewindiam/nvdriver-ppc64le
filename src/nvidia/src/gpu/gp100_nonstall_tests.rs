@@ -86,7 +86,11 @@ impl Bar0 for FifoMock {
 #[test]
 fn enable_pfifo_interrupts_writes_the_fifo_load_enables() {
     let mut m = FifoMock(HashMap::new());
-    m.0.insert(PFIFO_PBDMA_ENABLE, 0x3);
+    assert_eq!(PFIFO_CFG0, 0x2004);
+    // NV_PFIFO_CFG0 (0x2004) carries the PBDMA count; 0x204 is the separate PBDMA
+    // enable-mask register and must not drive the count.
+    m.0.insert(0x2004, 0x3);
+    m.0.insert(0x204, 0x5);
     m.0.insert(PFIFO_INTR_0, u32::MAX);
     for pbdma in 0..3u32 {
         m.0.insert(0x4_013c + pbdma * 0x2000, u32::MAX);
@@ -113,7 +117,8 @@ fn enable_pfifo_interrupts_writes_the_fifo_load_enables() {
 #[test]
 fn enable_pfifo_interrupts_clamps_the_pbdma_count() {
     let mut m = FifoMock(HashMap::new());
-    m.0.insert(PFIFO_PBDMA_ENABLE, 0xff);
+    m.0.insert(0x2004, 0xff);
+    m.0.insert(0x204, 0x1);
     let _ = enable_pfifo_interrupts(&mut m);
     let last = 0x40000 + 13 * 0x2000;
     assert_eq!(m.rd(last + 0x10c), 0xffff_f7ff, "PBDMA 13 enabled");

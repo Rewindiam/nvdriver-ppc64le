@@ -2318,6 +2318,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             _ => Some((gpu, space_pdb)),
         };
         let map_len_for_va = map_len_aligned.max(0x1000);
+        let space_limit = self.space_limit_for_map(client, va_space_handle, dev_handle, dma);
         let (va_aligned, dma_va_slot) = if let Some(va_raw) = fixed_va {
             let aligned = va_raw & !0xfff;
             let Some(tracked) = self.classes.memory.record_dma_va_transactional(
@@ -2349,6 +2350,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 map_len_for_va,
                 map_len_aligned,
                 shared_gpu,
+                space_limit,
             ) {
                 (alloc_va, Some((slot, None)))
             } else {
@@ -2359,16 +2361,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 } else {
                     0x1_0000
                 };
-                (
-                    self.classes.alloc_space_dma_va(
-                        gpu,
-                        space_pdb,
-                        space_id,
-                        map_len_for_va,
-                        dma_align,
-                    ),
-                    None,
-                )
+                let Some(alloc_va) = self.classes.alloc_space_dma_va(
+                    gpu,
+                    space_pdb,
+                    space_id,
+                    map_len_for_va,
+                    dma_align,
+                    space_limit,
+                ) else {
+                    return status::NO_MEMORY;
+                };
+                (alloc_va, None)
             }
         };
         let rollback_va_table = |this: &mut Self| {
@@ -2388,7 +2391,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
         }
-        let space_limit = self.space_limit_for_map(client, va_space_handle, dev_handle, dma);
         if map_len_aligned != 0 {
             let Some(va_end) = va_aligned.checked_add(map_len_aligned) else {
                 rollback_va_table(self);

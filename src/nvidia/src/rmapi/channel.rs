@@ -983,6 +983,12 @@ pub trait Engine {
         Ok(None)
     }
 
+    /// Returns the cached native root page directory of `space_id` without allocating
+    /// one. Default `None` when the engine keeps no per-space native root.
+    fn native_space_pdb_cached(&self, _gpu: u32, _space_id: u64) -> Option<u64> {
+        None
+    }
+
     /// Releases the cached native root of `space_id` once its last alias and hardware
     /// reference retired (pre-GSP per-space roots only; default no-op).
     fn release_native_space_pdb(&mut self, _gpu: u32, _space_id: u64) {}

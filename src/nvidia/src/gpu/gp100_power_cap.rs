@@ -216,8 +216,11 @@ impl Governor {
             self.held = held;
             self.waited = false;
         }
-        // A warning belongs to one stay at the floor: leaving the floor resets it.
-        if input.held != input.floor {
+        let effective = self.apply(input.free);
+        // A warning belongs to one stay at the floor: reset it only when the card and the
+        // effective ceiling have both left the floor. A refused move to the floor keeps the
+        // card at floor+1 while the ceiling is already the floor, so it stays suppressed.
+        if input.held != input.floor && effective > input.floor {
             self.floor_warned = false;
         }
         self.window[usize::from(self.next)] = reading;
@@ -227,7 +230,6 @@ impl Governor {
             return Decision::None;
         }
         let mean = self.mean();
-        let effective = self.apply(input.free);
         let base = if input.held > effective {
             // The card still holds a rung above the ceiling (the move down has not landed).
             // Wait one full window for it before stepping from the unapplied ceiling; if the

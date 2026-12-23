@@ -27,6 +27,11 @@ import sys
 import time
 from pathlib import Path
 
+
+def _check(condition, message=None):
+    if not condition:
+        raise AssertionError(message if message is not None else "check failed")
+
 SURFACE_BYTES = 0x207A00          # gp107_pmu_init::SURFACE_BYTES == gp100 SURFACE_BYTES
 SELF_PTR_OFFSET = 0x10600         # pmu_bar2::SURFACE_ADDRESS_OFFSET
 PAGE = 0x1000
@@ -218,7 +223,7 @@ def describe_queues(mm, base):
 
 
 def selftest():
-    assert QUEUE_DUMP_BYTES == MSGQ_OFFSET + ELEMENTS * MESSAGE_ELEMENT - HPQ_OFFSET == 0x10400
+    _check(QUEUE_DUMP_BYTES == MSGQ_OFFSET + ELEMENTS * MESSAGE_ELEMENT - HPQ_OFFSET == 0x10400)
     buf = bytearray(SURFACE_BYTES)
     # put a recognizable MSGQ element at index 3 and an LPQ request at index 2
     msg_off = MSGQ_OFFSET + 3 * MESSAGE_ELEMENT
@@ -228,21 +233,21 @@ def selftest():
     buf[lpq_off + REQUEST_OFFSET + 2] = 0x0B
     data = bytes(buf)
     q = describe_queues(data, 0)
-    assert [r["index"] for r in q["msgq"]] == [3], q["msgq"]
-    assert q["msgq"][0]["offset"] == msg_off
-    assert [r["index"] for r in q["lpq"]] == [2], q["lpq"]
-    assert q["lpq"][0]["request_unit"] == 0x0D
+    _check([r["index"] for r in q["msgq"]] == [3], q["msgq"])
+    _check(q["msgq"][0]["offset"] == msg_off)
+    _check([r["index"] for r in q["lpq"]] == [2], q["lpq"])
+    _check(q["lpq"][0]["request_unit"] == 0x0D)
     # queue-only artifact covers HPQ..end of MSGQ, including the captured MSGQ bytes
     qdump = data[QUEUE_DUMP_OFFSET: QUEUE_DUMP_OFFSET + QUEUE_DUMP_BYTES]
-    assert len(qdump) == 0x10400
+    _check(len(qdump) == 0x10400)
     msg_rel = msg_off - QUEUE_DUMP_OFFSET
-    assert qdump[msg_rel: msg_rel + 4] == b"\xaa\xbb\xcc\xdd"
+    _check(qdump[msg_rel: msg_rel + 4] == b"\xaa\xbb\xcc\xdd")
     # zero-filled VRAM: self-pointer 0 == base 0 matches, but with no PERF/PMGR signatures it is rejected
     ok_self, perf_ok, _member_ok, _details = surface_signature(bytes(SURFACE_BYTES), 0)
-    assert ok_self is True and perf_ok == 0
-    assert candidate_confirmed(ok_self, perf_ok) is False
-    assert candidate_confirmed(True, 1) is True
-    assert candidate_confirmed(False, 9) is False
+    _check(ok_self is True and perf_ok == 0)
+    _check(candidate_confirmed(ok_self, perf_ok) is False)
+    _check(candidate_confirmed(True, 1) is True)
+    _check(candidate_confirmed(False, 9) is False)
     print("SELFTEST OK", json.dumps({"queue_dump_bytes": QUEUE_DUMP_BYTES, "msgq_index": 3, "lpq_index": 2}))
     return 0
 

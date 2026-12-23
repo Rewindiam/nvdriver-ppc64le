@@ -11007,12 +11007,26 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     let va_a = node
         .classes
         .memory
-        .alloc_dma_va(uclient, 0, 0xbeef_0202, 0x0000_0001, 0x0500_0000)
+        .alloc_dma_va(
+            uclient,
+            0,
+            0xbeef_0202,
+            0x0000_0001,
+            0x0500_0000,
+            crate::mmu::v2_map::VA_LIMIT,
+        )
         .expect("80 MiB dynamic VA");
     let va_b = node
         .classes
         .memory
-        .alloc_dma_va(uclient, 0, 0xbeef_0202, 0xbfef_1001, 0x01fe_0000)
+        .alloc_dma_va(
+            uclient,
+            0,
+            0xbeef_0202,
+            0xbfef_1001,
+            0x01fe_0000,
+            crate::mmu::v2_map::VA_LIMIT,
+        )
         .expect("non-overlapping VA for same handle & 0x3ff");
     assert!(va_b >= va_a + 0x0500_0000);
     let freed_sz = node
@@ -21074,7 +21088,17 @@ mod pr10_tests {
         let (alloc_va, _) = node
             .classes
             .alloc_dma_va(
-                cl1, 0, 0x7002, 0x3e02, gpu1, 0, dev1_sid, 0x1_0000, 0x1_0000, None,
+                cl1,
+                0,
+                0x7002,
+                0x3e02,
+                gpu1,
+                0,
+                dev1_sid,
+                0x1_0000,
+                0x1_0000,
+                None,
+                crate::mmu::v2_map::VA_LIMIT,
             )
             .expect("dynamic VA allocation on GPU 1");
         assert!(
@@ -24840,7 +24864,17 @@ mod pr10_tests {
         let (dyn_va, _) = node
             .classes
             .alloc_dma_va(
-                cl, 0, 0x70f9, 0x3e99, gpu_id, 0, dev_sid, 0x1_0000, 0x1_0000, None,
+                cl,
+                0,
+                0x70f9,
+                0x3e99,
+                gpu_id,
+                0,
+                dev_sid,
+                0x1_0000,
+                0x1_0000,
+                None,
+                crate::mmu::v2_map::VA_LIMIT,
             )
             .expect("dynamic VA alloc must succeed outside quarantined range");
         assert!(
@@ -25500,26 +25534,61 @@ mod pr10_tests {
         // with matching space_id (via hw_space_matches), while an unrelated SplitVAS root is unaffected.
         let fallback_va_same_sid = node
             .classes
-            .alloc_space_dma_va(gpu_id, 0, dev2_sid, 0x1_0000, 0x1_0000);
+            .alloc_space_dma_va(
+                gpu_id,
+                0,
+                dev2_sid,
+                0x1_0000,
+                0x1_0000,
+                crate::mmu::v2_map::VA_LIMIT,
+            )
+            .expect("fallback VA");
         assert!(
             fallback_va_same_sid >= q_va + q_len,
             "alloc_space_dma_va {fallback_va_same_sid:#x} must skip QuarantinedVirtual matched by space_id"
         );
-        let fallback_va_same_pdb =
-            node.classes
-                .alloc_space_dma_va(gpu_id, pdb2.address, dev2_sid, 0x1_0000, 0x1_0000);
+        let fallback_va_same_pdb = node
+            .classes
+            .alloc_space_dma_va(
+                gpu_id,
+                pdb2.address,
+                dev2_sid,
+                0x1_0000,
+                0x1_0000,
+                crate::mmu::v2_map::VA_LIMIT,
+            )
+            .expect("fallback VA");
         assert!(
             fallback_va_same_pdb >= q_va + q_len,
             "alloc_space_dma_va {fallback_va_same_pdb:#x} must skip QuarantinedVirtual matched by (pdb, space_id)"
         );
         let dev1_sid = node.classes.device_default_space_id(cl, dev1);
-        let fallback_va_other_root =
-            node.classes
-                .alloc_space_dma_va(gpu_id, pdb1.address, dev1_sid, 0x1_0000, 0x1_0000);
+        let fallback_va_other_root = node
+            .classes
+            .alloc_space_dma_va(
+                gpu_id,
+                pdb1.address,
+                dev1_sid,
+                0x1_0000,
+                0x1_0000,
+                crate::mmu::v2_map::VA_LIMIT,
+            )
+            .expect("fallback VA");
         assert_eq!(
             fallback_va_other_root, q_va,
             "independent SplitVAS root must not be blocked by dev2's QuarantinedVirtual extent"
         );
+        // A small (4 GiB) space bound keeps the fallback allocator inside its geometry.
+        let small_limit = 0xffff_ffffu64;
+        let small_fallback = node
+            .classes
+            .alloc_space_dma_va(gpu_id, 0x55, 0x55, 0x1_0000, 0x1_0000, small_limit)
+            .expect("small-space fallback VA");
+        assert_eq!(small_fallback, crate::rmapi::vaspace::VA_START_MIN);
+        assert!(node
+            .classes
+            .alloc_space_dma_va(gpu_id, 0x56, 0x56, 0x1_0000, 0x1_0000, 0x10_0000)
+            .is_none());
 
         // 3. PRRT_kwDOV-kH5s7AXRYB, PRRT_kwDOV-kH5s7AXq0D & PRRT_kwDOV-kH5s7AX6Uo: Nonempty
         //    DMA_MAP with unsupported backing (Backing::Virtual) must return INVALID_ARGUMENT

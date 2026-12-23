@@ -12112,6 +12112,13 @@ impl Engine for LiveEngine {
         self.ensure_native_space_pdb(space_id)
     }
 
+    fn native_space_pdb_cached(&self, _gpu: u32, space_id: u64) -> Option<u64> {
+        self.native_space_pdbs
+            .iter()
+            .find(|&&(id, _)| id == space_id)
+            .map(|&(_, pdb)| pdb)
+    }
+
     fn release_native_space_pdb(&mut self, _gpu: u32, space_id: u64) {
         self.release_cached_native_space_pdb(space_id);
     }
@@ -16143,6 +16150,18 @@ impl Engine for LiveEnginePool {
             Some(e) => e.ensure_native_space_pdb(space_id),
             None => Ok(None),
         }
+    }
+
+    fn native_space_pdb_cached(&self, gpu: u32, space_id: u64) -> Option<u64> {
+        self.engines
+            .iter()
+            .find(|e| e.gpu_id == gpu)
+            .and_then(|e| {
+                e.native_space_pdbs
+                    .iter()
+                    .find(|&&(id, _)| id == space_id)
+                    .map(|&(_, pdb)| pdb)
+            })
     }
 
     fn release_native_space_pdb(&mut self, gpu: u32, space_id: u64) {

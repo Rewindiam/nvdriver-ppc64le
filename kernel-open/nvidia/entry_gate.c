@@ -10,6 +10,12 @@
 #include <linux/rcupdate.h>
 #include <linux/sched/signal.h>
 #include <linux/wait.h>
+#else
+/* tests/entry-gate/fixture.c supplies the mutex lock; mirror its trylock. */
+static bool mutex_trylock(struct mutex *lock)
+{
+    return pthread_mutex_trylock(&lock->m) == 0;
+}
 #endif
 #include "entry_gate.h"
 
@@ -89,6 +95,24 @@ static unsigned int nv_rs_gate_slot(const void *closer)
     return i;
 }
 
+static bool nv_rs_gate_lock_until(unsigned long deadline)
+{
+    bool waited = false;
+
+    while (!mutex_trylock(&nv_rs_gate_lock)) {
+        if (!time_before(jiffies, deadline))
+            return false;
+        waited = true;
+        /* Bounded retry until the closer holding the lock finishes its drain. */
+        wait_event_timeout(nv_rs_gate_open_wq, false, 1);
+    }
+    if (waited && !time_before(jiffies, deadline)) {
+        mutex_unlock(&nv_rs_gate_lock);
+        return false;
+    }
+    return true;
+}
+
 int nv_rs_gate_close(const void *closer, unsigned int timeout_ms)
 {
     /* from here, not from the lock: devices suspending in parallel wait for the same tasks, one after another */
@@ -100,7 +124,8 @@ int nv_rs_gate_close(const void *closer, unsigned int timeout_ms)
     might_sleep();
     if (!closer)
         return -EINVAL;
-    mutex_lock(&nv_rs_gate_lock);
+    if (!nv_rs_gate_lock_until(deadline))
+        return -EBUSY;
     if (nv_rs_gate_slot(closer) < NV_RS_GATE_CLOSERS)
         goto out; /* this closer already holds it */
     slot = nv_rs_gate_slot(NULL);

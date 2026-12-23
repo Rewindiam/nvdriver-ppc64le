@@ -99,6 +99,9 @@ struct Entry {
     nonstall: AtomicU32,
     on: AtomicBool,
     pending: AtomicU32,
+    /// Incremented on every [`start`] and [`stop`] lifecycle transition of this slot, so a
+    /// deferred snapshot can tell that the slot was reused or torn down around its `pending` swap.
+    generation: AtomicU32,
     stall_pending: AtomicBool,
     stall_parked: AtomicBool,
     /// The stall service hit its own rate limit: off for the session.
@@ -145,6 +148,7 @@ const EMPTY: Entry = Entry {
     nonstall: AtomicU32::new(0),
     on: AtomicBool::new(false),
     pending: AtomicU32::new(0),
+    generation: AtomicU32::new(0),
     stall_pending: AtomicBool::new(false),
     stall_parked: AtomicBool::new(false),
     stall_off: AtomicBool::new(false),
@@ -555,7 +559,8 @@ fn claim(pci: *mut c_void) -> Option<&'static Entry> {
 
 /// Clears a slot that is not servicing interrupts: either just claimed by [`start`] before the
 /// vector exists, or after [`stop`] closed and synchronized the IRQ. Only atomics are touched,
-/// so a concurrent reader holding `&Entry` never aliases a `&mut Entry`.
+/// so a concurrent reader holding `&Entry` never aliases a `&mut Entry`. `generation` is kept:
+/// [`start`] and [`stop`] bump it so snapshots cannot match across a reused slot.
 fn reset(e: &Entry) {
     e.irq.store(core::ptr::null_mut(), Ordering::Release);
     e.gpu.store(0, Ordering::Release);
@@ -627,6 +632,10 @@ pub(crate) fn start(pci: *mut c_void) {
     };
     reset(e);
     e.gpu.store(gpu, Ordering::Release);
+    // Publish the new lifecycle before the IRQ can set `pending`: a deferred snapshot that
+    // loaded the old generation fails its comparison after the swap instead of pairing the
+    // new word with the old GPU id (0 for a fresh slot).
+    e.generation.fetch_add(1, Ordering::AcqRel);
     let mut io = Io(pci);
     let routing =
         Routing::from_ptop(|i| io.rd(ns::PTOP_DEVICE_INFO + 4 * i), GP100_PCIE_PRESENT);
@@ -715,6 +724,9 @@ pub(crate) fn stop(pci: *mut c_void) {
         return;
     };
     e.on.store(false, Ordering::Release);
+    // Invalidate any deferred snapshot taken around the stop/release, before the slot can be
+    // claimed and started again.
+    e.generation.fetch_add(1, Ordering::AcqRel);
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     let closed = if irq.is_null() {
         0
@@ -810,17 +822,67 @@ pub(crate) unsafe fn kick_parked() {
 
 /// The deferred retry (`ga10x_events::retry`, under the RM API node's lock): slots the IRQ thread
 /// could not post are posted now.
-/// Snapshots a pending word for deferred posting: the GPU is read before the swap so a
-/// concurrent `stop` that clears `on` and releases the slot cannot pair its stale word with
-/// GPU 0, and the word is returned only while the events are still on after the swap.
+///
+/// Snapshots a pending word for deferred posting. The slot's `generation` is read before the
+/// swap and compared after it: a concurrent [`start`] (fresh slot or restart) or [`stop`] (which
+/// clears `on` and releases the slot) changes it, so the word is dropped instead of being paired
+/// with another lifecycle's GPU id. The GPU is read after the swap only once the generation is
+/// stable, and both the generation and `on` are revalidated after the GPU load.
+fn take_pending_checked(
+    gpu: &AtomicU32,
+    on: &AtomicBool,
+    pending: &AtomicU32,
+    generation: &AtomicU32,
+    between: impl FnOnce(),
+) -> Option<(u32, u32)> {
+    let gen_now = generation.load(Ordering::Acquire);
+    between();
+    let p = pending.swap(0, Ordering::AcqRel);
+    if p == 0 {
+        return None;
+    }
+    if generation.load(Ordering::Acquire) != gen_now || !on.load(Ordering::Acquire) {
+        return None;
+    }
+    let gpu = gpu.load(Ordering::Acquire);
+    if generation.load(Ordering::Acquire) != gen_now || !on.load(Ordering::Acquire) {
+        return None;
+    }
+    Some((gpu, p))
+}
+
+/// Generation-aware snapshot for a GP100 [`Entry`] slot.
+pub(crate) fn take_pending_generation(
+    gpu: &AtomicU32,
+    on: &AtomicBool,
+    pending: &AtomicU32,
+    generation: &AtomicU32,
+) -> Option<(u32, u32)> {
+    take_pending_checked(gpu, on, pending, generation, || {})
+}
+
+/// Compatibility snapshot for callers that pass a bare slot without a generation (the Gv100
+/// table in `ga10x_events`). A reference into the GP100 table is checked against its per-slot
+/// generation; other slots read the GPU after the swap and check `on` again after it.
 pub(crate) fn take_pending(
     gpu: &AtomicU32,
     on: &AtomicBool,
     pending: &AtomicU32,
 ) -> Option<(u32, u32)> {
-    let gpu = gpu.load(Ordering::Acquire);
+    for e in GP100.0.iter() {
+        if core::ptr::eq(&e.gpu, gpu) {
+            return take_pending_generation(gpu, on, pending, &e.generation);
+        }
+    }
     let p = pending.swap(0, Ordering::AcqRel);
-    (p != 0 && on.load(Ordering::Acquire)).then_some((gpu, p))
+    if p == 0 || !on.load(Ordering::Acquire) {
+        return None;
+    }
+    let gpu = gpu.load(Ordering::Acquire);
+    if !on.load(Ordering::Acquire) {
+        return None;
+    }
+    Some((gpu, p))
 }
 
 pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
@@ -828,7 +890,9 @@ pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
         if e.pci().is_null() {
             continue;
         }
-        if let Some((gpu, p)) = take_pending(&e.gpu, &e.on, &e.pending) {
+        if let Some((gpu, p)) =
+            take_pending_generation(&e.gpu, &e.on, &e.pending, &e.generation)
+        {
             post_now(gpu, p);
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
@@ -864,5 +928,45 @@ mod tests {
         let again = claim(pci).expect("slot reclaimed");
         assert_eq!(again.owned_stall_mask(), 0);
         release(again);
+    }
+
+    #[test]
+    fn take_pending_rejects_slot_reused_between_load_and_swap() {
+        let pci = 0x1001usize as *mut c_void;
+        let e = claim(pci).expect("slot claimed");
+        assert_eq!(e.gpu.load(Ordering::Acquire), 0);
+
+        // The deferred snapshot loads the fresh slot's generation; `start` then claims/reuses
+        // the slot, stores the GPU, and the IRQ sets a pending word before the swap.
+        let got = take_pending_checked(&e.gpu, &e.on, &e.pending, &e.generation, || {
+            e.generation.fetch_add(1, Ordering::AcqRel);
+            e.gpu.store(9, Ordering::Release);
+            e.on.store(true, Ordering::Release);
+            e.pending.store(0x5, Ordering::Release);
+        });
+        assert_eq!(
+            got, None,
+            "a reused slot must not pair the new pending word with GPU 0"
+        );
+        assert_eq!(e.pending.load(Ordering::Acquire), 0);
+
+        // With the generation stable, the snapshot returns the slot's own GPU and word.
+        e.pending.store(0x7, Ordering::Release);
+        assert_eq!(
+            take_pending_generation(&e.gpu, &e.on, &e.pending, &e.generation),
+            Some((9, 0x7))
+        );
+
+        // A stop between the generation load and the swap bumps the generation and clears
+        // `on`; its pending word is not returned either.
+        e.pending.store(0x9, Ordering::Release);
+        let got = take_pending_checked(&e.gpu, &e.on, &e.pending, &e.generation, || {
+            e.on.store(false, Ordering::Release);
+            e.generation.fetch_add(1, Ordering::AcqRel);
+            e.gpu.store(0, Ordering::Release);
+        });
+        assert_eq!(got, None);
+        assert_eq!(e.pending.load(Ordering::Acquire), 0);
+        release(e);
     }
 }

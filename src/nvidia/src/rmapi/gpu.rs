@@ -7064,6 +7064,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     /// Releases the cached native root of a removed VA space once its last alias is gone and
     /// no live channel still uses the root.
+    #[inline(always)]
     fn release_native_space_root(
         &self,
         space_id: u64,
@@ -7078,7 +7079,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return;
         }
         if let Some(dir) = directory {
-            if dir.sysmem || self.channels.root_in_use(gpu, dir.address, false) {
+            if dir.sysmem {
+                return;
+            }
+        }
+        let root = directory
+            .map(|dir| dir.address)
+            .or_else(|| engine.native_space_pdb_cached(gpu, space_id));
+        if let Some(root) = root {
+            if self.channels.root_in_use(gpu, root, false) {
+                return;
+            }
+            if self.dma_maps.iter().flatten().any(|rec| {
+                rec.pending_cleanup && dma_record_matches_space(rec, gpu, root, space_id)
+            }) {
                 return;
             }
         }
@@ -7259,6 +7273,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         size: u64,
         mapped_size: u64,
         shared_gpu: Option<(u32, u64)>,
+        limit: u64,
     ) -> Option<(u64, usize)> {
         #[cfg(test)]
         {
@@ -7312,6 +7327,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 memory,
                 size,
                 mapped_size,
+                limit,
                 gpu,
                 target_explicit_new,
                 space_pdb,
@@ -7351,6 +7367,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             hw_space,
             size,
             mapped_size,
+            limit,
         )
     }
 
@@ -7371,6 +7388,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         hw_space: Option<(u32, u64, u64)>,
         size: u64,
         mapped_size: u64,
+        limit: u64,
     ) -> Option<(u64, usize)> {
         let Self {
             memory: mem_table,
@@ -7400,6 +7418,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             size,
             mapped_size,
             shared_gpu,
+            limit,
             hw_space,
             |c, h, obj_gpu, s| {
                 if c == 0 {
@@ -8958,6 +8977,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// / `NVOS46` (`DMA_OFFSET_FIXED_FALSE` with `in_va == 0`) and compute `SMSKED_MESSAGE`
     /// mappings, avoiding all existing `dma_maps`, `Backing::Virtual`, and matching
     /// `Backing::QuarantinedVirtual` allocations.
+    #[allow(clippy::too_many_arguments)]
     pub fn alloc_space_dma_va(
         &self,
         gpu: u32,
@@ -8965,12 +8985,25 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         space_id: u64,
         size: u64,
         align: u64,
-    ) -> u64 {
+        limit: u64,
+    ) -> Option<u64> {
+        const FALLBACK_VA_BASE: u64 = 0x40_0000_0000;
         let align = align.max(0x1_0000);
-        let len = size.max(0x1000).div_ceil(0x1000) * 0x1000;
-        let mut cand = 0x40_0000_0000u64;
+        let len = size.max(0x1000).div_ceil(0x1000).checked_mul(0x1000)?;
+        let first = if limit >= FALLBACK_VA_BASE {
+            FALLBACK_VA_BASE
+        } else {
+            crate::rmapi::vaspace::VA_START_MIN
+        };
+        if limit < first {
+            return None;
+        }
+        let mut cand = first;
         loop {
-            let cand_end = cand.saturating_add(len - 1);
+            let cand_end = cand.checked_add(len - 1)?;
+            if cand_end > limit {
+                return None;
+            }
             let mut next_cand: Option<u64> = None;
             for rec in self.dma_maps.iter().flatten() {
                 if dma_record_matches_space(rec, gpu, space_pdb, space_id) && rec.size != 0 {
@@ -9014,8 +9047,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
             }
             match next_cand {
-                Some(b) => cand = b,
-                None => return cand,
+                Some(b) => {
+                    if b <= cand {
+                        return None;
+                    }
+                    cand = b;
+                }
+                None => return Some(cand),
             }
         }
     }
@@ -11624,6 +11662,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 backing,
             );
         }
+        // The last pending cleanup for a removed space's native root has retired; retry
+        // releasing the cached root now that neither channels nor deferred unmaps hold it.
+        self.classes
+            .release_native_space_root(rec.space_id, None, rec.gpu, &mut *self.engine);
     }
 
     #[inline(never)]
@@ -14846,7 +14888,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // GP100 (Tesla P100) has no fan cooler: stock 580.196.07 reports Fan Speed N/A
             // (GET_STATUS -> NOT_SUPPORTED, GET_INFO -> zero-filled OK). Do not report 0 %.
             ctrl_ext4::CMD_THERM_852E => {
-                let gp100 = gpu.is_gp100();
+                let gp100 = is_gp100_recorded_board(gpu);
                 crate::rmapi::nvml_ctrl::fan_cooler_get_info_with_pmu(
                     if gp100 { None } else { gpu.live_fan_pwm_fxp16 },
                     if gp100 {
@@ -14860,7 +14902,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // 0x2080852f `_nv057639rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS (776 B R580 / 844 B R620).
             ctrl_ext2::CMD_THERM_852F => {
-                let gp100 = gpu.is_gp100();
+                let gp100 = is_gp100_recorded_board(gpu);
                 crate::rmapi::nvml_ctrl::fan_cooler_get_status_with_pmu(
                     if gp100 { None } else { gpu.live_fan_pwm_fxp16 },
                     if gp100 {
@@ -16157,7 +16199,17 @@ mod waiter_tests {
             .unwrap();
         let (va_shared, slot_shared) = classes
             .alloc_dma_va(
-                2, 0, 0x70, 0x90, gpu_id, 0, sid2, 0x20_0000, 0x20_0000, None,
+                2,
+                0,
+                0x70,
+                0x90,
+                gpu_id,
+                0,
+                sid2,
+                0x20_0000,
+                0x20_0000,
+                None,
+                crate::mmu::v2_map::VA_LIMIT,
             )
             .expect("va while both pdb=0");
         assert!(va_shared > ext_a.last);
@@ -16186,6 +16238,7 @@ mod waiter_tests {
                 0x20_0000,
                 0x20_0000,
                 None,
+                crate::mmu::v2_map::VA_LIMIT,
             )
             .expect("isolated va after late PDB bind");
         assert_eq!(va_iso, ext_a.base);
@@ -16206,6 +16259,7 @@ mod waiter_tests {
                 0x20_0000,
                 0x20_0000,
                 None,
+                crate::mmu::v2_map::VA_LIMIT,
             )
             .expect("shared va for client 3");
         assert!(va_c3 > ext_a.last);
@@ -16352,6 +16406,7 @@ mod waiter_tests {
                 0x20_0000,
                 0x20_0000,
                 None,
+                crate::mmu::v2_map::VA_LIMIT,
             )
             .expect("split_vas dma va");
         assert!(

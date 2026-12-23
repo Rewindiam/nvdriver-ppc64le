@@ -14129,8 +14129,15 @@ static int nv_rs_p2p_iommu_map_one(u32 mode, u32 owner_gpu, u32 accessor_gpu,
 #ifdef IOMMU_MMIO
         prot |= IOMMU_MMIO;
 #endif
+#ifdef NV_RS_IOMMU_MAP_HAS_GFP
         ret = iommu_map(domain, (unsigned long)phys, (phys_addr_t)phys,
                         (size_t)size, prot, GFP_KERNEL);
+#else
+        /* Before 6.3 (and backports without the gfp argument) iommu_map allocates
+         * with GFP_KERNEL internally. */
+        ret = iommu_map(domain, (unsigned long)phys, (phys_addr_t)phys,
+                        (size_t)size, prot);
+#endif
         if (ret) {
             mutex_unlock(&nv_rs_p2p_iommu_lock);
             if (!quiet)
@@ -14888,6 +14895,11 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         minor = -1;
     }
     mutex_unlock(&nv_rs_rmapi_lock);
+    /* The early forget ran while this GPU was still in the live snapshot, marking the
+     * remaining GPUs unready; now that the slot is not live, refresh readiness again so
+     * pairs among them (whose mutual mappings are intact) become ready. */
+    if (minor >= 0)
+        nv_rs_p2p_iommu_refresh(false);
     if (dropped_wb_ho)
         nv_rs_wb_ho_note_gpu_change(dropped_gsp_gpu, -1);
     if (minor >= 0) {

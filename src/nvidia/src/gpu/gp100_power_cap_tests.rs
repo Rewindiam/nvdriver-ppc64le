@@ -194,6 +194,33 @@ fn a_refused_move_still_steps_one_below_the_effective_ceiling() {
 }
 
 #[test]
+fn a_refused_move_to_the_floor_warns_once() {
+    let mut governor = Governor::NEW;
+    // Step the ceiling onto the floor from FLOOR + 1.
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, input(200_000, FLOOR + 1)),
+        [Decision::Down {
+            from: FLOOR + 1,
+            to: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+    // The card refuses the move and stays at FLOOR + 1 while the effective ceiling is the
+    // floor: one wait window, then one floor warning, then nothing more while it stays there.
+    let decisions = run(&mut governor, 2 * WINDOW as u32, input(200_000, FLOOR + 1));
+    assert_eq!(
+        decisions,
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    assert!(run(&mut governor, 60, input(200_000, FLOOR + 1)).is_empty());
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+}
+
+#[test]
 fn the_floor_warning_resets_after_leaving_the_floor() {
     let mut governor = Governor::NEW;
     let at_floor = Input {

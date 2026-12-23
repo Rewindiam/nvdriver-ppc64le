@@ -180,6 +180,9 @@ static DEFINE_MUTEX(nv_rs_pm_devices_lock);
 static DEFINE_MUTEX(nv_rs_system_power_state_lock);
 static u32 nv_rs_system_power_state = NV_RS_POWER_STATE_RUNNING;
 static u32 nv_rs_system_pm_active_depth = NV_RS_SYSTEM_PM_DEPTH_DEFAULT;
+/* A failed suspend rollback or partial resume left devices in a mixed state;
+ * public resume must retry recovery before RUNNING/suspended is trusted again. */
+static bool nv_rs_system_pm_recovery_pending;
 /* Entry-gate closer for a procfs suspend; held until the procfs resume. */
 static const char nv_rs_procfs_suspend_closer;
 
@@ -1077,7 +1080,12 @@ static int nv_rs_system_pm_resume_depth(u32 depth)
             continue;
         }
         if (depth == NV_RS_SYSTEM_PM_DEPTH_DEFAULT) {
-            error = nv_rs_pm_do_resume(dev);
+            void *gpu = nv_rs_gpu_owner_state(owner);
+
+            /* A runtime-suspended GPU was skipped at suspend: leave its RTD3 state
+             * unchanged instead of treating procfs resume as a system resume. */
+            if (!nv_rs_gpu_pm_is_runtime_suspended(gpu))
+                error = nv_rs_pm_do_resume(dev);
         } else if (depth == NV_RS_SYSTEM_PM_DEPTH_MODESET) {
             nv_rs_modeset_notify_resume(gpu_id);
         } else {
@@ -1094,11 +1102,15 @@ static int nv_rs_system_pm_resume_depth(u32 depth)
     return first_err;
 }
 
-static int nv_rs_system_pm_suspend_depth(u32 action, u32 depth)
+static int nv_rs_system_pm_suspend_depth(u32 action, u32 depth,
+                                         bool *out_rollback_failed)
 {
     struct pci_dev *devs[NV_RS_MAX_PM_DEVICES];
     int n, i, error = 0;
+    int rollback_error;
 
+    if (out_rollback_failed)
+        *out_rollback_failed = false;
     n = nv_rs_pm_snapshot_devices(devs, ARRAY_SIZE(devs));
     for (i = 0; i < n; i++) {
         struct device *dev = &devs[i]->dev;
@@ -1112,7 +1124,12 @@ static int nv_rs_system_pm_suspend_depth(u32 action, u32 depth)
             continue;
         }
         if (depth == NV_RS_SYSTEM_PM_DEPTH_DEFAULT) {
-            error = nv_rs_pm_do_suspend(dev, action);
+            void *gpu = nv_rs_gpu_owner_state(owner);
+
+            /* A runtime-suspended GPU already is in D3/RTD3: leave its runtime-suspended
+             * state alone instead of reading BAR0 in suspend classification. */
+            if (!nv_rs_gpu_pm_is_runtime_suspended(gpu))
+                error = nv_rs_pm_do_suspend(dev, action);
         } else if (depth == NV_RS_SYSTEM_PM_DEPTH_MODESET) {
             nv_rs_modeset_notify_suspend(gpu_id);
         } else {
@@ -1126,13 +1143,21 @@ static int nv_rs_system_pm_suspend_depth(u32 action, u32 depth)
         }
     }
     nv_rs_pm_snapshot_put(devs, n);
-    if (error)
-        (void)nv_rs_system_pm_resume_depth(depth);
+    if (error) {
+        rollback_error = nv_rs_system_pm_resume_depth(depth);
+        if (rollback_error) {
+            pr_warn("nvidia_rs: system PM suspend rollback failed (%d); recovery pending\n",
+                    rollback_error);
+            if (out_rollback_failed)
+                *out_rollback_failed = true;
+        }
+    }
     return error;
 }
 
 int nv_rs_system_pm_suspend(u32 action, u32 depth)
 {
+    bool rollback_failed = false;
     u32 state;
     int status;
 
@@ -1146,6 +1171,12 @@ int nv_rs_system_pm_suspend(u32 action, u32 depth)
         return -EINVAL;
 
     mutex_lock(&nv_rs_system_power_state_lock);
+    if (nv_rs_system_pm_recovery_pending) {
+        /* The previous suspend rollback or resume did not bring every GPU back;
+         * a new suspend must not look like a completed suspended state. */
+        status = -EBUSY;
+        goto done;
+    }
     if (nv_rs_system_power_state == state) {
         status = 0;
         goto done;
@@ -1164,11 +1195,14 @@ int nv_rs_system_pm_suspend(u32 action, u32 depth)
         goto done;
     }
     nv_rs_system_pm_active_depth = depth;
-    status = nv_rs_system_pm_suspend_depth(action, depth);
-    if (status == 0)
+    status = nv_rs_system_pm_suspend_depth(action, depth, &rollback_failed);
+    if (status == 0) {
         nv_rs_system_power_state = state;
-    else
+    } else {
+        if (rollback_failed)
+            nv_rs_system_pm_recovery_pending = true;
         nv_rs_gate_open(&nv_rs_procfs_suspend_closer);
+    }
 done:
     mutex_unlock(&nv_rs_system_power_state_lock);
     return status;
@@ -1179,16 +1213,21 @@ int nv_rs_system_pm_resume(void)
     int status;
 
     mutex_lock(&nv_rs_system_power_state_lock);
-    if (nv_rs_system_power_state == NV_RS_POWER_STATE_RUNNING) {
+    if (nv_rs_system_power_state == NV_RS_POWER_STATE_RUNNING &&
+        !nv_rs_system_pm_recovery_pending) {
         status = 0;
         goto done;
     }
     status = nv_rs_system_pm_resume_depth(nv_rs_system_pm_active_depth);
     /* Release waiters whatever the resume returned so calls fail on the device as it is
-     * instead of sleeping forever; a failed resume leaves the state suspended for retry. */
+     * instead of sleeping forever; a failed resume leaves recovery pending for retry. */
     nv_rs_gate_open(&nv_rs_procfs_suspend_closer);
-    if (status == 0)
+    if (status == 0) {
         nv_rs_system_power_state = NV_RS_POWER_STATE_RUNNING;
+        nv_rs_system_pm_recovery_pending = false;
+    } else {
+        nv_rs_system_pm_recovery_pending = true;
+    }
 done:
     mutex_unlock(&nv_rs_system_power_state_lock);
     return status;
@@ -1684,7 +1723,8 @@ static struct pci_driver nv_rs_driver = {
     .shutdown = nv_rs_shutdown,
     .err_handler = &nv_rs_err_handlers,
     .dev_groups = nv_rs_dev_groups,
-    .groups = nv_rs_driver_groups,#ifdef CONFIG_PM
+    .groups = nv_rs_driver_groups,
+#ifdef CONFIG_PM
     .driver.pm = &nv_rs_pm_ops,
 #endif
 };

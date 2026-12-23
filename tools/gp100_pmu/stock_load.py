@@ -13,6 +13,11 @@ import math
 import sys
 import time
 
+
+def _check(condition, message=None):
+    if not condition:
+        raise AssertionError(message if message is not None else "check failed")
+
 U64_MAX = (1 << 64) - 1
 
 PTX = r"""
@@ -65,9 +70,9 @@ def seconds_to_ns(seconds):
 
 
 def selftest():
-    assert seconds_to_ns(0) == 0
-    assert seconds_to_ns(5) == 5_000_000_000
-    assert seconds_to_ns(1e9) == 10**18 <= U64_MAX
+    _check(seconds_to_ns(0) == 0)
+    _check(seconds_to_ns(5) == 5_000_000_000)
+    _check(seconds_to_ns(1e9) == 10**18 <= U64_MAX)
     for bad in (-1, -0.5, float("nan"), float("inf"), float("-inf"), 1e12, 2e10):
         try:
             seconds_to_ns(bad)

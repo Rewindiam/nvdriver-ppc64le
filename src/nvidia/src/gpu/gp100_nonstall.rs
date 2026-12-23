@@ -59,12 +59,14 @@ pub const NONSTALL_BIT: u32 = 2;
 /// channel host-class method stalls the PBDMA until the host clears the `NV_PPBDMA_METHOD` slots.
 pub const PFIFO_STALL_BIT: u32 = 1 << 8;
 /// `NV_PFIFO_INTR_0` (`0x2100`), `NV_PFIFO_INTR_EN_0` (`0x2140`) and
-/// `NV_PFIFO_PBDMA_ENABLE` (`0x204`, low byte = PBDMA count). The signed Pascal runtime never
-/// ran the RM FIFO StateLoad that enables these, so PFIFO never asserted its PMC bit.
+/// `NV_PFIFO_CFG0` (`0x2004`, low byte = `NUM_PBDMA`, the same word the FIFO load reads as
+/// `pbdma_count`). Not `0x204`, which is the separate PBDMA enable-mask register. The signed
+/// Pascal runtime never ran the RM FIFO StateLoad that enables these, so PFIFO never
+/// asserted its PMC bit.
 pub const PFIFO_INTR_0: u32 = 0x2100;
 pub const PFIFO_INTR_EN_0: u32 = 0x2140;
 pub const PFIFO_SCHEDULER_REG: u32 = 0x2528;
-pub const PFIFO_PBDMA_ENABLE: u32 = 0x204;
+pub const PFIFO_CFG0: u32 = 0x2004;
 /// `NV_PFIFO_INTR_PBDMA_ID_STATUS__SIZE_1`: PBDMAs of the GP100-class FIFO (14).
 pub const PFIFO_MAX_PBDMAS: u8 = 14;
 /// What the original's FIFO StateLoad writes (`_nv027984rm` -> `fifo::init::initialize_interrupts`):
@@ -205,8 +207,8 @@ pub trait Bar0 {
 ///
 /// Runs the same leaves as the load (`fifo::init::initialize_interrupts`,
 /// `initialize_pbdma_interrupts`) with the `PDB_PROP_GPU_ALTERNATE_TREE_ENABLED` mask policy and
-/// the PBDMA count from `0x204` (clamped to 14). Returns `(0x2140 before, 0x2140 after,
-/// 0x4010c(0) before)` for the start notes.
+/// the PBDMA count from `NV_PFIFO_CFG0` `0x2004` (low byte, clamped to 14). Returns `(0x2140
+/// before, 0x2140 after, 0x4010c(0) before)` for the start notes.
 pub fn enable_pfifo_interrupts(io: &mut impl Bar0) -> (u32, u32, u32) {
     use crate::fifo::init::{self, InterruptMasks};
     use crate::gpu::registers::RegisterIo;
@@ -225,7 +227,7 @@ pub fn enable_pfifo_interrupts(io: &mut impl Bar0) -> (u32, u32, u32) {
 
     let before_en = io.rd(PFIFO_INTR_EN_0);
     let before_pbdma = io.rd(PBDMA_INTR_EN_0);
-    let pbdmas = (io.rd(PFIFO_PBDMA_ENABLE) & 0xff).min(u32::from(PFIFO_MAX_PBDMAS)) as u8;
+    let pbdmas = (io.rd(PFIFO_CFG0) & 0xff).min(u32::from(PFIFO_MAX_PBDMAS)) as u8;
     let mut bar = BarIo(io);
     let masks = InterruptMasks {
         fifo: PFIFO_INTR_ENABLE_MASK,
