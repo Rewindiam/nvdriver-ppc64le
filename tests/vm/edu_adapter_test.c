@@ -774,9 +774,6 @@ int nv_rs_rmapi_set_p2p_iommu_ready(void *node, u32 gpu_id, bool ready)
  (void)node; (void)gpu_id; (void)ready;
  return 0;
 }
-void nv_rs_ga10x_nvpcf_event(void)
-{
-}
 bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci)
 {
  (void)pci;
