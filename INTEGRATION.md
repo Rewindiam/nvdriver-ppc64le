@@ -245,6 +245,53 @@ the upstream P40 scope test runs the recorded P100 with `gp100_plan` held.
   s-egl dev0/dev1, fan N/A, ECC parity, faults=0). Test host left in the B
   state on this KO.
 
+### Upstream 7d7adc15 merge (2026-12-23/24, KO `8e3bf05a`)
+
+The branch merges upstream master through `7d7adc15` (#1932 opt-in RTD3 runtime
+suspend and D3cold, #2028 UVM mmap/VMA hardening, #2432/#2435/#2440 bounded BIT
+PROM slots, #2423/#2433/#2434/#2436/#2438 PMU/fbq/PERF SET, #1788 GV100 cold
+devinit, #1421 modeset detach, #2092/#2411/#2437 Kepler GK10x, #1241 DRM
+scanout, #2316 ga10x passthrough, #2191 GP106 MCLK tables, #2389/#2391
+packaging/preflight, #2430 uvm_push).
+
+- Conflicts resolved: gpu_owner/pci_adapter/pci_driver/dmabuf_p2p/rmapi_node/
+  uvm_node adopt the upstream `rtd3_enable`, `pm_hold` and runtime-suspend
+  model (hold released under the spinlock, kernel open/close take and drop the
+  PCI power reference, `/proc/.../power` reports `Enabled (coarse-grained)`)
+  while keeping the P100 GP107 quarantine, GP100 53s stop wait, token
+  kernel-open API, P2P/IOMMU forget, EDU/platform gates and CAP_SYS_ADMIN
+  checks; `pci_driver.c` `nv_rs_pm_enter_d3hot` leaves D3cold/D3hot to the PCI
+  core on runtime suspend (system suspend uses D3hot); modeset takes the
+  upstream failed-open publishing with the P100 epoch open; `gpu.rs` keeps the
+  `ActiveAcrCycle` lease and P100 runtime refs alongside `worker_parked`;
+  `nvml_ctrl.rs` keeps the tuned-HBM2 MCLK rule and P100 PROM helpers on the
+  upstream BIT slot readers; `ffi.c` de-duplicates the firmware stubs; the UVM
+  harness carries the P100 gate/hold stubs.
+- Final KO: `nvidia_rs.ko` sha256
+  `8e3bf05ac9f4c30c269d874d8f38a218142e69227d6d431a7c404a22c253793d`
+  (21,995,680 B); modeset `717f565b…` (2,818,160 B), drm `07284341…`
+  (1,606,080 B), peermem `3df0db28…` (372,248 B).
+- Gates: `make check` rc=0; `cargo test --workspace` rc=0;
+  `tools/test_kernel_unit.sh` 594/0; `make modules` + `check_kernel_module.py`
+  passed (largest stack 1016 B); EDU guest build rc=0 (maxframe 1016 B).
+- Hardware revalidation on 2× Tesla P100-PCIE-16GB with KO `8e3bf05a`:
+  `iommu=pt` / `p2p_iommu=0` B-state PASS 45/0 (P2P 10.2/10.2 GB/s verify
+  ok=True, acceptance 22/0/0, LLM bench N=5 median 74.1 tok/s); translated
+  IOMMU A-state (`p2p_iommu=1`) PASS 47/0 (10.2/10.2, 22/0/0, bench median
+  76.7; a first A attempt was invalidated by an external
+  `systemctl restart strata-inference` during model load, retry passed);
+  return-B PASS 44/0 (`--no-bench`); PM window PASS 39/0; headless RTD3 pass
+  (rmmod clean on the first attempt with the upstream model; both GPUs
+  `runtime_status=suspended`, PCI D3/D3, `d3cold_allowed=1`, wake
+  `nvidia-smi -L` rc=0, CUDA probe OK, faults=0; D3cold specifically not
+  established); conf/initramfs/full modules restored; final smoke PASS 49/0
+  (LLM bench median 74.9 tok/s, GLES ES3/ES30, Vulkan clear/compute/graphics,
+  s-egl dev0/dev1, fan N/A, ECC parity, faults=0). Test host left in the B
+  state on this KO.
+- Constraints unchanged: RTD3 with `nvidia_rs_drm` loaded (DRM probe holds a
+  runtime-PM reference), real s2idle and `p2p_iommu=2` not validated; S3 absent /
+  S4 blocked by swap on the test host.
+
 ## Base
 
 - `p100/master` `43370c6b` = `origin/master` `7649b91c` merged into `p100/master`
