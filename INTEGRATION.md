@@ -238,7 +238,8 @@ Remaining: longer 12-24 h soak, HBM66/L2 decode timing, D3cold, fan/idle power. 
 Prerequisites on the build host: Linux kernel headers (`/lib/modules/$(uname -r)/build`),
 Rust toolchain from `rust-toolchain.toml` (1.100.0) and the NVIDIA userspace libraries
 (`libcuda.so`, `nvidia-smi`). GP100 firmware (`gp100.fw`) is not redistributed: it must be
-present under `/lib/firmware/nvidia/gp100/` on the target machine.
+installed as `/lib/firmware/nvidia-rs/580.178.04/gp100.fw` on the target machine (the loader
+requests `nvidia-rs/580.178.04/gp100.fw`; see the extraction instructions in `docs/INSTALL.md`).
 
 ```sh
 git clone --depth 1 --branch p100/integration-20261222 https://github.com/Rewindiam/nvdriver.git && cd nvdriver && make modules

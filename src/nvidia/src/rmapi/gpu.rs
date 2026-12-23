@@ -8998,7 +8998,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if limit < first {
             return None;
         }
-        let mut cand = first;
+        // The first candidate must honor the requested alignment too; later candidates are
+        // aligned when a collision bumps them.
+        let mut cand = first.div_ceil(align).checked_mul(align)?;
         loop {
             let cand_end = cand.checked_add(len - 1)?;
             if cand_end > limit {
@@ -13984,14 +13986,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // from the board's own VBIOS (`nvml_ctrl::Gp100MaxClocks`).
             CMD_PERF_PSTATES_GET_INFO if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::perf_pstates_info_gp100_vbios(
-                    gpu.live_mclk_khz,
+                    gpu.reported_mclk_khz().unwrap_or(0),
                     gpu.gp100_max_clocks,
                     params,
                 )
             }
             CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::perf_pstates_status_gp100_vbios(
-                    gpu.live_mclk_khz,
+                    gpu.reported_mclk_khz().unwrap_or(0),
                     gpu.gp100_max_clocks,
                     params,
                 )

@@ -6418,12 +6418,17 @@ void nv_rs_rmapi_os_retain_unevicted_pages(u64 token)
     bool destroy;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     destroy = nv_rs_alloc_reg_mark_freed_and_put(token, &ptr, &charge);
-    if (ptr)
-        ((struct nv_rs_rmapi_alloc *)ptr)->l2_evict_failed = true;
+    if (ptr) {
+        struct nv_rs_rmapi_alloc *alloc = ptr;
+        alloc->l2_evict_failed = true;
+        /* Unmap under the allocation lock while another holder (an in-flight DMA unmap)
+         * keeps the record alive; only the final destroy runs outside the lock. */
+        if (!destroy)
+            nv_rs_rmapi_alloc_unmap(alloc);
+    }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!ptr)
         return;
-    nv_rs_rmapi_alloc_unmap(ptr);
     if (destroy)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
@@ -14467,6 +14472,32 @@ static void nv_rs_p2p_iommu_refresh(bool do_map)
     kfree(snap);
 }
 
+/* Clears `p2p_iommu_ready` for `gpu_id` and every other live GPU under the RM lock before
+ * its peer mappings are removed, so a concurrent `pcie_p2p_allowed_pair` cannot accept a
+ * pair whose mappings no longer exist. The refresh after removal restores surviving pairs. */
+static void nv_rs_p2p_iommu_clear_ready(u32 gpu_id)
+{
+    u32 ids[NV_RS_RMAPI_MAX_GPUS];
+    unsigned long flags;
+    int n = 0, i;
+
+    if (!nv_rs_rmapi_state)
+        return;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+        if (node->live && node->gpu_id && node->gpu_id != gpu_id)
+            ids[n++] = node->gpu_id;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (gpu_id && n < NV_RS_RMAPI_MAX_GPUS)
+        ids[n++] = gpu_id;
+    nv_rs_rmapi_lock_acquire();
+    for (i = 0; i < n; i++)
+        (void)nv_rs_rmapi_set_p2p_iommu_ready(nv_rs_rmapi_state, ids[i], false);
+    mutex_unlock(&nv_rs_rmapi_lock);
+}
+
 /* Drops every mapping that involves `gpu_id` and updates the readiness of the remaining GPUs. */
 static void nv_rs_p2p_iommu_forget_gpu(u32 gpu_id)
 {
@@ -14475,6 +14506,7 @@ static void nv_rs_p2p_iommu_forget_gpu(u32 gpu_id)
 
     if (!nv_rs_rmapi_state || p2p_iommu == 0 || p2p_iommu > 2 || !gpu_id)
         return;
+    nv_rs_p2p_iommu_clear_ready(gpu_id);
     for (;;) {
         dev = NULL;
         mutex_lock(&nv_rs_p2p_iommu_lock);

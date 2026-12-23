@@ -2792,7 +2792,7 @@ int nv_rs_firmware_probe(struct nv_rs_pci *pci, const char *name)
     if (!pci || !name)
         return -EINVAL;
     might_sleep();
-    error = firmware_request_nowarn(&firmware, name, nv_rs_pci_device(pci));
+    error = request_firmware_direct(&firmware, name, nv_rs_pci_device(pci));
     if (!error)
         release_firmware(firmware);
     return error;
@@ -2808,7 +2808,7 @@ int nv_rs_firmware_request_nowarn(struct nv_rs_pci *pci, const char *name, const
     if (!pci || !name || !data || !size || !handle)
         return -EINVAL;
     might_sleep();
-    error = firmware_request_nowarn(&firmware, name, nv_rs_pci_device(pci));
+    error = request_firmware_direct(&firmware, name, nv_rs_pci_device(pci));
     if (error)
         return error;
     *data = firmware->data;

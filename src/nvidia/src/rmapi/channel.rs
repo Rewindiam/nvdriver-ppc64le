@@ -6498,11 +6498,12 @@ impl<A: RmAlloc> Table<A> {
             })
     }
 
-    /// Keep an evicted GP107 channel out of preemption and sibling restore.
+    /// Keep an evicted GP107 channel out of preemption and sibling restore. `enable_staged`
+    /// is preserved for the same reason as `mark_stopped`: a pending group schedule retry
+    /// must not enable a channel UVM has stopped.
     pub fn mark_gp107_context_stopped(&mut self, client: u32, handle: u32) {
         if let Some(channel) = self.channel_mut(client, handle) {
             channel.enabled = false;
-            channel.enable_staged = false;
         }
     }
 
@@ -7520,7 +7521,13 @@ mod unit_tests {
             Some(ComputePreemptMode::Cta)
         );
 
+        let staged_before = table.channel(client, channel).unwrap().enable_staged;
         table.mark_gp107_context_stopped(client, channel);
+        assert_eq!(
+            table.channel(client, channel).unwrap().enable_staged,
+            staged_before,
+            "stopping must not clear the staged enable that blocks a schedule retry"
+        );
         engine.preemption_ops.clear();
         assert_eq!(
             table.set_gp107_compute_preemption(&mut engine, 0, client, &params),

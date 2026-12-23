@@ -2122,7 +2122,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 );
                 Ok(pdb)
             }
-            Ok(None) => Err(status::NO_MEMORY),
+            // `Ok(None)`: the engine has no per-space native root; keep the shared root.
+            Ok(None) => Ok(space_pdb),
             Err(st) => Err(st),
         }
     }

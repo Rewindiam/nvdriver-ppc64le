@@ -3305,9 +3305,20 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_fail(storage: *mut KernelGpu) {
 /// Discounts the single internal `GpuLease` held by the parked `nvidia_rs_rtN`
 /// worker kthread, which `nv_rs_pm_suspend_alive()` retires immediately on suspend.
 #[inline]
-const fn effective_runtime_suspend_refs(refs: u32, runtime_was_active: bool) -> u32 {
+const fn effective_runtime_suspend_refs(
+    refs: u32,
+    runtime_was_active: bool,
+    active_acr_lease: bool,
+) -> u32 {
+    let mut internal = 0u32;
     if runtime_was_active {
-        let reduced = refs.saturating_sub(1);
+        internal += 1;
+    }
+    if active_acr_lease {
+        internal += 1;
+    }
+    if internal != 0 {
+        let reduced = refs.saturating_sub(internal);
         if reduced == 0 { 1 } else { reduced }
     } else {
         refs
@@ -3333,7 +3344,12 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
             return -19;
         }
         let refs = state & REFERENCES;
-        let effective_refs = effective_runtime_suspend_refs(refs, runtime_was_active);
+        #[cfg(not(nv_rs_edu_guest))]
+        let active_acr_lease = crate::gp107_firmware::firmware_reserved((*storage).pci.as_ptr());
+        #[cfg(nv_rs_edu_guest)]
+        let active_acr_lease = false;
+        let effective_refs =
+            effective_runtime_suspend_refs(refs, runtime_was_active, active_acr_lease);
         let pm = &*ptr::addr_of!((*storage).pm);
         let _ = pm.evaluate_rtd3_policy(0, effective_refs);
         match pm.runtime_suspend(effective_refs, runtime_was_active) {
@@ -4519,18 +4535,30 @@ mod pm_tests {
         let pm = PmState::new();
         // Without a parked runtime worker, refs == 2 means an external lease -> -EAGAIN (-11).
         assert_eq!(
-            pm.runtime_suspend(effective_runtime_suspend_refs(2, false), false),
+            pm.runtime_suspend(effective_runtime_suspend_refs(2, false, false), false),
             Err(-11)
         );
         // Owner (1) + parked worker (1) + live external lease (1) = refs 3 -> -EAGAIN (-11).
         assert_eq!(
-            pm.runtime_suspend(effective_runtime_suspend_refs(3, true), true),
+            pm.runtime_suspend(effective_runtime_suspend_refs(3, true, false), true),
             Err(-11)
         );
         // Owner (1) + parked runtime worker internal GpuLease (1) = refs 2 -> Perform.
         assert_eq!(
-            pm.runtime_suspend(effective_runtime_suspend_refs(2, true), true),
+            pm.runtime_suspend(effective_runtime_suspend_refs(2, true, false), true),
             Ok(RuntimeSuspendDecision::Perform)
+        );
+        // Owner (1) + worker lease (1) + ActiveAcrCycle lease clone (1) = refs 3 -> Perform.
+        let acr = PmState::new();
+        assert_eq!(
+            acr.runtime_suspend(effective_runtime_suspend_refs(3, true, true), true),
+            Ok(RuntimeSuspendDecision::Perform)
+        );
+        // The same + one external lease (refs 4) -> -EAGAIN.
+        let busy = PmState::new();
+        assert_eq!(
+            busy.runtime_suspend(effective_runtime_suspend_refs(4, true, true), true),
+            Err(-11)
         );
         assert_eq!(
             pm.runtime_resume(),

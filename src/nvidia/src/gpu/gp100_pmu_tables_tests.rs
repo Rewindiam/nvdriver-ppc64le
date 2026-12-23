@@ -69,15 +69,20 @@ fn p100_oracle_report() {
         let vb = Vbios::new(&rom, bit, 0xf400, 0x2d500 - 0xf400).expect("BIT 'P' found");
         std::println!("== {}", card.display());
         let mut total = 0;
+        let dump = std::env::var("NV_RS_P100_DUMP").ok();
         for (i, g) in GROUPS.iter().enumerate() {
             let mut buf = vec![0u8; g.region as usize];
             let ok = emit(&vb, i, &mut |at, byte| buf[at as usize] = byte).is_some();
-            if ok {
-                if let Ok(out) = std::env::var("NV_RS_P100_DUMP") {
-                    let name = card.file_name().unwrap().to_string_lossy().into_owned();
+            if let Some(out) = &dump {
+                let name = card.file_name().unwrap().to_string_lossy().into_owned();
+                let path = std::format!("{out}/{name}/{:06x}.bin", g.surface);
+                if ok {
                     std::fs::create_dir_all(std::format!("{out}/{name}")).unwrap();
-                    std::fs::write(std::format!("{out}/{name}/{:06x}.bin", g.surface), &buf)
-                        .unwrap();
+                    std::fs::write(&path, &buf).unwrap();
+                } else {
+                    // A stale dump from an earlier run would still be picked as
+                    // `emitted-fallback` by build_replay.py when the capture is empty.
+                    let _ = std::fs::remove_file(&path);
                 }
             }
             let s = &surf[g.surface as usize..g.surface as usize + buf.len()];

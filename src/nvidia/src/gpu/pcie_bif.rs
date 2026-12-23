@@ -466,7 +466,15 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         return Ok(None);
     }
     let bif = PcieBifState::new(target);
-    let before = bif.read_link_status(io)?.speed;
+    let lcs0 = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+    let before = if (lcs0 & LINK_STATUS_TRAINING_BIT) != 0 {
+        // Never accept a mid-training speed as the baseline: wait for the earlier
+        // retrain to settle, then read the settled pre-change speed.
+        PcieBifState::wait_for_link_training_clear(io, &mut delay_us)?;
+        bif.read_link_status(io)?.speed
+    } else {
+        PcieSpeed::from_raw(((lcs0 >> 16) & 0xf) as u8).unwrap_or(PcieSpeed::Gen1)
+    };
 
     let (mut s_2241c, mut s_8841c, mut s_lcs2, mut s_cya0, mut s_cya1) =
         (None, None, None, None, None);
@@ -1608,6 +1616,13 @@ mod tests {
         assert_eq!((p4.cfg0 >> 18) & 0x3, 0); // Pascal Gen3 rate encoding = 0x00000
         assert_eq!((p4.cfg0 >> 20) & 0x7, 0); // x16 width = 0
         assert_eq!(p4.r8b8c0, 0x10);
+        // 2b. A link still training must time out instead of accepting a transient Gen3 baseline.
+        let mut training = LegacyBifMock::pascal_p4_gen1();
+        training.lcs = LINK_STATUS_TRAINING_BIT | (3 << 16);
+        assert_eq!(
+            apply_legacy_bif_link_speed_with_upstream(4, || 4, |_| 0, &mut training, |_| {}),
+            Err(NvStatus(0x65))
+        );
         assert_eq!(p4.lcs & LINK_CTRL_ASPM_MASK, 0x3);
         assert!(p4.saw_dl_mgr_safe_mode);
 

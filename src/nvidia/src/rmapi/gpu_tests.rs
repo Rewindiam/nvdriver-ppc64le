@@ -13410,11 +13410,16 @@ fn gp100_ecc_objects_answer_configuration_and_zero_count_blocks() {
     let mut cfg = std::vec![0u8; 4];
     assert_eq!(p100.control_on(fb, 0xc0e1_0108, &mut cfg), 0);
     assert_eq!(word(&cfg, 0), 3);
+    // Without a valid InfoROM ECC v4.1 object the aggregate block is NOT_SUPPORTED.
+    let mut no_ecc = std::vec![0xa5u8; 2112];
+    assert_eq!(
+        p100.control_on(fb, 0xc0e1_0105, &mut no_ecc),
+        status::NOT_SUPPORTED.0
+    );
     for (handle, cmd, size, header) in [
         (gr, 0xc0e0_0101u32, 1936usize, [5u32, 6, 2]),
         (gr, 0xc0e0_0102, 1936, [0, 0, 0]),
         (fb, 0xc0e1_0101, 1040, [2, 2, 16]),
-        (fb, 0xc0e1_0105, 2112, [0, 0, 0]),
     ] {
         let mut block = std::vec![0xa5u8; size];
         assert_eq!(
@@ -13491,13 +13496,15 @@ fn gp100_fb_aggregate_counts_come_from_inforom_ecc_v41() {
         assert!(block[p * 0x60..(p + 1) * 0x60].iter().all(|&b| b == 0));
     }
     // An ECC v4.1 object the parser rejected (erased-flash sentinel) leaves the validity flag
-    // clear; the block must stay all zero even if stale entries remain in the struct.
+    // clear; the block reports NOT_SUPPORTED even if stale entries remain in the struct.
     let mut rejected = Gp100InfoRom::EMPTY;
     rejected.ecc_v41[10] = [0xffff_ffff, 0xff, 0xffff_ffff, 0xff, 0, 0, 33, 102];
     p100.facts().gp100_inforom = Some(Box::leak(Box::new(rejected)));
-    let mut zero = std::vec![0xa5u8; 2112];
-    assert_eq!(p100.control_on(fb, 0xc0e1_0105, &mut zero), 0);
-    assert!(zero.iter().all(|&b| b == 0));
+    let mut rejected_block = std::vec![0xa5u8; 2112];
+    assert_eq!(
+        p100.control_on(fb, 0xc0e1_0105, &mut rejected_block),
+        status::NOT_SUPPORTED.0
+    );
 }
 
 /// `0x20803002` on a Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers with no

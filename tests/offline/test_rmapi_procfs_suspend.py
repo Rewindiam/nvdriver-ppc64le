@@ -318,6 +318,11 @@ static bool nv_rs_gpu_pm_is_runtime_suspended(const void *gpu)
     const struct nv_rs_gpu_owner *owner = gpu;
     return owner->runtime_suspended;
 }
+static int nv_rs_pci_dev_power_get_if_active(struct pci_dev *p)
+{
+    return pci_get_drvdata(p)->runtime_suspended ? 0 : 1;
+}
+static void nv_rs_pci_dev_power_put_autosuspend(struct pci_dev *p) { (void)p; }
 static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
 {
     event("susp", dev->id, (int)action);

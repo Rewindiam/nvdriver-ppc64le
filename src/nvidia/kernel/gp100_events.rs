@@ -841,11 +841,26 @@ fn take_pending_checked(
     if p == 0 {
         return None;
     }
-    if generation.load(Ordering::Acquire) != gen_now || !on.load(Ordering::Acquire) {
+    let restore_new_activation = |p: u32| {
+        // A new activation took the slot while this snapshot held its word: give the
+        // word back so its own post path delivers it. A stopped slot is left cleared.
+        if on.load(Ordering::Acquire) {
+            pending.fetch_or(p, Ordering::AcqRel);
+        }
+    };
+    if generation.load(Ordering::Acquire) != gen_now {
+        restore_new_activation(p);
+        return None;
+    }
+    if !on.load(Ordering::Acquire) {
         return None;
     }
     let gpu = gpu.load(Ordering::Acquire);
-    if generation.load(Ordering::Acquire) != gen_now || !on.load(Ordering::Acquire) {
+    if generation.load(Ordering::Acquire) != gen_now {
+        restore_new_activation(p);
+        return None;
+    }
+    if !on.load(Ordering::Acquire) {
         return None;
     }
     Some((gpu, p))
@@ -948,7 +963,11 @@ mod tests {
             got, None,
             "a reused slot must not pair the new pending word with GPU 0"
         );
-        assert_eq!(e.pending.load(Ordering::Acquire), 0);
+        assert_eq!(
+            e.pending.load(Ordering::Acquire),
+            0x5,
+            "the new activation's pending word must survive the rejected snapshot"
+        );
 
         // With the generation stable, the snapshot returns the slot's own GPU and word.
         e.pending.store(0x7, Ordering::Release);

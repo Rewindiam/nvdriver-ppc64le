@@ -2113,6 +2113,13 @@ pub(crate) fn is_quarantined(pci: *mut c_void) -> bool {
         })
 }
 
+/// Whether an ACR runtime cycle for `pci` currently holds its cloned `GpuLease` (the
+/// reservation lives from before the clone until the cycle is dropped or retained).
+pub(crate) fn firmware_reserved(pci: *mut c_void) -> bool {
+    !pci.is_null()
+        && with_reservations(|slots| slots.iter().any(|slot| slot.pci == pci))
+}
+
 struct FirmwareReservation(usize);
 
 impl FirmwareReservation {

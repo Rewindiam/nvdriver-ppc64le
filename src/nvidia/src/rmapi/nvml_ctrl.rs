@@ -298,9 +298,11 @@ pub const GP100_VIDEO_DOMAIN: u32 = 4;
 /// GP100: the P0 maximum of VBIOS clock domain `domain` in kHz, for the domains that count
 /// twice the clock (0, 1, 2 and 4; see [`read_prom_gp100_gpc_max_khz`] for the table).
 pub fn read_prom_gp100_p0_max_khz(mut rd32: impl FnMut(u64) -> u32, domain: u32) -> Option<u32> {
+    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
     let mut rd_u8 = |off: u32| prom_byte(&mut rd32, off);
     let (data, size) = prom_bit_token(&mut rd_u8, b'P', 2)?;
-    if size < 4 || data == 0 || data > PROM_BYTES.saturating_sub(4) {
+    let data = adjust_prom_ptr(data, image0_end, expansion_delta)?;
+    if size < 4 || data > PROM_BYTES.saturating_sub(4) {
         return None;
     }
     let mut u32_at = |off: u32| -> Option<u32> {
@@ -310,8 +312,8 @@ pub fn read_prom_gp100_p0_max_khz(mut rd32: impl FnMut(u64) -> u32, domain: u32)
         }
         Some(u32::from_le_bytes(b))
     };
-    let table = u32_at(data)?;
-    if table == 0 || table >= 0x10_0000 {
+    let table = adjust_prom_ptr(u32_at(data)?, image0_end, expansion_delta)?;
+    if table >= 0x10_0000 {
         return None;
     }
     let head = u32_at(table)?.to_le_bytes();
@@ -1839,6 +1841,14 @@ pub fn gp100_ecc_object_control(
     }
     if params.len() != size {
         return status::INVALID_PARAM_STRUCT;
+    }
+    if cmd == 0xc0e1_0105
+        && inforom
+            .and_then(|ir| ir.ecc_v41_valid.then_some(&ir.ecc_v41))
+            .is_none()
+    {
+        // No valid InfoROM ECC v4.1 object: report NOT_SUPPORTED rather than zeros.
+        return status::NOT_SUPPORTED;
     }
     zero_slice(params);
     for (index, &word) in header.iter().enumerate() {

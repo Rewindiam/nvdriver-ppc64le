@@ -1124,12 +1124,17 @@ static int nv_rs_system_pm_suspend_depth(u32 action, u32 depth,
             continue;
         }
         if (depth == NV_RS_SYSTEM_PM_DEPTH_DEFAULT) {
-            void *gpu = nv_rs_gpu_owner_state(owner);
+            int active = nv_rs_pci_dev_power_get_if_active(devs[i]);
 
-            /* A runtime-suspended GPU already is in D3/RTD3: leave its runtime-suspended
-             * state alone instead of reading BAR0 in suspend classification. */
-            if (!nv_rs_gpu_pm_is_runtime_suspended(gpu))
+            /* A runtime-suspended GPU already is in D3/RTD3: leave its state alone
+             * instead of reading BAR0 in suspend classification. The runtime-PM
+             * reference taken while the device is active keeps autosuspend from
+             * entering D3hot between this classification and the BAR0 read. */
+            if (active != 0) {
                 error = nv_rs_pm_do_suspend(dev, action);
+                if (active > 0)
+                    nv_rs_pci_dev_power_put_autosuspend(devs[i]);
+            }
         } else if (depth == NV_RS_SYSTEM_PM_DEPTH_MODESET) {
             nv_rs_modeset_notify_suspend(gpu_id);
         } else {
