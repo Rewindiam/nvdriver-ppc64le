@@ -169,6 +169,46 @@ firmware pack path in this file.
   runtime-PM reference), real s2idle and `p2p_iommu=2` not validated; S3 absent /
   S4 blocked by swap on the test host.
 
+### Upstream c3f4b92b and 61535624 merges (2026-12-23, KO `96a5e8a8`)
+
+The branch merges upstream master through `c3f4b92b` (#2359 hwmon fan
+`pwm1`/`fan1_input`, #2400 `uvm_r620` cancelled fault trace, #2401 `gsp_event`
+RC_TRIGGERED Xid fields, #2402 DCB 4.x/4.1 GPIO tables, #2403/#2393
+`driver_profile` review, #2404 Kepler GK10x engine table, #2386 HOST engine
+event wake, #2410 refuse runtime worker start during AER recovery, #2412 BIT
+directory header validation, #2413 VBIOS Fan Cooler Table extent) and then
+`61535624` (#2408 clear PBDMA interrupts only on the PBDMAs the chip has).
+
+- Conflicts resolved: `gpu_owner.c` `nv_rs_gpu_owner_runtime_start` takes the
+  general `aer_recovering` refusal (`-EAGAIN`) before and under
+  `runtime_lock`, keeps the GP107 reclaim and stopping/quarantine guards, and
+  keeps `request_firmware_direct` for the optional GP100 image;
+  `rmapi_engine.rs` `clear_pfifo_pbdma_intrs_inner` bounds the PBDMA walk by
+  the chip fixed count or `NV_PFIFO_CFG0` (`0x2004`, SD-80), keeps the PFIFO
+  servicing claim and PBDMA device-method servicing/GP100 note, and ends the
+  walk on a PRI-fault `INTR_0` without skipping the `0x2100` acknowledgement.
+- Final KO: `nvidia_rs.ko` sha256
+  `96a5e8a8dc4274ec9cba7351253b57edf98041ac1d4c495da64ebce67b6130cc`
+  (21,796,144 B); modeset `39c6d28f…` (2,794,408 B), drm `8196a8b3…` (1,603,776 B),
+  peermem `2d570113…` (372,248 B).
+- Gates: `make check` rc=0; `cargo test --workspace` rc=0;
+  `tools/test_kernel_unit.sh` 555/0; `make modules` + `check_kernel_module.py`
+  rc=0; EDU guest build rc=0 (largest conservative fixed stack 1016 B <= 1024 B).
+- Hardware revalidation on 2× Tesla P100-PCIE-16GB with KO `96a5e8a8`:
+  `iommu=pt` / `p2p_iommu=0` B-state PASS 45/0 (P2P 10.2/10.2 GB/s verify
+  ok=True, acceptance 22/0/0, LLM bench N=5 median 74.7 tok/s); translated
+  IOMMU A-state (`p2p_iommu=1`) PASS 47/0 (10.2/10.2, 22/0/0, bench median
+  76.8); return-B PASS 44/0 (`--no-bench`); PM window PASS 39/0; headless RTD3
+  pass (both GPUs `runtime_status=suspended`, PCI D3/D3, `d3cold_allowed=1`,
+  wake `nvidia-smi -L` rc=0, CUDA probe OK, faults=0; D3cold specifically not
+  established; conf/initramfs/full modules restored); final smoke PASS 49/0
+  (LLM bench median 74.7 tok/s, GLES ES3/ES30, Vulkan clear/compute/graphics,
+  s-egl dev0/dev1, fan N/A, ECC parity, faults=0). Test host left in the B
+  state on this KO.
+- Constraints unchanged: RTD3 with `nvidia_rs_drm` loaded (DRM probe holds a
+  runtime-PM reference), real s2idle and `p2p_iommu=2` not validated; S3 absent /
+  S4 blocked by swap on the test host.
+
 ## Base
 
 - `p100/master` `43370c6b` = `origin/master` `7649b91c` merged into `p100/master`
