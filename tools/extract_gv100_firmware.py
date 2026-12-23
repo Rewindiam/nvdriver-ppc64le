@@ -100,20 +100,6 @@ LEGACY_FAMILY_BUNDLES = {
     "gp104-runtime": (0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0),
 }
 
-# Direct records the stock GP100 WPR builder selects in addition to the tagged bundles (the list
-# of PR #332's P100 diagnostic patch, docs/pascal-validation-2026-12-03). Among them the GP100 PMU
-# LS signature (0x114b108), which the PMU LS bundle 0x1143740 (layout 0x114f6b0, image 0x114f6c8)
-# does not carry; the GP107 equivalents are 0x114f680 / 0x114f698 / 0x114b120.
-LEGACY_FAMILY_DIRECT = {
-    "gp100": (
-        0x1147e20, 0x11492f0, 0x11493f8, 0x11486c0,
-        0x114a478, 0x114a568, 0x1149878,
-        0x1147100, 0x11470d0, 0x11475c8,
-        0x114f6c8, 0x114f6b0, 0x114b108,
-        0x1153898, 0x11538b0, 0x11538f8,
-    ),
-}
-
 # GP107 chip selector 0x21 binds _nv052098rm to the PMU image getter.
 # _nv028614rm assigns the tagged layout and image and the direct LSF signature
 # to the Falcon's +0x498, +0x488 and +0x4b0 slots, respectively.
@@ -168,6 +154,23 @@ GP104_WPR_DESCRIPTORS = (
     0x114f698, 0x114f680, 0x114b120,  # PMU image, layout, signature
     0x1153af0, 0x1153b08, 0x1153b20,  # SEC2
 )
+# Direct descriptors for the GP100 protected-region image. The addresses are GP100_WPR_DIRECT of the
+# P100 diagnostic patch published with PR #382
+# (docs/pascal-validation-2026-12-03/p100-runtime-diagnostic.patch). The roles follow the order of the
+# GP104 list above. The PMU LS bundle 0x1143740 has the PMU image and layout but not its signature.
+# The image writer in src/nvidia/src/gpu/wpr_blob.rs leaves the NVDEC and SEC2 records unread.
+GP100_WPR_DESCRIPTORS = (
+    0x1147e20,  # Graphics netlist
+    0x11492f0, 0x11493f8, 0x11486c0,  # FECS boot loader, metadata, signature
+    0x114a478, 0x114a568, 0x1149878,  # GPCCS
+    0x1147100, 0x11470d0, 0x11475c8,  # NVDEC image, layout, signature
+    0x114f6c8, 0x114f6b0, 0x114b108,  # PMU image, layout, signature
+    0x1153898, 0x11538b0, 0x11538f8,  # SEC2
+)
+FAMILY_DESCRIPTORS = {
+    "gp100": GP100_WPR_DESCRIPTORS,
+    "gp104-runtime": GP104_WPR_DESCRIPTORS,
+}
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -519,11 +522,8 @@ def main(argv=None) -> int:
                 rec = descriptor(desc_addr, bundle, word(entry))
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
-        for offset in LEGACY_FAMILY_DIRECT.get(family_name, ()):
-            if offset not in fam_seen:
-                fam_records.append(descriptor(offset))
-        if family_name == "gp104-runtime":
-            fam_records.extend(descriptor(address) for address in GP104_WPR_DESCRIPTORS)
+        fam_records.extend(descriptor(address) for address in FAMILY_DESCRIPTORS.get(family_name, ())
+                           if address not in fam_seen)
         blob = pack_container(fam_records)
         if arguments.check:
             if not out_path.exists() or out_path.read_bytes() != blob:

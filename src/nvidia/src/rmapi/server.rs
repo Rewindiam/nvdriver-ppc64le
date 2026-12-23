@@ -60,9 +60,9 @@ pub const MAX_WALK_DEPTH: u8 = 16;
 /// Across every compiled-in RM resource table (580 `resources::RESOURCES` and the 615/620/621
 /// profile tables), the non-`any_parent` parent->child hierarchy is acyclic with maximum depth 4
 /// below the client root (`0x37a701 -> 0xe0ac20 -> 0x2b5b80 -> 0x5d8d70 -> 0x8c1ce`), and
-/// `gpu.rs::depends_on` has maximum acyclic chain length 4 (`VASPACE -> ContextShare -> Channel
-/// -> PhysicalChannel -> Engine`). Only the five `any_parent: true` classes (`0x02`
-/// `NV01_CONTEXT_DMA` and `0x05`/`0x78`/`0x79`/`0x7e` `NV01_EVENT*`) could otherwise nest past
+/// `gpu.rs::depends_on` has maximum acyclic chain length 5 (`VASPACE -> virtual Memory ->
+/// ContextDma -> Channel -> PhysicalChannel -> Engine`). Only the five `any_parent: true` classes
+/// (`0x02` `NV01_CONTEXT_DMA` and `0x05`/`0x78`/`0x79`/`0x7e` `NV01_EVENT*`) could otherwise nest past
 /// [`MAX_WALK_DEPTH`]. Enforcing `MAX_RESOURCE_DEPTH = 8` on every resource insertion leaves
 /// 4 extra levels of `any_parent` headroom under the deepest real class and 8 levels of
 /// `depends_on` headroom below [`MAX_WALK_DEPTH`], guaranteeing allocation-free `update_pending`
@@ -417,12 +417,15 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     next_instance_id: u64,
     /// Pending-free list of the request being served (slot numbers).
     order: DynVec<usize, A>,
-    /// Stack of deferred nested-free slots (`destroy_listed`/`free_deferred`), reserved with the
-    /// same room as `order` so processing an earlier deferred group never needs to allocate.
-    spare_order: DynVec<usize, A>,
     /// The early-free selection [`Self::high_priority_free_roots`] hands out (handles), held with the same room as
     /// `order`: it lists a subset of one pending-free list, so it never needs more.
     free_roots: DynVec<u32, A>,
+    /// Nested frees ([`Objects::nested_free`]) that lie outside the pending-free list being destroyed
+    /// (a device-parented channel's RM-allocated group), as `(client, handle)`: freed once that list is
+    /// done. One free can take several channels with it (memory → its context DMAs → the channels
+    /// naming them as notifier), so this is a list; each `destroy_listed` frees only what it added.
+    /// Held with the same room as `order`: every entry names a distinct live resource.
+    deferred_nested: DynVec<(u32, u32), A>,
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Default for Server<C, R, A> {
@@ -482,12 +485,16 @@ pub const fn r610_resized_control(cmd: u32) -> Option<u32> {
 
 /// R595 (595.112.07) resized RM controls that `r620_translate` maps onto the 580.178.04 layout:
 /// sizes from the 595 `nv-kernel.o_binary` export table, equal to `libcuda.so.595.112.07`'s
-/// paramsSize immediates. Other 595 resizes stay refused (no verified translation).
+/// paramsSize immediates; the fan and power policy ones are from a stock `nvidia-smi` capture
+/// (#2264). Other 595 resizes stay refused (no verified translation).
 pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
         0x2080_012f => Some(1_664),
         0x2080_019f => Some(400),
         0x2080_3002 => Some(13_864),
+        0x2080_852e => Some(596),
+        0x2080_a618 => Some(8_632),
+        0x2080_a61a => Some(6_356),
         _ => None,
     }
 }
@@ -920,8 +927,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client_index: 0,
             next_instance_id: 1,
             order: DynVec::new(),
-            spare_order: DynVec::new(),
             free_roots: DynVec::new(),
+            deferred_nested: DynVec::new(),
         }
     }
     pub fn client_count(&self) -> usize {
@@ -2041,8 +2048,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// it can find a list shorter than the table.
     fn reserve_free_lists(&mut self, total: usize) -> bool {
         self.order.reserve_total(total)
-            && self.spare_order.reserve_total(total)
             && self.free_roots.reserve_total(total)
+            && self.deferred_nested.reserve_total(total)
     }
 
     fn list_len(&self) -> usize {
@@ -2427,12 +2434,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         objects: &mut O,
         mut split: Option<&mut CloseSplit<'_>>,
     ) {
-        // Every nested free that lies outside the list is deferred, in list order: one list
-        // can hold several channels with an RM-allocated group each (channels invalidated
-        // together as dependants of one error notifier, context share or VA space). The
-        // deferred slots are kept at the front of the list itself, so recording one needs no
-        // memory: there are never more of them than entries already destroyed.
-        let mut deferred = 0;
+        let deferred_from = self.deferred_nested.len();
         let len = self.order.len();
         for position in 0..len {
             let slot = self.order[position];
@@ -2469,64 +2471,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                                 split.count_class(nested_object.class);
                             }
                         }
-                    } else if target.is_some() {
+                    } else if target.is_some()
+                        // Against the whole list: an outer frame may have queued it already.
+                        && !self
+                            .deferred_nested
+                            .as_slice()
+                            .contains(&(object.client, nested_handle))
+                    {
                         // Outside the target's list (e.g. a device-parented channel's
-                        // RM-allocated 0xa06c group): free after this list completes.
-                        self.order[deferred] = nested_slot;
-                        deferred += 1;
+                        // RM-allocated 0xa06c group): free after this list completes. The room
+                        // is reserved with the resource table's, so the push cannot fail.
+                        let pushed = self
+                            .deferred_nested
+                            .try_push((object.client, nested_handle));
+                        debug_assert!(pushed);
                     }
                 }
             }
         }
-        self.free_deferred(deferred, objects);
-    }
-
-    /// Frees the `count` resources that [`Self::destroy_listed`] deferred to the front of the
-    /// list, in order. Every free builds a list of its own in `self.order`: the deferred slots
-    /// are first copied onto the pre-reserved `spare_order` stack, so earlier groups keep the
-    /// allocation-free guarantee of the pending-free list (newer nested frees append above
-    /// them and pop their own entries).
-    fn free_deferred<O: Objects>(&mut self, count: usize, objects: &mut O) {
-        let Some(last) = count.checked_sub(1) else {
-            return;
-        };
-        if last > 0 {
-            let base = self.spare_order.len();
-            let mut pushed = 0usize;
-            let mut complete = true;
-            for index in 0..count {
-                let slot = self.order[index];
-                if !self.spare_order.try_push(slot) {
-                    complete = false;
-                    break;
-                }
-                pushed += 1;
-            }
-            if complete {
-                for index in 0..last {
-                    let slot = self.spare_order[base + index];
-                    self.free_slot(slot, objects);
-                }
-                let final_slot = self.spare_order[base + last];
-                for _ in 0..pushed {
-                    let _ = self.spare_order.pop();
-                }
-                self.free_slot(final_slot, objects);
-                return;
-            }
-            for _ in 0..pushed {
-                let _ = self.spare_order.pop();
-            }
-            // Fallback if the pre-reserved spare stack were exhausted (unreachable under the
-            // resource-slot invariant): the previous take-based path still frees every group.
-            let deferred = core::mem::take(&mut self.order);
-            for &slot in &deferred.as_slice()[..last] {
-                self.free_slot(slot, objects);
-            }
-            self.order = deferred;
+        // Each nested free builds its own list (reusing `order`) and drains only what it adds.
+        // The queued entries are freed in the list order they were found (FIFO), so reverse the
+        // block before draining it from the stack.
+        self.deferred_nested.as_mut_slice()[deferred_from..].reverse();
+        while self.deferred_nested.len() > deferred_from {
+            let Some((client, handle)) = self.deferred_nested.pop() else {
+                break;
+            };
+            self.free_object(client, handle, objects);
         }
-        let slot = self.order[last];
-        self.free_slot(slot, objects);
     }
 
     /// Frees the resource in `slot` and its subtree; nothing when an earlier free took it.
@@ -2969,13 +2941,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
         }
-        // R610-only parameter sizes are translated onto the 580 layout by the GSP route
+        // R610-only parameter sizes (and the 595 fan and power policy ones) are translated onto the 580 layout by the GSP route
         // (`r620_translate::target_580_size`). A request that reaches a native (pre-GSP) body has
         // no translation: the 580 handler would answer OK in the 580 layout, which a 610 reader
         // cannot parse (for example `0x2080_a613` power status at `+0x1558`). Refuse it here
         // instead, keeping the plan admission that lets the GSP route translate it.
         if active == abi::Abi::R580
-            && r610_resized_control(request.cmd) == Some(request.params_size)
+            && (r610_resized_control(request.cmd) == Some(request.params_size)
+                || matches!(request.cmd, 0x2080_852e | 0x2080_a618 | 0x2080_a61a)
+                    && r595_resized_control(request.cmd) == Some(request.params_size))
             && !control_info(request.cmd).is_some_and(|m| m.param_size == request.params_size)
         {
             return status::NOT_SUPPORTED;

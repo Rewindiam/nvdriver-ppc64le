@@ -66,6 +66,17 @@ a new entry starts at SD-26.
 
 ---
 
+### SD-67: the GV100 memory idle counter also counts PCIe activity
+
+- **Stock:** the memory counter has mask `0x80` (FB) in a V100 trace of stock (`0x10a544`).
+- **nvdriver:** the mask is `0x20000080`. Bit 29 is PCIe activity.
+- **Why:** the same counter must be zero before an HBM PLL write. A PCIe transfer can reach the memory, so the wider
+  mask is the safer one until a V100 test shows that `0x80` is sufficient.
+- **Stock's likely reason:** guess: stock uses this counter for the memory clock policy only.
+- **Suspect it when:** `utilization.memory` is higher than with stock during PCIe transfers.
+- **Code:** `src/nvidia/src/gpu/pmu_pmgr.rs` (`IDLE_MASK_FB`).
+- **Status:** open.
+
 ## GSP-RM events and RC
 
 ### SD-32 — A busy error notifier holds the GPU's later RC records
@@ -106,6 +117,63 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/mmu/vram.rs` (`GV100_INTERNAL_RESERVE_MB_BASE`, `GV100_INTERNAL_RESERVE_MB_DEFAULT`, `default_gv100_internal_reserve_mb`, `gv100_vram_window_with_reserve`, comment `stock divergence SD-31`).
 - **Status**: Open.
 
+### SD-50: a CE scrub push is cut into other pieces than stock's
+- **Stock:** 580.178.04 `ceutilsMemset_IMPL` (`kernel/gpu/mem_mgr/ce_utils.c:557-681`, `_nv019134rm` in
+  `nv-kernel.o_binary`) launches up to `0xffffffff` bytes at a time with 1-byte remap elements. Each launch has
+  its own GPFIFO entry, which ends in a host semaphore release (`channelAddHostSema`, `RELEASE_WFI_DIS`) that
+  only frees the entry. The finish payload is released once, by the last launch of the memset. On Hopper and
+  later, a fast-scrubber channel uses `MEMORY_SCRUB_ENABLE` launches instead (`channelFillPbFastScrub`).
+- **nvdriver:** one GPFIFO entry holds a push of up to 1 GiB: launches of up to 512 MiB with 16-byte elements or
+  256 MiB with 8-byte or 1-byte ones, and a 1-byte tail. Every push releases its own payload on its last launch.
+  There is no host semaphore; a push slot is reused once its payload has been seen. The fast scrubber is not used.
+- **Not a divergence:** the completion rule. Launches before the last are `PIPELINED` without flush or semaphore
+  (`LAUNCH_DMA` `0x04002581`), the last one adds the SYS flush and the one-word release (`0x0400258d`), and a
+  payload counts as completion of everything before it. The words are the same bits as stock's
+  (`tools/generate_ce_scrub_oracle.py`). Stock's UVM also puts several pipelined memsets in one push behind one
+  final SYS-flushed release (`uvm_va_block.c:2865-2888`).
+- **Why:** the cut is the one nvdriver's CE scrubber already used; the change to pipelined launches kept it. Capping
+  a launch at 256 or 512 MiB and a push at 1 GiB keeps each submission short.
+- **Stock's likely reason:** guess: byte elements need no alignment or tail handling, and one launch per entry lets
+  one push-buffer block size fit every CeUtils operation.
+- **Suspect it when:** VRAM handed out after a scrub is not zero, above all at a 256 or 512 MiB boundary, in the
+  last 1 to 15 bytes, or in a range that does not start on 16 bytes; or a scrub times out on Hopper or later.
+- **Code:** `src/nvidia/src/gpu/gv100_ce_scrub.rs` (`encode_phys_memset_zero_push_pipelined`, comment
+  `stock divergence SD-50`), `src/nvidia/kernel/ga10x_scrub.rs` (`encode_scrub_push`).
+- **Status:** open. A readback right after the payload was observed found no uncleared word on TU106 (GSP-RM 580.178.04)
+  and AD102 (GSP-RM 620.85.02), 2026-12-22, PR #2165. It sampled `submit_range` pushes; other chips were not tested.
+
+### SD-52: some UVM page table entries do not have stock's PTE kind
+- **Stock**: From Turing on UVM writes GENERIC_MEMORY (6) in every entry of its own, for system, video and peer memory
+  (`make_pte_turing`, 580.178.04 `uvm_turing_mmu.c:32-106`; `make_pte_hopper`, `uvm_hopper_mmu.c:174-200`). An external
+  mapping gets the kind of its memory object, also through a peer aperture (`nvGpuOpsBuildExternalAllocPtes`,
+  `nv_gpu_ops.c:3934-3956`), and only the default kind is translated for the mapping GPU
+  (`memmgrGetHwPteKindFromSwPteKind_TU102`, `mem_mgr_tu102.c:524-536`). Pinned user memory records the kind of its layout
+  (`os_desc_mem.c:257-270`). An MMU version 3 entry (Hopper and later) has four bits for the kind. For a larger one
+  stock writes a valid entry with the low four bits: `nvFieldSet32` does not mask the value (`field_desc.h:275`), and
+  the address written later (`nv_gpu_ops.c:4012`, then `:4227`) replaces the bits above the field. This is read from the
+  source, not observed.
+- **nvdriver**:
+  - UVM's own system memory entries (managed memory, semaphore pools) have kind 0 (pitch), also from Turing on.
+  - External mappings of a peer GPU's video memory have kind 0 on every GPU, whatever the object recorded.
+  - Pinned user memory records no kind: a block linear (before Turing) or depth/stencil layout gets the default kind.
+  - Integrated UVM turns the 0xfe of a block linear object of a GPU before Turing into 6 when a Turing or later GPU maps
+    it. Stock, and the bridge for the stock `nvidia-uvm.ko`, leave 0xfe.
+  - Integrated UVM writes an empty entry for a kind above 0xf (most depth/stencil kinds from before Turing, such as
+    0x11) when a GPU with MMU version 3 maps the object. The map call still returns OK, and access faults as unmapped.
+- **Why**: the first three are older than the change that made external mappings use the object's kind, which left them
+  alone. The other two come from the leaf writers, which translate Volta's kinds for all entries; `from_v2_pte` drops an
+  entry whose kind does not fit, so that access faults instead of using another kind (0x11 would become 1, Z16).
+- **Stock's likely reason**: "NV_MMU_PTE_KIND_PITCH no longer exists" from Turing on (comment in `uvm_turing_mmu.c`).
+- **Suspect it when**: a kind violation (Xid 13 "2D KIND Violation") or wrong contents show up for block linear or depth
+  access to managed, peer or pinned user memory; integrated UVM and the bridge differ for memory of a Volta that a
+  Turing or later GPU maps; or a Hopper or later GPU faults on depth/stencil memory of a GPU before Turing although the
+  map call succeeded.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_page_4k`, `map_external`, `map_peer_bar1`, the semaphore pool and 2 MiB
+  managed mappings), `src/nvidia/src/uvm/managed.rs` (`make_sys_pte`), `src/nvidia/kernel/uvm_interface_ffi.rs`
+  (`nv_rs_uvm_iface_get_external_alloc_ptes`), `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`),
+  `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
+- **Status**: open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
@@ -129,6 +197,41 @@ a new entry starts at SD-26.
 - **Suspect it when:** a boot fails with `-ENOMEM` and dmesg shows `no DMA buffer of ... outside 0xbadXXXXX`. On a
   stock driver: Booter fails once with `0x15` and the next boot after a reboot works.
 - **Code:** `kernel-open/nvidia/dma_adapter.c` (`dma_alloc_outside_pri_error`).
+- **Status:** open.
+
+## PCIe
+
+### SD-63 — a failed PEX lane-counter read returns its error instead of OK
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv057450rm` (`0x6272d10`) returns `0x56` without `OBJBIF`, and
+  otherwise `_nv017526rm` (`0x6278700`, bound at `OBJBIF+0x418` on all 12 tags GM107..GV100) reads `0x8d400`,
+  `0x8d40c`, `0x8d410`, `0x8d414` and `0x8d418` through `_nv053907rm` and returns 0 whatever those reads did.
+  `_nv053907rm` hands back a value, not a status: a missing register object gives the value `0xd0d0d0d0`
+  (`_nv015884rm`), and a failed access leaves the value word it returns.
+- **nvdriver**: `pex_lane_counters` stops at the first failed checked BAR0 read (`nv_rs_pci_read32` answers
+  `-ENODEV` for a removed GPU) and returns that status; the parameter block keeps the caller's bytes.
+- **Why**: the checked read tells "the GPU is gone" apart from a counter value, and the value stock's helper
+  stores for the same failure is not established. Returning OK would report a reading that was never taken.
+- **Stock's likely reason**: Guess: stock's register accessor reports a failure by logging and returning a
+  value, so the control has no error to pass on.
+- **Suspect it when**: `nvidia-smi pci --getErrorCounters` reports an error for the lane error field (RM
+  `0x40` INVALID_STATE) on a GPU being removed, where stock would print counters.
+- **Code**: `src/nvidia/src/rmapi/providers/bif.rs` (`pex_lane_counters`, comment `stock divergence SD-63`).
+- **Status**: Open.
+
+### SD-69: a PCIe error counter that cannot be read is an error, not OK
+
+- **Stock:** `_nv057449rm` (580.178.04, `0x20801813`) reads each requested counter through `_nv017519rm` and
+  `_nv017518rm`. Their read helper returns a value and no status, so the control returns 0 for each defined counter.
+- **nvdriver:** `pex_counters` stops at the first read that fails and returns its status. A PRI fault word (`0xbadXXXXX`
+  or all ones) gives `NOT_SUPPORTED`, but not for the four lane counters, where all ones can be a count. The fields
+  of the earlier mask bits keep their values.
+- **Why:** the low bits of a PRI fault word look like a count. No recorded reading shows which of these registers exist
+  on each GM107 to GV100 chip.
+- **Stock's likely reason:** guess: the register access of stock reports a fault in the log only.
+- **Suspect it when:** `nvidia-smi -q` or an NVML client shows N/A for a PCIe error counter where stock shows a
+  number.
+- **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`pex_counters`).
 - **Status:** open.
 
 ## DisplayPort link training
@@ -250,4 +353,24 @@ a new entry starts at SD-26.
 - **Suspect it when:** a GPU with monitors shows no connector. dmesg: `no display channels, so displays 0x.. are not offered`.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_connectors`),
   `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`).
+- **Status:** open.
+
+## RM API objects
+
+### SD-66: a copied context DMA binds to the memory its handle names in the copy's client
+- **Stock:** a context DMA can be copied (`ctxdmaCanCopy`), and the copy constructor of `ctxdmaConstruct`
+  (`src/nvidia/src/kernel/mem_mgr/context_dma.c`, `RS_IS_COPY_CTOR`) takes the source's Memory object and its
+  memory descriptor: the copy keeps naming the source client's memory, and depends on it.
+- **nvdriver:** a copy made by `NV_ESC_RM_DUP_OBJECT` or by `NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD` binds, at
+  copy time (for an import batch, after the batch), to the memory object its `hMemory` handle names in the copy's own
+  client, or to none. With none, a channel naming the copy as its error notifier gets no notifier.
+- **Why:** the notifier holds the memory's pages, and only the owning client's dependency walk frees the channels
+  that use a memory object. A copy bound to another client's memory would keep its pages after that client frees it.
+- **Stock's likely reason:** guess: stock's resource server tracks dependants across clients, so the source memory's
+  free reaches the copy.
+- **Suspect it when:** a program that received a context DMA by dup or fd import gets no error notifications (Vulkan
+  `VK_ERROR_DEVICE_LOST` missing, or a hang where stock reports a fault), and the copying client has no memory object
+  under the source's memory handle.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuClasses::rebind_copied_context_dma`), `src/nvidia/src/rmapi/node.rs`
+  (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
