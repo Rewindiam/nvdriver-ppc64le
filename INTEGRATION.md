@@ -1,4 +1,4 @@
-# Rewindiam integration build — P100 / GP100 (2026-12-22)
+# Rewindiam integration build — P100 / GP100 (release 2026-12-23, PR #2277)
 
 This branch (`p100/integration-20261222`, tag `p100-integration-20261222`) is a **personal integration build** in the
 `Rewindiam/nvdriver` fork. It combines open community PRs for the GP100/Tesla P100 with our
@@ -6,6 +6,40 @@ P100 work (PMU clock plan, per-card tables, P13 board power, tests) on top of th
 `p100/master` tree. It is **not** affiliated with or endorsed by the upstream `nvdriver`
 project. License and copyright notices of the original project are preserved (MIT; see
 `LICENSE`, `NOTICE.txt`, `licenses/`).
+
+## Release 2026-12-23 — PR #2277 branch
+
+Current branch: `p100/pr2277-release-20261222` (tag `p100-release-20261223`, PR #2277 head
+`p100/gles-render17-20261222` fast-forwarded to `ac74eb88`; `p100/integration-20261222`
+updated to the same tip). Includes the GP100/P100 bring-up lineage, GFX render/NVML/ECC
+parity work, upstream master `b2e8705d` via merge `b9a416a3`, P2P on translating IOMMU
+(opt-in `p2p_iommu=1` identity BAR map / `2` `dma_map_resource` IOVA; default `0`),
+`/proc/driver/nvidia/suspend{,_depth}` + entry gate + opt-in `rtd3_enable` (default `0`),
+and the runtime-teardown `nvidia_rs_rm_api_lock` self-deadlock fix (`ac74eb88`).
+
+Build/validation on 2x Tesla P100-PCIE-16GB, Ubuntu kernel 7.0.0-48-generic:
+
+- `nvidia_rs.ko` sha256 `206d33a45a82596893863e2d0d992e96be2a19b3fa60a9e4539db584520ecfd7`
+  (23,402,896 B); `modeset` `a2ad6aee…`, `drm` `769e9841…`, `peermem` `4955c1a7…`.
+- Gates: `make check` rc=0; `cargo test --workspace` rc=0 (`nv-rs-core` 4182/0/174);
+  `tools/test_kernel_unit.sh` 494/0; clippy `-D warnings` rc=0; `make modules` +
+  `check_kernel_module.py` passed; kernel-module-gate tests OK; EDU guest module builds.
+- Hardware: translated IOMMU + `p2p_iommu=1` PASS 47/0: **P2P 10.2 / 10.2 GB/s** verify
+  ok=True, acceptance 22/0/0, LLM bench N=5 median 76.2 tok/s, Xid/AER 0 (no `iommu=pt`);
+  `iommu=pt` + `p2p_iommu=0` PASS 45/0 (P2P 10.2/10.2 GB/s, bench 73.4);
+  PM window PASS 39/0 (procfs suspend/suspend_depth, D3hot/D0, entry gate,
+  `pm_test=devices` systemd order and direct dpm, clean reboot, Xid/AER 0);
+  final smoke PASS 49/0 (bench 76.0, GLES ES3/ES30, Vulkan clear/compute/graphics,
+  s-egl dev0/dev1, fan N/A, ECC parity); prior 12 h soak on base `12a76d52`: 9,650
+  cycles, median 72.29 tok/s, errors=0, 3D 72/72.
+- Not validated on hardware: RTD3/D3cold (separate opt-in window; no BMC/IPMI on test
+  host), real s2idle, `p2p_iommu=2` fallback mode. S3 absent / S4 blocked by swap on the
+  test host.
+
+Production options used on the test host: `uvm_sysfs_compat=1 runtime_engines=1
+pci_target=0000:02:00.0,0000:03:00.0 gp100_cold_post=1 gp100_pmu_rtos=4 gp100_pmu_step=15
+gp100_pmu_perf=1 gp100_pmu_hub=1 gp100_pmu_plan_top=0 p100_hbm_ndiv=62 gp100_pmu_i2c=1
+gp100_pmu_ladder=0` (B state: `iommu=pt`, no `p2p_iommu`, no `rtd3_enable`).
 
 ## Base
 
