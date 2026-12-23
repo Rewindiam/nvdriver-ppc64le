@@ -2631,7 +2631,7 @@ fn park_legacy_runtime(
                         hold.thermal();
                     }
                     taken = park_node_lock(block, &mut stats);
-                    if taken.is_some() {
+                    if let Some(taken_lock) = taken.take() {
                         stats.tick(crate::ga10x_gsp::now_ns());
                         // Or from NVIDIA's firmware (`gp100_pmgr`): one status GET while the plan
                         // holds, under the node mutex (it also guards the PRAMIN window).
@@ -2641,12 +2641,16 @@ fn park_legacy_runtime(
                         // utilization.gpu and utilization.memory from the PMU idle counters
                         // (`gp100_util`).
                         let util = hold.as_deref_mut().and_then(|hold| hold.utilization());
+                        park_node_unlock(taken_lock, &mut stats);
+                        // update_live_telemetry takes the node mutex itself; a parked tick
+                        // uses trylock so it still yields to an RM ioctl.
                         crate::rmapi_node::update_live_telemetry(
                             pci,
                             0,
                             util,
                             power_mw,
                             None,
+                            false,
                         );
                     } else {
                         // An ioctl holds the node mutex (a CUDA program start holds it for
@@ -2767,7 +2771,7 @@ fn serve_gp107_runtime(
         // PMU traffic here); without one, power stays N/A until the first tick, as before.
         if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
             let power_mw = hold.as_deref().and_then(|hold| hold.first_power());
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, power_mw, None);
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, power_mw, None, true);
         }
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
         let gp100 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;
@@ -3744,6 +3748,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
             fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
         }
+        // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
+        // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
         unsafe {
             // Register and publish a storm-guarded cold PCI IRQ owner for Pascal
             // (`GP100`..`GP108` share `NV_PMC_INTR_EN_{SET,CLEAR}_0` `0x160`/`0x180`
@@ -3844,7 +3850,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         }
                     }
                 };
-                crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
+                crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
                 // Stage 3, except on a GP100: it is here only after its signed runtime fell
                 // back, and gets its own stage value and one warning instead.
                 note_legacy_runtime_up(lease, profile);
@@ -3866,7 +3872,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     }
                                 }
                             });
-                            crate::rmapi_node::update_live_telemetry(pci, 0, None, hw_power_mw, None);
+                            crate::rmapi_node::update_live_telemetry(
+                                pci, 0, None, hw_power_mw, None, false,
+                            );
                         }
                         3 => nv_rs_runtime_hshub_complete(pci, -95),
                         rc => {
@@ -3889,7 +3897,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             };
             // Invalidate live power telemetry on legacy runtime retirement so a stopped
             // producer never leaves a stale reading in RMAPI GPU facts.
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
