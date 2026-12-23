@@ -52,26 +52,28 @@ pci_target=0000:02:00.0,0000:03:00.0 gp100_cold_post=1 gp100_pmu_rtos=4 gp100_pm
 gp100_pmu_perf=1 gp100_pmu_hub=1 gp100_pmu_plan_top=0 p100_hbm_ndiv=62 gp100_pmu_i2c=1
 gp100_pmu_ladder=0` (B state: `iommu=pt`, no `p2p_iommu`, no `rtd3_enable`).
 
-### Master merge validation (2026-12-23, merge commit `c9ac31d9`)
+### Master merge validation (2026-12-23, merge commit `7061a297`)
 
 PR #2277 head `p100/gles-render17-20261222`, `p100/pr2277-release-20261222` and
 `p100/integration-20261222` fast-forwarded to the latest master merge chain
-`5d349eb1` (upstream `91c71a14`) -> `a9c882a9` (upstream `54d3806f`) -> `c9ac31d9`
-(upstream `b88354a2`). Resolution keeps our P2P/PM/RTD3/GP100 line and adopts
+`5d349eb1` (`91c71a14`) -> `a9c882a9` (`54d3806f`) -> `c9ac31d9` (`b88354a2`) ->
+`7061a297` (`15854f27`). Resolution keeps our P2P/PM/RTD3/GP100 line and adopts
 upstream's newer helpers/tests: GP100 generic `Records`/`GP100_OLD_PACK_LOG` with our
 `Gp100Inputs.lazy_graphics` and `pmu_loader` out parameter (#2325), checked
 `LiveEngine::evict_ctx_checked`/`live_stop_unconfirmed` with GP107
 `mark_gp107_context_stopped` + `stop_copy_channel_checked` for copy channels, the FIFO
 `deferred_nested` free queue (our list-order tests), upstream `pascal_sm_order`
 (stride checks + GP102 P40 vectors), unified `FAMILY_DESCRIPTORS` extraction (keeping
-our GP107 extractor changes), and the merged `nv_rs_uvm_lock_with_node(false)` lock
-path with our `t_locked` timing. Stale upstream GP100 "no CUDA" warning was not taken
-(GP100 CUDA works on this line); duplicate helpers/functions were dropped or renamed
-(`prom_bit_token_v2`, `is_gp100_pcie_16gb`, duplicate `pascal_global_sm_order` test).
+our GP107 extractor changes), HMM H2 mm shutdown in `nv_rs_uvm_release` with our
+`t_locked` hold timing, and the PMU fan cooler info/status path (0x2080852e/852f) with
+our GP100 N/A behavior (pwm/identity/pmu_status forced to None on GP100). Stale
+upstream GP100 "no CUDA" warning was not taken (GP100 CUDA works on this line);
+duplicate helpers/functions were dropped or renamed (`prom_bit_token_v2`,
+`is_gp100_pcie_16gb`, duplicate `pascal_global_sm_order` test).
 
 - Final merged KO: `nvidia_rs.ko` sha256
-  `006011e56868fc04c034e34db8eefb6e67829d59d9eb664fc7ff2e077e7e47eb` (21,558,808 B);
-  drm `3a4f9dae…` (1,603,744 B), modeset `3cbe2261…` (2,793,872 B), peermem
+  `394bcb333b411dee632c79e6c414903bea3115636a86bfe5dd0887145f6f219c` (21,578,448 B);
+  drm `8196a8b3…` (1,603,776 B), modeset `3cbe2261…` (2,793,872 B), peermem
   `2d570113…` (372,248 B).
 - Gates on final tree: `make check` rc=0; `cargo test --workspace` rc=0;
   `tools/test_kernel_unit.sh` 526/0; `make modules` + `check_kernel_module.py` rc=0;
@@ -81,7 +83,7 @@ path with our `t_locked` timing. Stale upstream GP100 "no CUDA" warning was not 
   `iommu=pt` / `p2p_iommu=0` B-state PASS 45/0 (P2P 10.2/10.2 GB/s, acceptance 22/0/0)
   + final smoke PASS 49/0; translated IOMMU / `p2p_iommu=1` A-state PASS 47/0
   (acceptance 22/0/0); PM window PASS 39/0; RTD3/D3cold headless PASS (both GPUs
-  `runtime_status=suspended` + PCI D3/D3; wake `nvidia-smi -L` rc=0 in ~30 s with a
+  `runtime_status=suspended` + PCI D3/D3; wake `nvidia-smi -L` rc=0 in ~31 s with a
   90 s timeout; CUDA probe OK; faults=0), conf/initramfs/full modules restored;
   return to B verified PASS 45/0 and final smoke PASS 49/0.
 - Constraints unchanged: RTD3 not validated with `nvidia_rs_drm` loaded (DRM probe holds
