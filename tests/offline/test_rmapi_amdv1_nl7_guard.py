@@ -926,8 +926,9 @@ static void check_header_cost(struct device *dev, struct page **pages)
                         sizeof(dm->sg_pad_page) - sizeof(dm->sg_pad_charge);
 
     /* SD-26 names these numbers: whoever changes the header has to correct them there too. */
-    assert(without == 216 && offsetof(struct nv_rs_rmapi_dma_map, encoded) == 232);
-    assert((PAGE_SIZE - without) / sizeof(u64) == 485);
+    /* P100: alloc pointer adds 8 bytes after dir. */
+    assert(without == 224 && offsetof(struct nv_rs_rmapi_dma_map, encoded) == 240);
+    assert((PAGE_SIZE - without) / sizeof(u64) == 484);
     for (u64 filled = 1; filled <= 2; filled++) {
         const u64 full = (filled * PAGE_SIZE - without) / sizeof(u64);
 

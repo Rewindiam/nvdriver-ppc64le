@@ -26,6 +26,9 @@ FIXTURE = r"""
 
 typedef uint16_t u16;
 typedef uint32_t u32;
+#ifndef EINVAL
+#define EINVAL 22
+#endif
 #ifndef FIXTURE_MMU_NOTIFIER
 #define FIXTURE_MMU_NOTIFIER 0
 #endif
@@ -43,6 +46,9 @@ static struct miscdevice nv_rs_uvm_device;
 
 static u32 fixture_bits = 0xffffffffu;
 static int fixture_notices;
+static int fixture_errors;
+static unsigned int uvm_pt_vidmem;
+#define pr_err(...) (fixture_errors++)
 static int nv_rs_rmapi_owns_standard_nodes(void) { return 0; }
 static u16 nv_rs_device_file_initial_mode(void) { return 0600; }
 static void nv_rs_uvm_set_module_config(u32 bits) { fixture_bits = bits; }

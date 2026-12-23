@@ -287,6 +287,7 @@ struct nv_rs_dma_check_ctx {
 struct nv_rs_rmapi_dma_map {
     struct device *dev;
     int dir;
+    struct nv_rs_rmapi_alloc *alloc;
     u64 alloc_token;
     u32 gpu_id;
     bool contiguous;

@@ -5,6 +5,13 @@ mod clock_store;
 mod dma;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 mod gpu;
+// The P100 runtime-suspend path asks the GP107 firmware reservation; this host fixture
+// has no GP107 firmware store.
+mod gp107_firmware {
+    pub(crate) fn firmware_reserved(_pci: *mut core::ffi::c_void) -> bool {
+        false
+    }
+}
 use clock_store::{Capacity, ClockStore, InitialRegion, Providers};
 use core::{
     ffi::c_void,

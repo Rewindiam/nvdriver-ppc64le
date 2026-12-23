@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import zlib
 
 REPO = Path(__file__).resolve().parents[2]
 BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
@@ -1008,17 +1009,63 @@ class TestExtractGv100Firmware(unittest.TestCase):
         base = 0x1140000
         data = bytearray(0x30000)
         pointers = {}
+        payloads = {}
+        created = set()
+
+        # GP107 packs validate the exact descriptor layout recorded in the tool.
+        gp107_records = (
+            *mod.GP107_HS_ACR_RECORDS, *mod.GP107_PMU_RECORDS, *mod.GP107_SEC2_RECORDS,
+            *mod.GP107_DPU_RECORDS, *mod.GP107_NVDEC_RECORDS,
+        )
+        gp107_descriptors = {
+            address: (decoded_size, stored_bytes, flags)
+            for _, address, decoded_size, stored_bytes, flags in gp107_records
+        }
+        self.assertEqual(len(gp107_descriptors), len(gp107_records))
 
         def descriptor(address):
+            if address in created:
+                return address
+            created.add(address)
+            if address in gp107_descriptors:
+                decoded_size, stored_bytes, flags = gp107_descriptors[address]
+                struct.pack_into("<IIQI", data, address - base,
+                                 decoded_size, stored_bytes, 0, flags)
+                if flags & 1:
+                    compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
+                    stored = compressor.compress(bytes(decoded_size)) + compressor.flush()
+                    self.assertLessEqual(len(stored), stored_bytes)
+                    stored += bytes(stored_bytes - len(stored))
+                else:
+                    self.assertEqual(stored_bytes, decoded_size)
+                    stored = address.to_bytes(4, "little") * (decoded_size // 4)
+                    stored += bytes(decoded_size % 4)
+                pointers[address + 8] = base + len(data)
+                payloads[address] = stored
+                data.extend(stored)
+                return address
             struct.pack_into("<IIQI", data, address - base, 4, 4, 0, 2)
             struct.pack_into("<I", data, address - base + 0x18000, address)
             pointers[address + 8] = address + 0x18000
+            payloads[address] = address.to_bytes(4, "little")
             return address
 
         # Bundle entries: the boot loader and PMU pairs as the tool names them, one record elsewhere.
+        gp107_bundles = {
+            mod.GP107_HS_ACR_BUNDLE: tuple(
+                (tag, address) for tag, address, *_ in mod.GP107_HS_ACR_RECORDS),
+            mod.GP107_PMU_BUNDLE: tuple(
+                (tag, address) for tag, address, *_ in mod.GP107_PMU_RECORDS[:2]),
+            mod.GP107_SEC2_BUNDLE: tuple(
+                (tag, address) for tag, address, *_ in mod.GP107_SEC2_RECORDS),
+            mod.GP107_DPU_BUNDLE: tuple(
+                (tag, address) for tag, address, *_ in mod.GP107_DPU_RECORDS[:2]),
+        }
         entries = {0x11432e0: ((0x12, 0x114fb00), (0x23, 0x114fb18)),
-                   0x1143740: ((0x12, 0x114f6b0), (0x23, 0x114f6c8))}
+                   0x1143740: ((0x12, 0x114f6b0), (0x23, 0x114f6c8)),
+                   **gp107_bundles}
         bundles = {*mod.BUNDLES, *mod.LATER_BUNDLES, *mod.MINION_BUNDLES,
+                   *gp107_bundles,
                    *(bundle for family in mod.LEGACY_FAMILY_BUNDLES.values() for bundle in family)}
         for number, bundle in enumerate(sorted(bundles)):
             tagged = entries.get(bundle, ((0x23, 0x1156000 + 0x18 * number),))
@@ -1027,7 +1074,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 struct.pack_into("<I", data, bundle - base + 8 + 16 * index, tag)
                 pointers[bundle + 16 + 16 * index] = descriptor(address)
         for address in (*mod.DIRECT, *mod.LATER_DIRECT, *mod.UNLOAD_DIRECT, *mod.MSENC_DIRECT,
-                        *mod.GP104_WPR_DESCRIPTORS, *mod.GP100_WPR_DESCRIPTORS):
+                        *mod.GP104_WPR_DESCRIPTORS, *mod.GP100_WPR_DESCRIPTORS,
+                        *gp107_descriptors):
             descriptor(address)
 
         def table(path):
@@ -1035,7 +1083,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
             count, = struct.unpack_from("<I", blob, 12)
             rows = [struct.unpack_from("<8I", blob, 48 + 64 * index) for index in range(count)]
             for address, _, _, _, stored, _, offset, _ in rows:
-                self.assertEqual(blob[offset:offset + stored], address.to_bytes(4, "little"))
+                self.assertEqual(blob[offset:offset + stored], payloads[address])
             return [(address, bundle) for address, bundle, *_ in rows]
 
         with tempfile.TemporaryDirectory() as td:

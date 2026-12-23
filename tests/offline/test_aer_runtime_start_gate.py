@@ -67,10 +67,18 @@ struct nv_rs_gpu_owner {
     wait_queue_head_t runtime_wq;
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
+    unsigned int runtime_park_ms;
+    bool runtime_refuse_requests;
+    bool gp107;
+    bool gp100;
     bool runtime_started;
     bool runtime_parked;
+    bool runtime_pm_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
+    bool runtime_draining;
+    bool runtime_lost;
+    bool runtime_abandon;
     bool aer_recovering;
     atomic_t runtime_gr_reset_state;
     int runtime_gr_reset_rc;
@@ -171,6 +179,12 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
 {
     assert(owner->runtime_lock.locked);
     return true;
+}
+
+static bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    return false;
 }
 
 static int runtime_kthread_fn(void *data) { (void)data; return 0; }
