@@ -92,6 +92,43 @@ duplicate helpers/functions were dropped or renamed (`prom_bit_token_v2`,
   a runtime-PM usage reference); real s2idle and `p2p_iommu=2` not validated; S3 absent /
   S4 blocked by swap on the host.
 
+### Master merges through 2bbe9e84 and PR #2277 review fixes (2026-12-23)
+
+The branch also merges upstream master through `c4590f64`, `cffcce62` and
+`2bbe9e84` (`#2388` runtime activation/deactivation node-lock serialization and
+`#2163` DMA O(1) sync/single-segment path) and includes the PR #2277 review
+fixes: bounded entry-gate wait and PM recovery state, declaration-probed
+`iommu_map` GFP argument, P2P readiness refresh after live removal, native-root
+retention for channels and pending cleanup, recorded-board fan scope, PROM
+bounds, dynamic VA allocation within the target `VASPACE_SIZE` geometry, UVM
+L2-eviction pin retention and semaphore rollback hold, `PFIFO_CFG0` (`0x2004`)
+PBDMA count, floor-warning state, generation-checked pending events,
+optimization-safe Python self-tests and offline PM test mocks.
+
+- Final merged KO: `nvidia_rs.ko` sha256
+  `349e4a24cfa71249845e59648356f2af4e4ece6006da41b8dab1859039f33106`
+  (21,710,640 B); modeset `39c6d28f…` (2,794,408 B), drm `8196a8b3…` (1,603,776 B),
+  peermem `2d570113…` (372,248 B).
+- Gates: `make check` rc=0; `cargo test --workspace` rc=0;
+  `tools/test_kernel_unit.sh` 542/0; `make modules` + `check_kernel_module.py`
+  rc=0; kernel-module-gate cases 37 / archive 6 / symbol-conformance 27 OK;
+  EDU guest module builds (largest conservative fixed stack 1016 B <= 1024 B).
+- Hardware revalidation on 2x Tesla P100-PCIE-16GB with the final KO:
+  `iommu=pt` / `p2p_iommu=0` B-state PASS 45/0 (P2P 10.2/10.2 GB/s, acceptance
+  22/0/0, LLM bench N=5 median 76.9 tok/s); translated IOMMU / `p2p_iommu=1`
+  A-state PASS 47/0 (P2P 10.2/10.2 GB/s, acceptance 22/0/0, bench median 76.0);
+  return-B PASS 44/0 (no-bench); PM window PASS 39/0 (procfs suspend/suspend_depth,
+  D3hot/D0, entry gate, `pm_test=devices` systemd order and direct dpm, Xid/AER 0);
+  RTD3 headless pass (both GPUs `runtime_status=suspended`, PCI D3/D3,
+  `d3cold_allowed=1`, wake `nvidia-smi -L` rc=0, CUDA probe OK, faults=0;
+  D3cold specifically not established), conf/initramfs/full modules restored;
+  final smoke PASS 49/0 (GLES ES3/ES30, Vulkan clear/compute/graphics,
+  s-egl dev0/dev1, fan N/A, ECC parity, faults=0). Test host returned to the B
+  state on this KO.
+- Constraints unchanged: RTD3 with `nvidia_rs_drm` loaded (DRM probe holds a
+  runtime-PM reference), real s2idle and `p2p_iommu=2` not validated; S3 absent /
+  S4 blocked by swap on the test host.
+
 ## Base
 
 - `p100/master` `43370c6b` = `origin/master` `7649b91c` merged into `p100/master`
