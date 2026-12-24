@@ -292,6 +292,30 @@ packaging/preflight, #2430 uvm_push).
   runtime-PM reference), real s2idle and `p2p_iommu=2` not validated; S3 absent /
   S4 blocked by swap on the test host.
 
+### Upstream 3e9a5f9d merge (2026-12-24, KO `98e91326`)
+
+The branch merges upstream master through `3e9a5f9d` (#2444 desktop log test
+uses a socket pair instead of a pipe, #2449 PMU voltage-rail fixture class
+assert, #2450 pmu_fbq orphaned fan load debt after Falcon halt,
+#2441/#2451/#2453 GV100 thermal channel tables, #2027 ga10x/vas kernel page
+tables in CPU RAM). The single conflict in
+`tests/offline/test_pmu_volt_rail_status.rs` (our identical `class_id` fix
+against upstream's) resolved by taking the upstream assert; the offline P100
+harnesses are updated in `0a1b0f2c`.
+- Final KO: `nvidia_rs.ko` sha256
+  `98e913263ce63c1ef056d2e0e1f6860057c83e3b92b5eaf7e7998ab08c878cb0`
+  (22,018,488 B); modeset `717f565b…`, drm `07284341…`, peermem `3df0db28…`
+  unchanged.
+- Gates: `make check` rc=0; `cargo test --workspace` rc=0;
+  `tools/test_kernel_unit.sh` 612/0; `make modules` + `check_kernel_module.py`
+  passed (largest stack 1016 B); EDU guest build rc=0 (maxframe 1016 B);
+  `python3 -m unittest discover -s tests/offline` 1351 tests OK (25 skipped).
+- Hardware on KO `98e91326`: `iommu=pt` / `p2p_iommu=0` B-state PASS 45/0
+  (P2P 10.2/10.2 GB/s verify ok=True, acceptance 22/0/0, LLM bench N=5 median
+  74.5 tok/s); final smoke PASS 49/0 (median 74.5 tok/s, GLES/Vulkan/s-egl,
+  fan N/A, ECC parity, faults=0). Full B/A/PM/RTD3 revalidation was run on the
+  merge12 KO `8e3bf05a` (see above). Test host left in the B state on this KO.
+
 ## Base
 
 - `p100/master` `43370c6b` = `origin/master` `7649b91c` merged into `p100/master`
