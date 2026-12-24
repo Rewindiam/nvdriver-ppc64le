@@ -67,7 +67,7 @@ pub enum PlanError {
     ArgumentPointer,
     /// An application entry point lies outside the IMEM extent its images are loaded into.
     EntryOutsideImem,
-    /// The init tables and boot scripts overlap in DMEM.
+    /// The DEVINIT data image, init tables and boot scripts overlap in DMEM.
     OverlappingDestinations,
 }
 
@@ -279,6 +279,16 @@ pub fn validate(plan: &LoadPlan<'_>, limits: Limits) -> Result<Prepared, PlanErr
     let scripts_end = end(scripts, plan.scripts_upload.bytes.len())?;
     if tables < scripts_end && scripts < tables_end {
         return Err(PlanError::OverlappingDestinations);
+    }
+    // The tables and scripts are uploaded after the DEVINIT data image: landing on it would
+    // overwrite the image `pmu_args` reads (and a tables destination inside it would only be
+    // caught by the live argument read, after the reset).
+    let data_start = plan.devinit.data_destination;
+    let data_end = end(data_start, plan.devinit.data.bytes.len())?;
+    for (start, stop) in [(tables, tables_end), (scripts, scripts_end)] {
+        if start < data_end && data_start < stop {
+            return Err(PlanError::OverlappingDestinations);
+        }
     }
     Ok(Prepared { tables, scripts })
 }
@@ -935,6 +945,21 @@ mod tests {
         // Tables moved into the scripts' span (scripts at 0x500..0x508).
         p32(&mut rom, DEVINIT_DATA + 0x50, 0x500);
         p32(&mut rom, DEVINIT_DATA + 0x48, 0x504);
+        assert_eq!(
+            rejected(&rom, LIMITS),
+            RunError::BadPlan(PlanError::OverlappingDestinations)
+        );
+        // Tables inside the DEVINIT data image (DMEM 0..0x80): refused before any reset,
+        // not left to the live argument read.
+        p32(&mut rom, DEVINIT_DATA + 0x48, 0x50);
+        p32(&mut rom, DEVINIT_DATA + 0x50, 0x500);
+        assert_eq!(
+            rejected(&rom, LIMITS),
+            RunError::BadPlan(PlanError::OverlappingDestinations)
+        );
+        // Scripts at DMEM 0 would overwrite the first data-image words.
+        p32(&mut rom, DEVINIT_DATA + 0x48, 0x400);
+        p32(&mut rom, DEVINIT_DATA + 0x50, 0);
         assert_eq!(
             rejected(&rom, LIMITS),
             RunError::BadPlan(PlanError::OverlappingDestinations)
