@@ -272,7 +272,7 @@ impl ClockPrograms {
             };
             let Some(owner) = domains.owner(index) else {
                 // Programs no domain owns are blank.
-                if *record != BLANK_PROGRAM {
+                if !crate::le::idx::eq(record, &BLANK_PROGRAM) {
                     return Err(bad);
                 }
                 continue;
@@ -284,7 +284,7 @@ impl ClockPrograms {
                 || program.source > SOURCE_FLL
                 || program.max_mhz == 0
                 || program.param1 != 0
-                || (program.source != SOURCE_FLL && program.reserved != [0; 8])
+                || (program.source != SOURCE_FLL && !crate::le::idx::eq(&program.reserved, &[0; 8]))
             {
                 return Err(bad);
             }
@@ -347,7 +347,9 @@ impl ClockPrograms {
     /// The source of the programs of `domain` when they all agree.
     pub fn domain_source(&self, domain: &ClockDomain) -> Option<u8> {
         let (first, last) = domain.programs?;
-        let sources = &self.programs()[usize::from(first)..=usize::from(last)];
+        let sources = self
+            .programs()
+            .get(usize::from(first)..=usize::from(last))?;
         let source = sources.first()?.source;
         sources.iter().all(|p| p.source == source).then_some(source)
     }
@@ -399,7 +401,7 @@ impl FllTable {
             let index = index as u8;
             let bad = Error::Record(table, index);
             if record[0] == 0 {
-                if record != BLANK_FLL {
+                if !crate::le::idx::eq(record, &BLANK_FLL) {
                     return Err(bad);
                 }
                 continue;
@@ -815,6 +817,9 @@ pub(super) mod tests {
             assert_eq!(domains.get(5).unwrap().master, Some(8));
             assert_eq!(domains.get(3).unwrap().fixed_mhz, Some(0xcb));
             assert_eq!(tables.programs.programs().len(), 11);
+            let mut other = *domains.get(0).unwrap();
+            other.programs = Some((0, 11));
+            assert_eq!(tables.programs.domain_source(&other), None);
             assert_eq!(
                 tables.programs.domain_source(domains.get(0).unwrap()),
                 Some(SOURCE_FLL)

@@ -147,7 +147,10 @@ impl<'a> Gp100Rom<'a> {
             .get(..12)
             .ok_or(Error::Truncated(Table::Gpio))?;
         // DCB 4.1 with its signature; the GPIO pointer is at DCB+0x0a.
-        if header[0] != 0x41 || header[1] < 12 || header[6..10] != [0xcb, 0xbd, 0xdc, 0x4e] {
+        if header[0] != 0x41
+            || header[1] < 12
+            || !crate::le::idx::eq(&header[6..10], &[0xcb, 0xbd, 0xdc, 0x4e])
+        {
             return Err(Error::Header(Table::Gpio));
         }
         self.at(Table::Gpio, usize::from(u16_at(header, 10)))

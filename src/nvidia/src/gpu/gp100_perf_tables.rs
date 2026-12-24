@@ -359,7 +359,9 @@ impl<'a> Vfe<'a> {
             match equation[0] {
                 // Disabled equations are blank: no variable, no successor.
                 EQU_DISABLED => {
-                    if equation[1..3] != [SKIP, SKIP] || equation[3..].iter().any(|&b| b != 0) {
+                    if !crate::le::idx::eq(&equation[1..3], &[SKIP, SKIP])
+                        || equation[3..].iter().any(|&b| b != 0)
+                    {
                         return Err(bad);
                     }
                     continue;

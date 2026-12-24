@@ -141,7 +141,7 @@ pub fn gpio_voltage(rom: &Gp100Rom<'_>) -> Result<GpioVoltage> {
             || lines & (1 << entry.line) != 0
             || entry.select != 0
             || row[3] != 0
-            || entry.log != [0, 1]
+            || !crate::le::idx::eq(&entry.log, &[0, 1])
         {
             return Err(bad);
         }
@@ -218,7 +218,10 @@ impl VoltageDevice {
 
     /// PWM period in VID PWM counts. Only for PSV devices.
     pub fn pwm_period(&self) -> Option<u32> {
-        (self.kind == DEVICE_PSV).then(|| VID_PWM_SOURCE_HZ / self.frequency_hz)
+        if self.kind != DEVICE_PSV {
+            return None;
+        }
+        VID_PWM_SOURCE_HZ.checked_div(self.frequency_hz)
     }
 
     /// The (period, duty) register pair of the THERM VID PWM channel nvgpu
@@ -391,7 +394,7 @@ impl VoltageTables {
         if record[0] != POLICY_SPLIT_RAIL_MULTI_STEP
             || record[1] != DOMAIN_LOGIC
             || record[2] != DOMAIN_SRAM
-            || record[7..9] != [0, 0]
+            || !crate::le::idx::eq(&record[7..9], &[0, 0])
         {
             return Err(Error::Record(Table::VoltPolicy, 0));
         }
@@ -560,6 +563,8 @@ pub(super) mod tests {
         // Largest duty inside the ceiling, not just the next duty: at a
         // 108-count period duty 1 reaches 309_259 uV and duty 2 exceeds it.
         let mut exact = *sram;
+        exact.frequency_hz = 0;
+        assert_eq!(exact.pwm_period(), None);
         exact.frequency_hz = VID_PWM_SOURCE_HZ / 108;
         assert_eq!(exact.pwm_period(), Some(108));
         assert_eq!(exact.pwm_uv(1, 108), Some(309_259));
