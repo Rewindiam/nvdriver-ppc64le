@@ -33,10 +33,15 @@ fn masked_write(
     guard.write(register, (previous & !mask) | (value & mask))
 }
 
+/// The PCIe/PRI bus-fault markers (`0xffffffff`, `0xbad0_0000..=0xbadf_ffff`).
+pub(crate) const fn pri_fault(value: u32) -> bool {
+    value == u32::MAX || value >> 20 == 0xbad
+}
+
 /// Read a register and reject the PCIe/PRI fault markers the original driver treats as an error.
 fn read_pri_status(guard: &mut LockedGpuRegisters, register: u32) -> Result<u32, i32> {
     let value = guard.read(register)?;
-    if value == u32::MAX || value & 0xf000_0000 == 0xbad0_0000 {
+    if pri_fault(value) {
         return Err(-5);
     }
     Ok(value)
@@ -50,14 +55,14 @@ pub(crate) fn reset_pmu(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     masked_write(guard, PMU + 0x048, 3, 0)?;
     guard.write(PMU + 0x014, u32::MAX)?;
     masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, 0)?;
-    let _ = guard.read(PMC_ENABLE)?;
+    let _ = read_pri_status(guard, PMC_ENABLE)?;
     masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, PMC_ENABLE_PMU)?;
-    let _ = guard.read(PMC_ENABLE)?;
+    let _ = read_pri_status(guard, PMC_ENABLE)?;
     // gm200_flcn_reset_wait_mem_scrubbing: a no-op mask of MAILBOX0, then 10 ms for DMACTL[2:1].
     masked_write(guard, PMU + 0x040, 0, 0)?;
     let mut scrubbed = false;
     for _ in 0..1000 {
-        if guard.read(PMU + 0x10c)? & 6 == 0 {
+        if read_pri_status(guard, PMU + 0x10c)? & 6 == 0 {
             scrubbed = true;
             break;
         }
@@ -66,6 +71,21 @@ pub(crate) fn reset_pmu(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     if !scrubbed {
         return Err(-110);
     }
-    let boot0 = guard.read(0)?;
+    let boot0 = read_pri_status(guard, 0)?;
     guard.write(PMU + 0x084, boot0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pri_fault_rejects_all_ones_and_every_bad_marker() {
+        for value in [u32::MAX, 0xbad0_0000, 0xbad0_1234, 0xbadf_5040, 0xbadf_ffff] {
+            assert!(pri_fault(value), "{value:#x}");
+        }
+        for value in [0, 0x1, 0x0bad_0000, 0xbad_0000, 0x7fff_ffff, 0xc000_0000] {
+            assert!(!pri_fault(value), "{value:#x}");
+        }
+    }
 }

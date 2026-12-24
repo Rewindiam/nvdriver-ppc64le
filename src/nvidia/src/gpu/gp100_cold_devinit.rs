@@ -65,6 +65,10 @@ pub enum PlanError {
     OutsideDmem,
     /// The `pmu_args` pointer chain does not resolve inside the DEVINIT data image.
     ArgumentPointer,
+    /// An application entry point lies outside the IMEM extent its images are loaded into.
+    EntryOutsideImem,
+    /// The init tables and boot scripts overlap in DMEM.
+    OverlappingDestinations,
 }
 
 impl PlanError {
@@ -185,6 +189,8 @@ fn validate_app(app: PmuApplication<'_>, expected: u8, limits: Limits) -> Result
     {
         return Err(PlanError::ImemUnaligned);
     }
+    let mut imem_start = u32::MAX;
+    let mut imem_end = 0u32;
     for (destination, len) in [
         (app.boot_destination, app.boot.bytes.len()),
         (app.code_destination, app.code.bytes.len()),
@@ -195,6 +201,13 @@ fn validate_app(app: PmuApplication<'_>, expected: u8, limits: Limits) -> Result
         if end > limits.imem_bytes {
             return Err(PlanError::OutsideImem);
         }
+        imem_start = imem_start.min(destination);
+        imem_end = imem_end.max(end);
+    }
+    // `pmu_exec` writes `entry` to BOOTVEC and starts the Falcon: it must point into the
+    // image just loaded, not past it (and so not past the IMEM limit either).
+    if app.entry < imem_start || app.entry >= imem_end {
+        return Err(PlanError::EntryOutsideImem);
     }
     let data_end = app
         .data_destination
@@ -254,6 +267,19 @@ pub fn validate(plan: &LoadPlan<'_>, limits: Limits) -> Result<Prepared, PlanErr
     let scripts = data_word(plan.devinit, at(ARG_SCRIPTS)?)?;
     validate_dmem_target(tables, plan.tables_upload.bytes.len(), limits)?;
     validate_dmem_target(scripts, plan.scripts_upload.bytes.len(), limits)?;
+    // Both uploads go to DMEM before the script starts: overlapping spans would let the
+    // second upload overwrite the first.
+    let end = |destination: u32, len: usize| -> Result<u32, PlanError> {
+        let len = u32::try_from(len).map_err(|_| PlanError::DestinationOverflow)?;
+        destination
+            .checked_add(len)
+            .ok_or(PlanError::DestinationOverflow)
+    };
+    let tables_end = end(tables, plan.tables_upload.bytes.len())?;
+    let scripts_end = end(scripts, plan.scripts_upload.bytes.len())?;
+    if tables < scripts_end && scripts < tables_end {
+        return Err(PlanError::OverlappingDestinations);
+    }
     Ok(Prepared { tables, scripts })
 }
 
@@ -860,6 +886,70 @@ mod tests {
         assert_eq!(
             rejected(&rom, LIMITS),
             RunError::BadPlan(PlanError::UnalignedRegion)
+        );
+    }
+
+    #[test]
+    fn rejects_entry_points_outside_the_loaded_imem() {
+        // Both DEVINIT and PRE_OS entries are checked before any reset.
+        for (desc, name) in [(DEVINIT_DESC, "devinit"), (0x480 + 0x200, "pre_os")] {
+            let mut rom = fixture();
+            p32(&mut rom, desc + 8, 0xc000);
+            assert_eq!(
+                rejected(&rom, LIMITS),
+                RunError::BadPlan(PlanError::EntryOutsideImem),
+                "{name}: entry at the IMEM limit"
+            );
+            p32(&mut rom, desc + 8, 0x200);
+            assert_eq!(
+                rejected(&rom, LIMITS),
+                RunError::BadPlan(PlanError::EntryOutsideImem),
+                "{name}: entry right after the loaded images"
+            );
+            // The entry at the start of the image stays accepted.
+            p32(&mut rom, desc + 8, 0);
+            let mut plan = gp100_vbios_devinit::empty_plan(&rom);
+            gp100_vbios_devinit::parse_into(&rom, &mut plan).unwrap();
+            assert!(
+                validate(&plan, LIMITS).is_ok(),
+                "{name}: entry at the image start"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_overlapping_tables_and_scripts_destinations() {
+        let mut rom = fixture();
+        // Scripts moved from 0x500 to 0x400: same span as the tables.
+        p32(&mut rom, DEVINIT_DATA + 0x50, 0x400);
+        assert_eq!(
+            rejected(&rom, LIMITS),
+            RunError::BadPlan(PlanError::OverlappingDestinations)
+        );
+        // Scripts start inside the tables' DWORD-rounded span (0x400..0x408).
+        p32(&mut rom, DEVINIT_DATA + 0x50, 0x404);
+        assert_eq!(
+            rejected(&rom, LIMITS),
+            RunError::BadPlan(PlanError::OverlappingDestinations)
+        );
+        // Tables moved into the scripts' span (scripts at 0x500..0x508).
+        p32(&mut rom, DEVINIT_DATA + 0x50, 0x500);
+        p32(&mut rom, DEVINIT_DATA + 0x48, 0x504);
+        assert_eq!(
+            rejected(&rom, LIMITS),
+            RunError::BadPlan(PlanError::OverlappingDestinations)
+        );
+        // Adjacent, non-overlapping spans remain accepted.
+        p32(&mut rom, DEVINIT_DATA + 0x48, 0x500);
+        p32(&mut rom, DEVINIT_DATA + 0x50, 0x508);
+        let mut t = Mock {
+            done_after: Some(1),
+            ..Mock::default()
+        };
+        assert_eq!(
+            run(&rom, PostState::Required, LIMITS, &mut t),
+            Ok(0),
+            "back-to-back destinations are valid"
         );
     }
 
