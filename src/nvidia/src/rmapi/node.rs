@@ -2599,6 +2599,202 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // `Ok(None)`: the engine has no per-space native root; keep the shared root.
             Ok(None) => status::OK,
             Err(st) => st,
+    /// Upper VA limit of the target space: an explicit space keeps its geometry, a device
+    /// default space its `VASPACE_SIZE` limit, otherwise the architecture VA limit.
+    #[inline(never)]
+    fn space_limit_for_map(
+        &self,
+        client: u32,
+        va_space_handle: u32,
+        dev_handle: u32,
+        dma: u32,
+    ) -> u64 {
+        if va_space_handle != 0 {
+            self.classes
+                .space(client, va_space_handle)
+                .map_or(crate::mmu::v2_map::VA_LIMIT, |space| space.limit)
+        } else {
+            // The same device precedence as the page-directory and space-ID resolvers:
+            // an explicit Device, else the DMA/virtual object's ancestor Device, else
+            // the VA space's. A subdevice handle is not a Device and is skipped.
+            self.classes
+                .space_device(client, dev_handle, dma, va_space_handle)
+                .map_or(crate::mmu::v2_map::VA_LIMIT, |device| {
+                    if device.default_va_limit != 0 {
+                        device.default_va_limit
+                    } else {
+                        crate::mmu::v2_map::VA_LIMIT
+                    }
+                })
+        }
+    }
+
+    /// VA for `NV_ESC_RM_MAP_MEMORY_DMA` without a fixed offset: reserves the fixed
+    /// range transactionally when `fixed_va` is given, otherwise asks for a fresh
+    /// dynamic VA from the space allocator and then the fallback allocator. `None`
+    /// when no VA is available (`NO_MEMORY`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_dma_va_for_map(
+        &mut self,
+        client: u32,
+        va_space_handle: u32,
+        dma: u32,
+        handle: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        shared_gpu: Option<(u32, u64)>,
+        space_limit: u64,
+        map_len_for_va: u64,
+        map_len_aligned: u64,
+        fixed_va: Option<u64>,
+        virt_unranged: bool,
+        video_or_system: bool,
+    ) -> Option<(u64, Option<(usize, Option<memory::DmaMapping>)>)> {
+        let is_gsp = self
+            .gpus
+            .facts(gpu)
+            .is_some_and(|f| f.is_gsp_rm() || f.uses_gsp_rm());
+        if let Some(va_raw) = fixed_va {
+            let aligned = va_raw & !0xfff;
+            let tracked = self.classes.memory.record_dma_va_transactional(
+                client,
+                va_space_handle,
+                dma,
+                handle,
+                aligned,
+                map_len_for_va,
+                map_len_aligned,
+                virt_unranged,
+                shared_gpu,
+            )?;
+            return Some((aligned, Some(tracked)));
+        }
+        // Dynamic `0x70` (`NV01_MEMORY_VIRTUAL`) or un-ranged DMA handle without
+        // `NVOS46_FLAGS_DMA_OFFSET_FIXED`: `dmaOffset` is output-only (may contain
+        // uninitialized stack bytes), so always allocate a fresh non-overlapping VA.
+        if let Some((alloc_va, slot)) = self.classes.alloc_dma_va(
+            client,
+            va_space_handle,
+            dma,
+            handle,
+            gpu,
+            space_pdb,
+            space_id,
+            map_len_for_va,
+            map_len_aligned,
+            shared_gpu,
+            space_limit,
+            is_gsp,
+        ) {
+            return Some((alloc_va, Some((slot, None))));
+        }
+        let dma_align = if map_len_for_va >= memory::PAGE_2M && video_or_system {
+            memory::PAGE_2M
+        } else {
+            0x1_0000
+        };
+        let alloc_va = self.classes.alloc_space_dma_va(
+            gpu,
+            self.classes.space_is_explicit_new(client, va_space_handle),
+            space_pdb,
+            space_id,
+            map_len_for_va,
+            dma_align,
+            space_limit,
+            is_gsp,
+        )?;
+        Some((alloc_va, None))
+    }
+
+    /// Whether a dynamic mapping has a VA in the window that
+    /// [`Self::allocate_dma_va_for_map`] searches first (the bounded dynamic window, then the
+    /// lower fallback window) and `dma_mappings` can hold the mapping. The bounded check
+    /// mirrors `alloc_dma_va` without changing the VA table, the fallback check calls the
+    /// read-only allocator and the slot is reserved up front so `insert_dma_mapping` cannot
+    /// fail on slab growth; the answer holds for the allocation that follows.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn promotion_va_available(
+        &mut self,
+        client: u32,
+        va_space_handle: u32,
+        dma: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        space_limit: u64,
+        map_len_for_va: u64,
+    ) -> bool {
+        let is_gsp = self
+            .gpus
+            .facts(gpu)
+            .is_some_and(|f| f.is_gsp_rm() || f.uses_gsp_rm());
+        let shared_gpu = match self.gpus.facts(gpu) {
+            Some(f) if f.uses_gsp_rm() => None,
+            _ => Some((gpu, space_pdb)),
+        };
+        let va_available = if self.classes.dma_va_available(
+            client,
+            va_space_handle,
+            dma,
+            gpu,
+            space_pdb,
+            space_id,
+            map_len_for_va,
+            shared_gpu,
+            space_limit,
+            is_gsp,
+        ) {
+            true
+        } else {
+            // Promotion runs only for a system-memory backing: `video_or_system` is true.
+            let dma_align = if map_len_for_va >= memory::PAGE_2M {
+                memory::PAGE_2M
+            } else {
+                0x1_0000
+            };
+            self.classes
+                .alloc_space_dma_va(
+                    gpu,
+                    self.classes.space_is_explicit_new(client, va_space_handle),
+                    space_pdb,
+                    space_id,
+                    map_len_for_va,
+                    dma_align,
+                    space_limit,
+                    is_gsp,
+                )
+                .is_some()
+        };
+        va_available && self.classes.memory.reserve_dma_va_slot()
+    }
+
+    /// A fixed mapping span beyond the selected space (or beyond its ranged virtual object)
+    /// must fail with `INVALID_ARGUMENT` even when another client holds that VA in the shared
+    /// directory (the recorded reservation's overlap check would otherwise answer
+    /// `NO_MEMORY`). An unrepresentable `base + len` keeps the previous `NO_MEMORY` answer
+    /// from the reservation itself.
+    #[inline(never)]
+    fn fixed_va_out_of_bounds(
+        fixed_va: Option<u64>,
+        map_len_aligned: u64,
+        space_limit: u64,
+        range_last: u64,
+    ) -> bool {
+        let Some(va) = fixed_va else {
+            return false;
+        };
+        let aligned = va & !0xfff;
+        if map_len_aligned != 0 {
+            aligned.checked_add(map_len_aligned).is_some_and(|va_end| {
+                va_end > crate::mmu::v2_map::VA_LIMIT
+                    || va_end - 1 > space_limit
+                    || va_end - 1 > range_last
+            })
+        } else {
+            aligned >= crate::mmu::v2_map::VA_LIMIT || aligned > space_limit
         }
     }
 
@@ -2789,17 +2985,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             avail
         };
-        if req_map != 0
-            && gpu == phys_gpu
-            && handle == mem_h
-            && matches!(mem.backing, Backing::System { .. })
-            && let Some(heap) = self.gpus.facts(gpu).and_then(|f| f.video)
-            && let Some(ce) = engine.eviction_engine(gpu)
-            && let Some(local) = self.classes.promote_before_map(os, ce, mem, heap)
-        {
-            mem.backing = local;
-        }
-        let backing = mem.backing;
         let Some(map_len) = req_map.checked_add(pte_adjust) else {
             return status::INVALID_ARGUMENT;
         };
@@ -2932,58 +3117,77 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         let map_len_for_va = map_len_aligned.max(0x1000);
-        let (va_aligned, dma_va_slot) = if let Some(va_raw) = fixed_va {
-            let aligned = va_raw & !0xfff;
-            let Some(tracked) = self.classes.memory.record_dma_va_transactional(
-                client,
-                va_space_handle,
-                dma,
-                handle,
-                aligned,
-                map_len_for_va,
-                map_len_aligned,
-                virt_range.is_none(),
-                shared_gpu,
-            ) else {
-                return status::NO_MEMORY;
-            };
-            (aligned, Some(tracked))
-        } else {
-            // Dynamic `0x70` (`NV01_MEMORY_VIRTUAL`) or un-ranged DMA handle without
-            // `NVOS46_FLAGS_DMA_OFFSET_FIXED`: `dmaOffset` is output-only (may contain
-            // uninitialized stack bytes), so always allocate a fresh non-overlapping VA.
-            if let Some((alloc_va, slot)) = self.classes.alloc_dma_va(
-                client,
-                va_space_handle,
-                dma,
-                handle,
-                gpu,
-                space_pdb,
-                space_id,
-                map_len_for_va,
-                map_len_aligned,
-                shared_gpu,
-            ) {
-                (alloc_va, Some((slot, None)))
+        let space_limit = self.space_limit_for_map(client, va_space_handle, dev_handle, dma);
+        if Self::fixed_va_out_of_bounds(
+            fixed_va,
+            map_len_aligned,
+            space_limit,
+            virt_range.map_or(u64::MAX, |range| range.last),
+        ) {
+            return status::INVALID_ARGUMENT;
+        }
+        // A fixed mapping is bounded by `fixed_va_out_of_bounds` and its range end is checked
+        // here too; it promotes before the reservation, which pins the memory handle
+        // (`free_place` refuses the target once a DmaMapping names it). A dynamic mapping
+        // promotes only once the bounded search or the lower fallback window has a VA and
+        // `dma_mappings` has a slot for the mapping (reserved by `promotion_va_available`),
+        // so a mapping that ends in NO_MEMORY does not promote.
+        if req_map != 0
+            && gpu == phys_gpu
+            && handle == mem_h
+            && matches!(mem.backing, Backing::System { .. })
+        {
+            // The fixed path reserves its mapping record next, the dynamic path chooses a
+            // VA first: in both cases a `dma_mappings` slot is reserved before the
+            // promotion, so a failed map does not leave the object promoted.
+            let storage_ready = if fixed_va.is_some() {
+                self.classes.memory.reserve_dma_va_slot()
             } else {
-                let dma_align = if map_len_for_va >= memory::PAGE_2M
-                    && matches!(backing, Backing::Video { .. } | Backing::System { .. })
-                {
-                    memory::PAGE_2M
-                } else {
-                    0x1_0000
-                };
-                (
-                    self.classes.alloc_space_dma_va(
-                        gpu,
-                        space_pdb,
-                        space_id,
-                        map_len_for_va,
-                        dma_align,
-                    ),
-                    None,
+                self.promotion_va_available(
+                    client,
+                    va_space_handle,
+                    dma,
+                    gpu,
+                    space_pdb,
+                    space_id,
+                    space_limit,
+                    map_len_for_va,
                 )
+            };
+            if storage_ready
+                && let Some(heap) = self.gpus.facts(gpu).and_then(|f| f.video)
+                && let Some(ce) = engine.eviction_engine(gpu)
+                && let Some(local) = self.classes.promote_before_map(os, ce, mem, heap)
+            {
+                mem.backing = local;
             }
+        }
+        let backing = mem.backing;
+        if map_len_aligned != 0
+            && !matches!(
+                backing,
+                Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
+            )
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some((va_aligned, dma_va_slot)) = self.allocate_dma_va_for_map(
+            client,
+            va_space_handle,
+            dma,
+            handle,
+            gpu,
+            space_pdb,
+            space_id,
+            shared_gpu,
+            space_limit,
+            map_len_for_va,
+            map_len_aligned,
+            fixed_va,
+            virt_range.is_none(),
+            matches!(backing, Backing::Video { .. } | Backing::System { .. }),
+        ) else {
+            return status::NO_MEMORY;
         };
         let rollback_va_table = |this: &mut Self| {
             if let Some((slot, prev)) = dma_va_slot {
@@ -3007,11 +3211,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 rollback_va_table(self);
                 return status::INVALID_ARGUMENT;
             };
-            if va_end > crate::mmu::v2_map::VA_LIMIT {
+            if va_end > crate::mmu::v2_map::VA_LIMIT || va_end.saturating_sub(1) > space_limit {
                 rollback_va_table(self);
                 return status::INVALID_ARGUMENT;
             }
-        } else if va_aligned >= crate::mmu::v2_map::VA_LIMIT {
+        } else if va_aligned >= crate::mmu::v2_map::VA_LIMIT || va_aligned > space_limit {
             rollback_va_table(self);
             return status::INVALID_ARGUMENT;
         }
@@ -6229,6 +6433,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -6287,6 +6492,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -6875,6 +7081,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -9774,6 +9981,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -10539,6 +10747,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -10599,6 +10808,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -10625,6 +10835,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -10815,6 +11026,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -10896,6 +11108,7 @@ mod version_negotiation_tests {
                     va_mode: 0,
                     va_plain: false,
                     default_va_geometry: false,
+                    default_va_limit: 0,
                     dma_offset: 0,
                     dma_limit: 0,
                     default_pdb: None,
@@ -10922,6 +11135,7 @@ mod version_negotiation_tests {
                     va_mode: 0,
                     va_plain: false,
                     default_va_geometry: false,
+                    default_va_limit: 0,
                     dma_offset: 0,
                     dma_limit: 0,
                     default_pdb: None,
