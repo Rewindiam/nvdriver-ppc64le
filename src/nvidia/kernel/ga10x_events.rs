@@ -2267,7 +2267,12 @@ pub(crate) fn retry(
         if e.pci.load(Ordering::Acquire).is_null() {
             continue;
         }
-        if let Some((gpu, p)) = crate::gp100_events::take_pending(&e.gpu, &e.on, &e.pending) {
+        if let Some((gpu, p)) = crate::gp100_events::take_pending_generation(
+            &e.gpu,
+            &e.on,
+            &e.pending,
+            &e.generation,
+        ) {
             post_now(gpu, p);
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
@@ -2644,6 +2649,9 @@ struct Gv100 {
     ce_bit: [u32; 9],
     pending: AtomicU32,
     on: AtomicBool,
+    /// Incremented whenever the entry is (re)bound or its owner closed, so a deferred snapshot
+    /// that swapped `pending` around the change drops the word instead of restoring it.
+    generation: AtomicU32,
     stuck: AtomicU32,
     /// Interrupts that left PFIFO pending: start of the window (ns) and their number in it.
     fifo_left_start: AtomicU64,
@@ -2670,6 +2678,7 @@ const GV100_EMPTY: core::cell::UnsafeCell<Gv100> = core::cell::UnsafeCell::new(G
     ce_bit: [u32::MAX; 9],
     pending: AtomicU32::new(0),
     on: AtomicBool::new(false),
+    generation: AtomicU32::new(0),
     stuck: AtomicU32::new(0),
     fifo_left_start: AtomicU64::new(0),
     fifo_left: AtomicU32::new(0),
@@ -3068,6 +3077,7 @@ fn gv100_entry(pci: *mut c_void, gpu: u32) -> Option<&'static mut Gv100> {
         let e = unsafe { &mut *cell.get() };
         if e.pci.load(Ordering::Acquire) == pci {
             e.gpu.store(gpu, Ordering::Release);
+            e.generation.fetch_add(1, Ordering::AcqRel);
             e.ptop();
             return Some(e);
         }
@@ -3084,6 +3094,7 @@ fn gv100_entry(pci: *mut c_void, gpu: u32) -> Option<&'static mut Gv100> {
             .is_ok()
         {
             e.gpu.store(gpu, Ordering::Release);
+            e.generation.fetch_add(1, Ordering::AcqRel);
             e.ptop();
             return Some(e);
         }
@@ -3105,6 +3116,7 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
             continue;
         }
         e.on.store(false, Ordering::Release);
+        e.generation.fetch_add(1, Ordering::AcqRel);
         e.pending.store(0, Ordering::Release);
         // no device name: the PCI token may be gone with the owner's reference
         ga10x_gsp::note(
@@ -3953,26 +3965,64 @@ mod tests {
 #[cfg(test)]
 mod retry_race_tests {
     use super::*;
-    use core::sync::atomic::AtomicU32;
 
+    /// GV100 compatibility path: a generation change between the generation load and the swap
+    /// (a stop/start or owner close inside the window) discards the combined word instead of
+    /// restoring it into the new activation; a stable generation still delivers its word.
     #[test]
-    fn take_pending_posts_only_while_events_are_on() {
+    fn gv100_take_pending_drops_word_across_generation_change() {
         let gpu = AtomicU32::new(7);
         let on = AtomicBool::new(true);
         let pending = AtomicU32::new(0x3);
+        let generation = AtomicU32::new(1);
         assert_eq!(
-            crate::gp100_events::take_pending(&gpu, &on, &pending),
+            crate::gp100_events::take_pending_generation(&gpu, &on, &pending, &generation),
             Some((7, 0x3))
         );
         assert_eq!(pending.load(Ordering::Acquire), 0);
-        // Events off (a stop raced the swap): the word is not handed to post on GPU 0.
+
+        // Events off: no word is handed to post and the paused owner keeps it.
         on.store(false, Ordering::Release);
         pending.store(0x5, Ordering::Release);
-        assert_eq!(crate::gp100_events::take_pending(&gpu, &on, &pending), None);
         assert_eq!(
-            pending.load(Ordering::Acquire),
-            0x5,
-            "an off path must not discard the word"
+            crate::gp100_events::take_pending_generation(&gpu, &on, &pending, &generation),
+            None
+        );
+        assert_eq!(pending.load(Ordering::Acquire), 0x5);
+
+        // The same activation resumes: its word is delivered to its GPU.
+        on.store(true, Ordering::Release);
+        assert_eq!(
+            crate::gp100_events::take_pending_generation(&gpu, &on, &pending, &generation),
+            Some((7, 0x5))
+        );
+
+        // The generation changes between the generation load and the swap with a combined
+        // old/new word in `pending` (old 0x5 | new 0x8): the swap takes it and the snapshot
+        // drops it, never restoring it into the new activation.
+        pending.store(0x5, Ordering::Release);
+        let got = crate::gp100_events::take_pending_generation_with(
+            &gpu,
+            &on,
+            &pending,
+            &generation,
+            || {
+                generation.fetch_add(1, Ordering::AcqRel);
+                gpu.store(11, Ordering::Release);
+                pending.fetch_or(0x8, Ordering::AcqRel);
+                on.store(false, Ordering::Release);
+                generation.fetch_add(1, Ordering::AcqRel);
+                on.store(true, Ordering::Release);
+            },
+        );
+        assert_eq!(got, None);
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+
+        // A new activation's own word is posted to the new GPU.
+        pending.store(0x6, Ordering::Release);
+        assert_eq!(
+            crate::gp100_events::take_pending_generation(&gpu, &on, &pending, &generation),
+            Some((11, 0x6))
         );
     }
 }

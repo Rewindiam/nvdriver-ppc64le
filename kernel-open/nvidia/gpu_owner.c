@@ -77,6 +77,7 @@ struct nv_rs_gpu_owner {
 #define NV_RS_RUNTIME_FAST_TICK_MS 50
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_SPINLOCK(gp102_events_lock);
+static DEFINE_SPINLOCK(gp100_events_lock);
 static DEFINE_MUTEX(rm_api);
 static DEFINE_MUTEX(gsp_sessions_lock);
 
@@ -2244,6 +2245,10 @@ unsigned long nv_rs_gp102_events_lock(void)
 { unsigned long flags;spin_lock_irqsave(&gp102_events_lock,flags);return flags; }
 void nv_rs_gp102_events_unlock(unsigned long flags)
 { spin_unlock_irqrestore(&gp102_events_lock,flags); }
+unsigned long nv_rs_gp100_events_lock(void)
+{ unsigned long flags;spin_lock_irqsave(&gp100_events_lock,flags);return flags; }
+void nv_rs_gp100_events_unlock(unsigned long flags)
+{ spin_unlock_irqrestore(&gp100_events_lock,flags); }
 static struct workqueue_struct *cleanup_queue;
 static atomic_t pending_owners = ATOMIC_INIT(0);
 static atomic_t cleanup_retries = ATOMIC_INIT(0);

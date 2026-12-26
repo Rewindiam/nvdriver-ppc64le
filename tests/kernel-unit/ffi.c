@@ -219,6 +219,20 @@ static u32 fixture_gp102_events_mask;
 void fixture_gp102_events_set(u32 mask) { fixture_gp102_events_mask = mask; }
 u32 nv_rs_gp102_events(void) { return fixture_gp102_events_mask; }
 
+static pthread_mutex_t gp100_events_lock = PTHREAD_MUTEX_INITIALIZER;
+size_t nv_rs_gp100_events_lock(void)
+{
+    if (pthread_mutex_lock(&gp100_events_lock))
+        abort();
+    return 0;
+}
+
+void nv_rs_gp100_events_unlock(size_t flags)
+{
+    if (flags || pthread_mutex_unlock(&gp100_events_lock))
+        abort();
+}
+
 /* The waits of the code under test do not sleep; the clock counts them as if they had. */
 static u64 fixture_waited_ns;
 void fixture_clock_advance(u64 ns) { fixture_waited_ns += ns; }
@@ -532,12 +546,18 @@ static int fixture_gp102_ee_rc;
 static u32 fixture_gp102_ee_posts;
 static u32 fixture_gp102_ee_last_mask;
 static u32 fixture_gp102_ee_later;
+static void (*fixture_gp102_ee_hook)(void);
 void fixture_gp102_engine_events_set(int rc)
 {
     fixture_gp102_ee_rc = rc;
     fixture_gp102_ee_posts = 0;
     fixture_gp102_ee_last_mask = 0;
     fixture_gp102_ee_later = 0;
+    fixture_gp102_ee_hook = NULL;
+}
+void fixture_gp102_engine_events_hook(void (*hook)(void))
+{
+    fixture_gp102_ee_hook = hook;
 }
 void fixture_gp102_engine_events_counts(u32 *posts, u32 *last_mask, u32 *later)
 {
@@ -550,6 +570,11 @@ int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
     (void)gpu;
     fixture_gp102_ee_posts++;
     fixture_gp102_ee_last_mask = mask;
+    if (fixture_gp102_ee_hook) {
+        void (*hook)(void) = fixture_gp102_ee_hook;
+        fixture_gp102_ee_hook = NULL;
+        hook();
+    }
     return fixture_gp102_ee_rc;
 }
 void nv_rs_rmapi_engine_events_later(void) { fixture_gp102_ee_later++; }
@@ -1623,6 +1648,11 @@ unsigned fixture_access_count(void)
 {
     return access_count;
 }
+void fixture_access_reset(void);
+void fixture_access_reset(void)
+{
+    access_count = 0;
+}
 /* The `i`th access of the log; false past its end. */
 bool fixture_access(unsigned i, u32 *kind, u64 *offset, u32 *value);
 bool fixture_access(unsigned i, u32 *kind, u64 *offset, u32 *value)
@@ -2133,7 +2163,9 @@ static bool fixture_gp100_cold_post;
 void fixture_gp100_cold_post_set(bool value) { fixture_gp100_cold_post = value; }
 bool nv_rs_gp100_cold_post(void) { return fixture_gp100_cold_post; }
 u32 nv_rs_gp100_cold_fb(void) { return 0; }
-u32 nv_rs_gp100_events(void) { return 0; }
+static u32 fixture_gp100_events_mask;
+void fixture_gp100_events_set(u32 mask) { fixture_gp100_events_mask = mask; }
+u32 nv_rs_gp100_events(void) { return fixture_gp100_events_mask; }
 static bool fixture_gp100_signed_gr;
 void fixture_gp100_signed_gr_set(bool on) { fixture_gp100_signed_gr = on; }
 bool nv_rs_gp100_signed_gr(void) { return fixture_gp100_signed_gr; }

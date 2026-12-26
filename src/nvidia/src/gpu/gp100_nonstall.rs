@@ -520,24 +520,36 @@ pub fn service_and_rearm<B: Bar0>(
     if stall_mask == 0 {
         return r;
     }
-    while r.services < rounds {
+    while !r.enabled && r.services < rounds {
         service(io);
-        r.services += 1;
-        let p = io.rd(PMC_INTR_STALL);
-        if p != u32::MAX && p & stall_mask != 0 {
-            r.races += 1;
-            continue;
-        }
-        io.wr(PMC_INTR_EN_SET_STALL, stall_mask);
-        let p = io.rd(PMC_INTR_STALL);
-        if p == u32::MAX || p & stall_mask == 0 {
-            r.enabled = true;
-            return r;
-        }
-        io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
-        r.races += 1;
+        service_and_rearm_after_service(io, stall_mask, &mut r);
     }
     r
+}
+
+/// One step of [`service_and_rearm`] after the `service` call: counts it, reads
+/// `NV_PMC_INTR(0)`, and either leaves the bit masked (pending again, a race to service
+/// again), enables it (`enabled = true` when still clear after the write) or takes it back
+/// and counts another race. Split out so the caller may run the service under the RM API
+/// node lock outside its interrupt-state spinlock and only this register part inside it.
+pub fn service_and_rearm_after_service<B: Bar0>(io: &mut B, stall_mask: u32, r: &mut Rearm) {
+    if stall_mask == 0 {
+        return;
+    }
+    r.services += 1;
+    let p = io.rd(PMC_INTR_STALL);
+    if p != u32::MAX && p & stall_mask != 0 {
+        r.races += 1;
+        return;
+    }
+    io.wr(PMC_INTR_EN_SET_STALL, stall_mask);
+    let p = io.rd(PMC_INTR_STALL);
+    if p == u32::MAX || p & stall_mask == 0 {
+        r.enabled = true;
+        return;
+    }
+    io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
+    r.races += 1;
 }
 
 /// `note::FIRST_PARK`.
