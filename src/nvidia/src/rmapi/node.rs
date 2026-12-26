@@ -11,7 +11,7 @@ use crate::inventory;
 use crate::mmu::ramin::Aperture;
 use crate::resources;
 use crate::rmapi::cache::{self, ControlCache, SYSTEM_INSTANCE};
-use crate::rmapi::channel::{self, Engine, NoEngine};
+use crate::rmapi::channel::{self, Engine, NoEngine, PageDir};
 use crate::rmapi::client::{self, AttachedGpu, ProbedGpu, SystemView, UserWrites};
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::escape::{self, Route};
@@ -2272,6 +2272,60 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Resolves the per-space native root for an explicit `native_default_root` VA space after
+    /// the request was validated; records the root on the space so sparse cleanup and teardown
+    /// find it. Out of line to keep `map_memory_dma`'s frame bounded.
+    #[inline(never)]
+    fn reserve_native_space_pdb(
+        &mut self,
+        client: u32,
+        va_space_handle: u32,
+        space_id: u64,
+        space_pdb: u64,
+        gpu: u32,
+        engine: &mut dyn Engine,
+    ) -> Result<u64, NvStatus> {
+        if space_pdb != 0
+            || va_space_handle == 0
+            || !self
+                .classes
+                .space(client, va_space_handle)
+                .is_some_and(|s| s.native_default_root)
+        {
+            return Ok(space_pdb);
+        }
+        let space_gpu = self
+            .classes
+            .find(client, va_space_handle)
+            .map(|e| e.gpu_id)
+            .or_else(|| {
+                self.classes
+                    .ancestor_device(client, va_space_handle)
+                    .map(|d| d.gpu_id)
+            })
+            .unwrap_or(0);
+        if space_gpu != 0 && space_gpu != gpu {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        match engine.native_space_pdb(space_gpu, space_id) {
+            Ok(Some(pdb)) => {
+                let _ = self.classes.set_split_vas_directory(
+                    client,
+                    va_space_handle,
+                    Some(PageDir {
+                        address: pdb,
+                        entries: 0,
+                        sysmem: false,
+                    }),
+                );
+                Ok(pdb)
+            }
+            // `Ok(None)`: the engine has no per-space native root; keep the shared root.
+            Ok(None) => Ok(space_pdb),
+            Err(st) => Err(st),
+        }
+    }
+
     /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes, [`nvos46`]).
     fn map_memory_dma(
         &mut self,
@@ -2340,12 +2394,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }) => (space, range, pte_kind, sparse),
                 _ => (0, None, 0, false),
             };
-        let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_checked_with_gpu(
-            client,
-            va_space_handle,
-            dev_handle,
-            dma,
-        ) {
+        let (space_dir_gpu, mut space_pdb) = match self
+            .classes
+            .resolve_space_page_dir_checked_with_gpu(client, va_space_handle, dev_handle, dma)
+        {
             Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
             Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
             Ok(None) => (0, 0),
@@ -2458,6 +2510,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
+        // P0-3: on a pre-GSP GPU an explicit native space (`native_default_root`) gets its own
+        // root page directory in VRAM instead of sharing the GPU default root, so two clients
+        // cannot collide at the same VA (0x51 NO_MEMORY in the shared default root). This runs
+        // before any VA accounting so records key `(gpu, space_pdb)` per space.
+        space_pdb = match self.reserve_native_space_pdb(
+            client,
+            va_space_handle,
+            space_id,
+            space_pdb,
+            gpu,
+            engine,
+        ) {
+            Ok(pdb) => pdb,
+            Err(st) => return st,
+        };
         // Without GSP-RM, scope cross-client overlap checks to the target hardware page
         // directory: `(gpu, 0)` is the shared default directory, while `(gpu, space_pdb)`
         // isolates independent externally-owned UVM page directories.
