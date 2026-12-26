@@ -17,7 +17,7 @@ use crate::rmapi::client::{self, AttachedGpu, ProbedGpu, SystemView, UserWrites}
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::escape::{self, Route};
 use crate::rmapi::event;
-use crate::rmapi::gpu::{Bound, CeState, DmaMapRecord, GpuClasses, Kind};
+use crate::rmapi::gpu::{Bound, CeState, DmaMapRecord, DmaVaPolicy, GpuClasses, Kind};
 use crate::rmapi::memory::{self, Backing, MappingContext, NoOs, OsDescPin, OsMemory};
 use crate::rmapi::providers::class_db::{self, DisplayFuse};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
@@ -2623,7 +2623,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     if device.default_va_limit != 0 {
                         device.default_va_limit
                     } else {
-                        crate::mmu::v2_map::VA_LIMIT
+                        self.gpus
+                            .facts(device.gpu_id)
+                            .map_or(crate::mmu::v2_map::VA_LIMIT, |facts| {
+                                facts.default_space().limit
+                            })
                     }
                 })
         }
@@ -2652,10 +2656,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         virt_unranged: bool,
         video_or_system: bool,
     ) -> Option<(u64, Option<(usize, Option<memory::DmaMapping>)>)> {
-        let is_gsp = self
-            .gpus
-            .facts(gpu)
-            .is_some_and(|f| f.is_gsp_rm() || f.uses_gsp_rm());
+        let policy = DmaVaPolicy::new(self.gpus.facts(gpu), gpu, space_pdb);
         if let Some(va_raw) = fixed_va {
             let aligned = va_raw & !0xfff;
             let tracked = self.classes.memory.record_dma_va_transactional(
@@ -2686,15 +2687,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             map_len_aligned,
             shared_gpu,
             space_limit,
-            is_gsp,
+            policy.is_gsp,
         ) {
             return Some((alloc_va, Some((slot, None))));
         }
-        let dma_align = if map_len_for_va >= memory::PAGE_2M && video_or_system {
-            memory::PAGE_2M
-        } else {
-            0x1_0000
-        };
+        let dma_align = DmaVaPolicy::fallback_align(map_len_for_va, video_or_system);
         let alloc_va = self.classes.alloc_space_dma_va(
             gpu,
             self.classes.space_is_explicit_new(client, va_space_handle),
@@ -2703,7 +2700,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             map_len_for_va,
             dma_align,
             space_limit,
-            is_gsp,
+            policy.is_gsp,
         )?;
         Some((alloc_va, None))
     }
@@ -2727,14 +2724,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         space_limit: u64,
         map_len_for_va: u64,
     ) -> bool {
-        let is_gsp = self
-            .gpus
-            .facts(gpu)
-            .is_some_and(|f| f.is_gsp_rm() || f.uses_gsp_rm());
-        let shared_gpu = match self.gpus.facts(gpu) {
-            Some(f) if f.uses_gsp_rm() => None,
-            _ => Some((gpu, space_pdb)),
-        };
+        let policy = DmaVaPolicy::new(self.gpus.facts(gpu), gpu, space_pdb);
         let va_available = if self.classes.dma_va_available(
             client,
             va_space_handle,
@@ -2743,18 +2733,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             space_pdb,
             space_id,
             map_len_for_va,
-            shared_gpu,
+            policy.shared_gpu,
             space_limit,
-            is_gsp,
+            policy.is_gsp,
         ) {
             true
         } else {
             // Promotion runs only for a system-memory backing: `video_or_system` is true.
-            let dma_align = if map_len_for_va >= memory::PAGE_2M {
-                memory::PAGE_2M
-            } else {
-                0x1_0000
-            };
+            let dma_align = DmaVaPolicy::fallback_align(map_len_for_va, true);
             self.classes
                 .alloc_space_dma_va(
                     gpu,
@@ -2764,11 +2750,68 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     map_len_for_va,
                     dma_align,
                     space_limit,
-                    is_gsp,
+                    policy.is_gsp,
                 )
                 .is_some()
         };
         va_available && self.classes.memory.reserve_dma_va_slot()
+    }
+
+    /// Whether the shared-directory reservation of a fixed mapping can name `fixed_va`
+    /// without changing the VA table: the same span and cross-client overlap checks
+    /// [`memory::Table::record_dma_va_transactional`] applies later.
+    #[inline(never)]
+    fn fixed_va_available(
+        &self,
+        client: u32,
+        gpu: u32,
+        space_pdb: u64,
+        fixed_va: u64,
+        map_len_for_va: u64,
+    ) -> bool {
+        let policy = DmaVaPolicy::new(self.gpus.facts(gpu), gpu, space_pdb);
+        let aligned = fixed_va & !0xfff;
+        self.classes
+            .memory
+            .dma_va_reservable(client, policy.shared_gpu, aligned, map_len_for_va)
+    }
+
+    /// Whether the space `va_space_handle` names is owned externally (UVM supplies its
+    /// page tables, so the kernel context reservation does not apply).
+    #[inline(never)]
+    fn space_externally_owned(&self, client: u32, va_space_handle: u32) -> bool {
+        va_space_handle != 0
+            && self
+                .classes
+                .space(client, va_space_handle)
+                .is_some_and(|s| s.externally_owned)
+    }
+
+    /// Whether `[va_aligned, va_aligned + map_len_aligned - 1]` falls in a region GSP-RM
+    /// keeps for itself: the split-VAS server range for an un-ranged handle, and the
+    /// kernel context range unless the target space is externally owned.
+    #[inline(never)]
+    fn gsp_reserved_va(
+        &self,
+        va_aligned: u64,
+        map_len_aligned: u64,
+        virt_non_ranged: bool,
+        is_gsp: bool,
+        externally_owned: bool,
+    ) -> bool {
+        if map_len_aligned == 0 || !is_gsp {
+            return false;
+        }
+        let va_end_incl = va_aligned.saturating_add(map_len_aligned - 1);
+        if virt_non_ranged
+            && va_aligned <= memory::GSP_RESERVED_VA_LAST
+            && va_end_incl >= memory::GSP_RESERVED_VA_BASE
+        {
+            return true;
+        }
+        !externally_owned
+            && va_aligned <= 0x0000_00ff_ffff_ffff
+            && va_end_incl >= 0x0000_00f0_0000_0000
     }
 
     /// A fixed mapping span beyond the selected space (or beyond its ranged virtual object)
@@ -3072,21 +3115,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // Without GSP-RM, scope cross-client overlap checks to the target hardware page
         // directory: `(gpu, 0)` is the shared default directory, while `(gpu, space_pdb)`
         // isolates independent externally-owned UVM page directories.
-        let shared_gpu = match self.gpus.facts_mut(gpu) {
-            Some(f) if f.uses_gsp_rm() => None,
-            _ => Some((gpu, space_pdb)),
-        };
-        let (is_gsp_rm, reserves_kernel_ctx_va) =
-            self.gpus.facts_mut(gpu).map_or((false, false), |f| {
-                let gsp = f.is_gsp_rm() || f.uses_gsp_rm();
-                (gsp, gsp || f.is_gv100() || f.arch()[0] >= 0x130)
-            });
-        let externally_owned = va_space_handle != 0
-            && self
-                .classes
-                .space(client, va_space_handle)
-                .is_some_and(|s| s.externally_owned);
-        if !is_gsp_rm && reserves_kernel_ctx_va && !externally_owned {
+        let policy = DmaVaPolicy::new(self.gpus.facts(gpu), gpu, space_pdb);
+        let is_gsp = policy.is_gsp;
+        let reserves_kernel_ctx_va = self.gpus.facts(gpu).is_some_and(|f| {
+            let gsp = f.is_gsp_rm() || f.uses_gsp_rm();
+            gsp || f.is_gv100() || f.arch()[0] >= 0x130
+        });
+        let externally_owned = self.space_externally_owned(client, va_space_handle);
+        if !is_gsp && reserves_kernel_ctx_va && !externally_owned {
             let _ = self.classes.retry_and_check_rm_gr_global_va(
                 engine,
                 client,
@@ -3105,7 +3141,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if Self::rm_reserved_va_conflict(
                 &self.classes,
                 engine,
-                is_gsp_rm,
+                is_gsp,
                 client,
                 va_space_handle,
                 gpu,
@@ -3137,10 +3173,31 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             && handle == mem_h
             && matches!(mem.backing, Backing::System { .. })
         {
-            // The fixed path reserves its mapping record next, the dynamic path chooses a
-            // VA first: in both cases a `dma_mappings` slot is reserved before the
-            // promotion, so a failed map does not leave the object promoted.
-            let storage_ready = if fixed_va.is_some() {
+            // The fixed path validates its VA and reserves its mapping record next, the
+            // dynamic path chooses a VA first: in both cases every check before the
+            // mapping record and a `dma_mappings` slot are settled before the promotion,
+            // so a failed map does not leave the object promoted.
+            let storage_ready = if let Some(va) = fixed_va {
+                if !self.fixed_va_available(client, gpu, space_pdb, va, map_len_for_va) {
+                    return status::NO_MEMORY;
+                }
+                let aligned = va & !0xfff;
+                if self.gsp_reserved_va(
+                    aligned,
+                    map_len_aligned,
+                    virt_range.is_none(),
+                    is_gsp,
+                    self.space_externally_owned(client, va_space_handle),
+                ) {
+                    return status::INVALID_ARGUMENT;
+                }
+                if let Some(end) = aligned.checked_add(map_len_aligned)
+                    && self
+                        .classes
+                        .has_overlapping_quarantined_va(gpu, space_pdb, space_id, aligned, end)
+                {
+                    return status::INVALID_ARGUMENT;
+                }
                 self.classes.memory.reserve_dma_va_slot()
             } else {
                 self.promotion_va_available(
@@ -3179,7 +3236,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu,
             space_pdb,
             space_id,
-            shared_gpu,
+            policy.shared_gpu,
             space_limit,
             map_len_for_va,
             map_len_aligned,
@@ -3225,7 +3282,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         if map_len_aligned != 0 && reserves_kernel_ctx_va {
             let va_end_incl = va_aligned.saturating_add(map_len_aligned - 1);
-            if is_gsp_rm
+            if is_gsp
                 && virt_range.is_none()
                 && va_aligned <= 0x1_1fff_ffff
                 && va_end_incl >= 0x1_0000_0000
@@ -3237,7 +3294,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 && Self::rm_reserved_va_conflict(
                     &self.classes,
                     engine,
-                    is_gsp_rm,
+                    is_gsp,
                     client,
                     va_space_handle,
                     gpu,
