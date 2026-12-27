@@ -1778,6 +1778,11 @@ pub struct LiveEngine {
     /// explicit `Constructed::New` spaces on pre-GSP GPUs. Stock keeps one root per VA space;
     /// P0-3 isolates clients at equal VAs instead of sharing `rm_default_pdb`.
     pub native_space_pdbs: KernelVec<(u64, u64)>,
+    /// Native space roots whose global-context map failed and whose partial tree could not
+    /// be retired yet (`(space_id, pdb_phys)`). They are not usable page directories: a
+    /// retry of `ensure_native_space_pdb` completes the retirement, recycles the root and
+    /// rebuilds it before returning a root to the caller.
+    pub native_space_pdb_quarantine: KernelVec<(u64, u64)>,
     /// True if the most recent failed default-space map could not confirm rollback of written PTEs.
     pub last_map_unconfirmed: bool,
     /// True if the most recent failed default-space map wrote at least one PTE before failing
@@ -2060,6 +2065,7 @@ impl LiveEngine {
             dummy_page: 0,
             rm_default_pdb: 0,
             native_space_pdbs: KernelVec::new(),
+            native_space_pdb_quarantine: KernelVec::new(),
             last_map_unconfirmed: false,
             last_map_touched_ptes: false,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
@@ -2257,6 +2263,7 @@ impl LiveEngine {
         self.unresolved_pd_migrations.clear_and_free();
         self.external_pd_roots.clear_and_free();
         self.native_space_pdbs.clear_and_free();
+        self.native_space_pdb_quarantine.clear_and_free();
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -3312,11 +3319,27 @@ impl LiveEngine {
         {
             return Ok(Some(pdb));
         }
+        // A previous build of this space failed after its global-context map and could not
+        // retire the partial tree: finish that retirement and recycle the root before a
+        // new root is built. The quarantined root is never returned as a ready directory.
+        if self
+            .native_space_pdb_quarantine
+            .iter()
+            .any(|&(id, _)| id == space_id)
+        {
+            match self.settle_quarantined_native_space_pdb(space_id) {
+                Ok(()) => {}
+                Err(()) => return Err(status::NO_MEMORY),
+            }
+        }
         // Reserve the cache slot before touching the arena so a push failure can never
         // orphan an allocated root (and a reserve failure allocates nothing).
         if !self
             .native_space_pdbs
             .reserve_total(self.native_space_pdbs.len().saturating_add(1))
+            || !self
+                .native_space_pdb_quarantine
+                .reserve_total(self.native_space_pdb_quarantine.len().saturating_add(1))
         {
             return Err(status::NO_MEMORY);
         }
@@ -3364,12 +3387,12 @@ impl LiveEngine {
                 // root page itself is recycled; never rewind `vram_cursor` here because the
                 // mapper can already have returned intermediate page tables to
                 // `free_pt_4k`/`free_pt_8k` or quarantined them. If retirement cannot be
-                // confirmed, keep the cache entry so the root stays owned and a later
-                // release retries the tree retirement.
+                // confirmed, quarantine the root: it stays owned but is not a ready
+                // directory, and a retry finishes its retirement and rebuilds it.
                 if self.retire_native_space_pdb_tree(root) {
                     self.release_block(root);
                 } else {
-                    let _ = self.native_space_pdbs.push((space_id, root));
+                    let _ = self.native_space_pdb_quarantine.push((space_id, root));
                 }
                 return Err(st);
             }
@@ -3400,6 +3423,7 @@ impl LiveEngine {
         if space_id == 0 {
             return;
         }
+        let _ = self.settle_quarantined_native_space_pdb(space_id);
         let Some(pos) = self
             .native_space_pdbs
             .as_slice()
@@ -3426,6 +3450,40 @@ impl LiveEngine {
         if root_bytes == 0x1000 {
             self.release_block(root);
         }
+    }
+
+    /// Finishes the retirement of a quarantined native space root (`space_id`): once the
+    /// tree unlink and TLB invalidation are confirmed the root page is recycled and the
+    /// quarantine entry removed. Returns `Err(())` while retirement stays unconfirmed.
+    #[inline(never)]
+    fn settle_quarantined_native_space_pdb(&mut self, space_id: u64) -> Result<(), ()> {
+        let Some(pos) = self
+            .native_space_pdb_quarantine
+            .as_slice()
+            .iter()
+            .position(|&(id, _)| id == space_id)
+        else {
+            return Ok(());
+        };
+        let (_, root) = self.native_space_pdb_quarantine.as_slice()[pos];
+        let root_bytes = if self.arch_mode.is_maxwell() {
+            0x4000
+        } else {
+            0x1000
+        };
+        if root_bytes == 0x1000 && !self.retire_native_space_pdb_tree(root) {
+            return Err(());
+        }
+        let last = self.native_space_pdb_quarantine.len() - 1;
+        if pos != last {
+            let tail = self.native_space_pdb_quarantine.as_slice()[last];
+            self.native_space_pdb_quarantine.as_mut_slice()[pos] = tail;
+        }
+        let _ = self.native_space_pdb_quarantine.pop();
+        if root_bytes == 0x1000 {
+            self.release_block(root);
+        }
+        Ok(())
     }
 
     /// Reads one intermediate MMU-v2 directory entry of the 4 KiB walk: `Ok(None)` for an
@@ -3723,6 +3781,10 @@ impl LiveEngine {
         (self.rm_default_pdb != 0 && pde3 == self.rm_default_pdb)
             || self
                 .native_space_pdbs
+                .iter()
+                .any(|&(_, pdb)| pde3 != 0 && pdb == pde3)
+            || self
+                .native_space_pdb_quarantine
                 .iter()
                 .any(|&(_, pdb)| pde3 != 0 && pdb == pde3)
     }
@@ -7069,6 +7131,7 @@ impl LiveEngine {
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
         self.native_space_pdbs.clear_and_free();
+        self.native_space_pdb_quarantine.clear_and_free();
         for slot in self.p2p_peers.iter_mut() {
             unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
         }
@@ -8780,6 +8843,7 @@ impl LiveEngine {
         }
         self.rm_default_pdb = 0;
         self.native_space_pdbs.clear_and_free();
+        self.native_space_pdb_quarantine.clear_and_free();
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         if !self.runtime_bar1_reserved && !self.has_retirement_work() {
@@ -9512,6 +9576,7 @@ impl LiveEngine {
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
         self.native_space_pdbs.clear_and_free();
+        self.native_space_pdb_quarantine.clear_and_free();
         self.active = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
@@ -10908,8 +10973,11 @@ impl Engine for LiveEngine {
     }
 
     fn native_space_pdb_cached(&self, _gpu: u32, space_id: u64) -> Option<u64> {
+        // A quarantined root is still owned by this engine until its retirement is
+        // confirmed, so the caller must keep it out of reuse and retry the release.
         self.native_space_pdbs
             .iter()
+            .chain(self.native_space_pdb_quarantine.iter())
             .find(|&&(id, _)| id == space_id)
             .map(|&(_, pdb)| pdb)
     }
@@ -14909,6 +14977,7 @@ impl Engine for LiveEnginePool {
             .and_then(|e| {
                 e.native_space_pdbs
                     .iter()
+                    .chain(e.native_space_pdb_quarantine.iter())
                     .find(|&&(id, _)| id == space_id)
                     .map(|&(_, pdb)| pdb)
             })
@@ -18918,20 +18987,53 @@ mod tests {
         assert_eq!(eng.vram_cursor, 0x1000_0000);
         assert_eq!(eng.free_blocks.as_slice(), &[0x1000_0000]);
 
-        // When that retirement is unconfirmed the root stays cached and owned; a later
-        // release confirms and recycles it.
+        // When that retirement is unconfirmed the root stays owned in quarantine, never in
+        // the ready cache: a later release confirms and recycles it.
         let mut eng = v2_native_test_engine(&mock);
         eng.vram_floor = 0x1000_0000;
         eng.vram_cursor = 0x1000_1000;
         eng.bundle_cb_phys = 0x40_0000;
         mock.with(|m| m.fail_tlb_flush = true);
         assert_eq!(eng.ensure_native_space_pdb(14), Err(status::NO_MEMORY));
-        assert_eq!(eng.native_space_pdbs.as_slice(), &[(14, 0x1000_0000)]);
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(14, 0x1000_0000)]);
+        // The quarantined root is still owned (so it cannot be reused while its
+        // retirement is unconfirmed) but is never reported as a ready directory.
+        assert_eq!(eng.native_space_pdb_cached(0, 14), Some(0x1000_0000));
         assert!(eng.free_blocks.is_empty());
         mock.with(|m| m.fail_tlb_flush = false);
         eng.release_cached_native_space_pdb(14);
+        assert!(eng.native_space_pdb_quarantine.is_empty());
         assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.native_space_pdb_cached(0, 14), None);
         assert_eq!(eng.free_blocks.as_slice(), &[0x1000_0000]);
+
+        // Retrying `ensure_native_space_pdb` on a quarantined root never returns the failed
+        // root as ready: while retirement is unconfirmed the retry fails and keeps it in
+        // quarantine; once confirmed the retry retires it, rebuilds the root (with the
+        // global-context mappings) and returns the rebuilt directory.
+        let mut eng = v2_native_test_engine(&mock);
+        eng.vram_floor = 0x0100_0000;
+        eng.vram_cursor = 0x2000_1000;
+        eng.bundle_cb_phys = 0x40_0000;
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert!(eng.ensure_native_space_pdb(14).is_err());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(14, 0x2000_0000)]);
+        assert_eq!(eng.ensure_native_space_pdb(14), Err(status::NO_MEMORY));
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(14, 0x2000_0000)]);
+        mock.with(|m| m.fail_tlb_flush = false);
+        let rebuilt = eng.ensure_native_space_pdb(14).unwrap().unwrap();
+        assert_ne!(rebuilt, 0);
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(14, rebuilt)]);
+        assert!(eng.native_space_pdb_quarantine.is_empty());
+        assert_eq!(eng.native_space_pdb_cached(0, 14), Some(rebuilt));
+        // The rebuilt root carries the global-context mapping the failed build missed.
+        let (pde2, pde1, pde0, _, pte4k) = v2_tree_of(&mock, rebuilt, GOLDEN_BUNDLE_CB_VA);
+        assert_ne!(pde2, 0);
+        assert_ne!(pde1, 0);
+        assert_ne!(pde0, 0);
+        assert_ne!(pte4k, 0);
         eng.clear_and_free();
     }
 
