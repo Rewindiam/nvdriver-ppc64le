@@ -3340,6 +3340,9 @@ impl LiveEngine {
             || !self
                 .native_space_pdb_quarantine
                 .reserve_total(self.native_space_pdb_quarantine.len().saturating_add(1))
+            || !self
+                .free_blocks
+                .reserve_total(self.free_blocks.len().saturating_add(1))
         {
             return Err(status::NO_MEMORY);
         }
@@ -3438,7 +3441,13 @@ impl LiveEngine {
         } else {
             0x1000
         };
-        if root_bytes == 0x1000 && !self.retire_native_space_pdb_tree(root) {
+        // Reserve the free-list slot before retirement: a failed reservation leaves the
+        // tree linked, so the cache hit in `ensure_native_space_pdb` cannot hand out a
+        // root whose tree was already unlinked.
+        if root_bytes == 0x1000
+            && (!self.free_blocks.reserve_total(self.free_blocks.len().saturating_add(1))
+                || !self.retire_native_space_pdb_tree(root))
+        {
             return;
         }
         let last = self.native_space_pdbs.len() - 1;
@@ -3472,7 +3481,8 @@ impl LiveEngine {
             0x1000
         };
         if root_bytes == 0x1000
-            && (!self.recover_quarantined_native_root_pte_restores(root)
+            && (!self.free_blocks.reserve_total(self.free_blocks.len().saturating_add(1))
+                || !self.recover_quarantined_native_root_pte_restores(root)
                 || !self.retire_native_space_pdb_tree(root))
         {
             return Err(());
@@ -18957,6 +18967,8 @@ mod tests {
         assert_eq!(eng.free_pt_4k.len(), 3);
         assert_eq!(eng.free_pt_8k.len(), 1);
 
+        eng.clear_and_free();
+
         // A root with prepared (uncommitted) map links is refused and keeps its links.
         let mut eng = v2_native_test_engine(&mock);
         let root_b = eng.ensure_native_space_pdb(12).unwrap().unwrap();
@@ -18991,6 +19003,7 @@ mod tests {
         assert!(!eng.free_blocks.as_slice().contains(&root));
         assert_eq!(eng.vram_cursor, cursor_before);
         eng.release_cached_native_space_pdb(21);
+        eng.clear_and_free();
     }
 
     #[test]
@@ -19022,6 +19035,7 @@ mod tests {
         assert!(eng.native_space_pdbs.is_empty());
 
         // A fresh root whose bus flush fails rewinds the bump cursor instead.
+        eng.clear_and_free();
         let mut eng = v2_native_test_engine(&mock);
         let cursor_fresh = eng.vram_cursor;
         mock.with(|m| m.fail_bus_flush_after = Some(m.bus_flushes));
@@ -19032,6 +19046,7 @@ mod tests {
 
         // A failed global-context map retires the (empty) tree and recycles the root page.
         mock.with(|m| m.fail_bus_flush_after = None);
+        eng.clear_and_free();
         let mut eng = v2_native_test_engine(&mock);
         eng.vram_floor = 0x1000_0000;
         eng.vram_cursor = 0x1000_1000;
@@ -19043,6 +19058,7 @@ mod tests {
 
         // When that retirement is unconfirmed the root stays owned in quarantine, never in
         // the ready cache: a later release confirms and recycles it.
+        eng.clear_and_free();
         let mut eng = v2_native_test_engine(&mock);
         eng.vram_floor = 0x1000_0000;
         eng.vram_cursor = 0x1000_1000;
@@ -19066,6 +19082,7 @@ mod tests {
         // root as ready: while retirement is unconfirmed the retry fails and keeps it in
         // quarantine; once confirmed the retry retires it, rebuilds the root (with the
         // global-context mappings) and returns the rebuilt directory.
+        eng.clear_and_free();
         let mut eng = v2_native_test_engine(&mock);
         eng.vram_floor = 0x0100_0000;
         eng.vram_cursor = 0x2000_1000;
@@ -19103,6 +19120,7 @@ mod tests {
         // `MapRollback` restore for the quarantined root. Retrying while that PTE cannot
         // be cleared keeps the root quarantined; once MMIO recovers the retry clears the
         // restore, confirms the invalidation, retires the tree and rebuilds the root.
+        eng.clear_and_free();
         let mut eng = v2_native_test_engine(&mock);
         eng.vram_floor = 0x0100_0000;
         eng.vram_cursor = 0x2000_1000;
@@ -19148,6 +19166,68 @@ mod tests {
             true,
         );
         assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
+        eng.clear_and_free();
+    }
+
+    /// A root whose reuse-list slot cannot be reserved stays owned in the ready cache or the
+    /// quarantine instead of being dropped, and a later release retries and recycles it.
+    #[test]
+    fn native_root_release_keeps_ownership_when_free_list_cannot_grow() {
+        let mock = MockPraminGuard::install();
+        let mut eng = v2_native_test_engine(&mock);
+        let root = eng.ensure_native_space_pdb(16).unwrap().unwrap();
+        let va = 0x2000_0000u64;
+        assert_eq!(
+            eng.map_vram_in_pdb_full(root, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde2, _, _, leaf_slot, _) = v2_tree_of(&mock, root, va);
+        assert_ne!(mock.with(|m| m.read64(pde2)), 0);
+        // Drop the reserved free-list capacity so the release must grow it, then fail
+        // every allocation: the reservation fails before retirement, so the tree stays
+        // linked, the entry stays in the ready cache and the root is not lost.
+        eng.free_blocks.clear_and_free();
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            eng.release_cached_native_space_pdb(16);
+        }
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(16, root)]);
+        assert!(!eng.free_blocks.as_slice().contains(&root));
+        assert_ne!(
+            mock.with(|m| m.read64(root + ((va >> 47) & 0x3) * 8)),
+            0,
+            "a failed free-list reservation must leave the root tree linked"
+        );
+        assert_ne!(mock.with(|m| m.read64(pde2)), 0);
+        assert_ne!(mock.with(|m| m.read64(leaf_slot)), 0);
+        // The retry recycles the root into the reuse list and retires the tree.
+        eng.release_cached_native_space_pdb(16);
+        assert!(eng.native_space_pdbs.is_empty());
+        assert!(eng.free_blocks.as_slice().contains(&root));
+        assert_eq!(mock.with(|m| m.read64(root + ((va >> 47) & 0x3) * 8)), 0);
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), 0);
+        eng.clear_and_free();
+
+        // Same for a quarantined root: while the free list cannot grow the entry stays in
+        // quarantine, and the next settlement recycles it.
+        let mut eng = v2_native_test_engine(&mock);
+        eng.vram_floor = 0x0100_0000;
+        eng.vram_cursor = 0x2000_1000;
+        eng.bundle_cb_phys = 0x40_0000;
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert!(eng.ensure_native_space_pdb(17).is_err());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(17, 0x2000_0000)]);
+        mock.with(|m| m.fail_tlb_flush = false);
+        eng.free_blocks.clear_and_free();
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            eng.release_cached_native_space_pdb(17);
+        }
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(17, 0x2000_0000)]);
+        assert!(eng.free_blocks.is_empty());
+        eng.release_cached_native_space_pdb(17);
+        assert!(eng.native_space_pdb_quarantine.is_empty());
+        assert!(eng.free_blocks.as_slice().contains(&0x2000_0000));
         eng.clear_and_free();
     }
 
