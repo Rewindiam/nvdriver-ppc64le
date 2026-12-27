@@ -4023,6 +4023,7 @@ mod retry_race_tests {
         }
         let paused = AtomicBool::new(false);
         let proceed = AtomicBool::new(false);
+        let closer_started = AtomicBool::new(false);
         let close_done = AtomicBool::new(false);
         let owner_addr = owner as usize;
         let got = std::thread::scope(|scope| {
@@ -4050,21 +4051,28 @@ mod retry_race_tests {
             while !paused.load(Ordering::Acquire) {
                 core::hint::spin_loop();
             }
+            let closer_started = &closer_started;
             let close_done = &close_done;
             let closer = scope.spawn(move || {
+                closer_started.store(true, Ordering::Release);
                 gv100_owner_closed(owner_addr as *mut c_void);
                 close_done.store(true, Ordering::Release);
             });
+            while !closer_started.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
             std::thread::sleep(std::time::Duration::from_millis(50));
-            assert!(
-                !close_done.load(Ordering::Acquire),
-                "owner close must wait for the paused restore window"
-            );
+            let closed_early = close_done.load(Ordering::Acquire);
             proceed.store(true, Ordering::Release);
             let got = consumer.join().unwrap();
             closer.join().unwrap();
-            got
+            (closed_early, got)
         });
+        let (closed_early, got) = got;
+        assert!(
+            !closed_early,
+            "owner close must wait for the paused restore window"
+        );
         assert_eq!(got, None);
         assert!(close_done.load(Ordering::Acquire));
         assert!(e.pci.load(Ordering::Acquire).is_null());

@@ -1196,6 +1196,11 @@ pub(crate) unsafe fn kick_parked(gid: u32) {
 /// could not post are posted now. Pending-word consumption is serialized with every activation
 /// change by `EventsLock`; the word is given up only when the same activation is still on after
 /// the post, and a stopped/reused slot (`pci` or `generation` changed) never receives it back.
+///
+/// `post_now` runs unlocked (it is a blocking RM call, so `EventsLock` cannot span it): a `stop`
+/// or `retry` racing in that window still receives one event for the GPU captured in the
+/// snapshot, never for a slot reused by another GPU. The post is a spurious non-stall RM event
+/// for a GPU that is stopping, and the post-swap check only withholds the `posts` increment.
 pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
     for e in GP100.0.iter() {
         let (pci, gpu, p, gen0) = {
