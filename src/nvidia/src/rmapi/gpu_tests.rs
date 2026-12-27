@@ -29449,6 +29449,255 @@ mod pr10_tests {
         }
     }
 
+    /// A fixed mapping whose span `base + len` overflows `u64` (last byte representable,
+    /// end past the space) is out of bounds: it must fail with `INVALID_ARGUMENT` before
+    /// promoting the displaced object, leaving its backing untouched and adding no mapping
+    /// record.
+    #[test]
+    fn eviction_fixed_va_overflow_span_does_not_promote() {
+        let mut g = v100(0);
+        g.facts = Some(GpuFacts::new(0x1720_00a1, 0x2204_10de, 0x2204_10de, 0xa1));
+        let (mut node, mut os, mut eng, source, dev) = eviction_fixture_dev(g, 0);
+        let who = caller(74, false, 1);
+        let cl = source.client;
+        assert!(node.gpus.facts(source.gpu).is_some_and(|f| f.uses_gsp_rm()));
+        let mut va = [0u8; 24];
+        va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f2, 0x70, &mut va),
+            0
+        );
+        assert_eq!(
+            node.classes.evict_one(&mut os, &mut eng, source.gpu),
+            Ok(true)
+        );
+        let host_backing = node.classes.memory.find(cl, source.handle).unwrap().backing;
+        assert!(matches!(host_backing, Backing::System { .. }));
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        eng.copy_endpoints.clear();
+        let before = (
+            node.classes.memory.dma_mappings.len(),
+            node.classes.memory.dma_mappings.iter().flatten().count(),
+        );
+        let mut dma = [0u8; 0x40];
+        dma[..4].copy_from_slice(&cl.to_le_bytes());
+        dma[4..8].copy_from_slice(&dev.to_le_bytes());
+        dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        dma[12..16].copy_from_slice(&source.handle.to_le_bytes());
+        dma[24..32].copy_from_slice(&source.size.to_le_bytes());
+        dma[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+        dma[0x30..0x38].copy_from_slice(&0xffff_ffff_ffff_f000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            status::INVALID_ARGUMENT.0,
+            "a fixed span with an unrepresentable exclusive end is out of bounds"
+        );
+        assert_eq!(
+            node.classes.memory.find(cl, source.handle).unwrap().backing,
+            host_backing,
+            "an overflowing fixed VA must leave the displaced object in system memory"
+        );
+        assert!(
+            eng.copy_endpoints.is_empty(),
+            "no promotion copy may run on an overflowing fixed VA"
+        );
+        assert_eq!(
+            (
+                node.classes.memory.dma_mappings.len(),
+                node.classes.memory.dma_mappings.iter().flatten().count(),
+            ),
+            before,
+            "the failed mapping must not leave a mapping record"
+        );
+    }
+
+    /// On a GSP-RM target the dynamic DMA VA search and its availability check skip the
+    /// kernel context reservation (`[0xf0_0000_0000, 0xff_ffff_ffff]`): with everything
+    /// below it taken by a `dma_maps` record, the dynamic mapping moves above
+    /// `0xff_ffff_ffff` (the `INVALID_ARGUMENT` at the post-allocation check would
+    /// otherwise waste free VA above the reservation); an externally owned explicit VA
+    /// space keeps the reservation.
+    #[test]
+    fn dynamic_va_skips_gsp_kernel_context_reservation_except_externally_owned() {
+        let mut node = shared_dir_node(1, true);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let who = caller(21, false, 0b11);
+        let cl = root(&mut node, &who);
+        let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+        assert!(node.gpus.facts(gpu).is_some_and(|f| f.uses_gsp_rm()));
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                cl,
+                0x101,
+                CLASS_DEVICE,
+                &mut device_block(cl)
+            ),
+            0
+        );
+        let dir = crate::rmapi::channel::PageDir {
+            address: 0x3000_0000,
+            entries: 512,
+            sysmem: false,
+        };
+        assert_eq!(
+            node.classes
+                .set_device_default_directory(cl, 0x101, Some(dir)),
+            status::OK
+        );
+        let dev_sid = node.classes.device_default_space_id(cl, 0x101);
+        // Occupy every dynamic byte below the kernel context reservation on the default
+        // root `(gpu, pdb 0x3000_0000, dev_sid)` with one pending-cleanup `dma_maps` record.
+        let first_dyn = 0x1_2000_0000u64;
+        let before_ctx = memory::GSP_KERNEL_CTX_VA_BASE - 1;
+        let occupied = before_ctx + 1 - first_dyn;
+        let rec = DmaMapRecord {
+            client: cl,
+            dma: 0x7001,
+            memory: 0x3e01,
+            resolved_mem: 0x3e01,
+            gpu,
+            space_pdb: dir.address,
+            space_id: dev_sid,
+            va: first_dyn,
+            size: occupied,
+            phys_gpu: gpu,
+            phys_size: occupied,
+            phys_backing: None,
+            pending_cleanup: true,
+            hw_mapped: false,
+            mem_mapper_cleanup: false,
+            dma_sparse: false,
+        };
+        assert!(node.classes.reserve_unconfirmed_dma_map(rec).is_some());
+        // A dynamic 64 KiB mapping in the default space skips the kernel context range.
+        let (alloc_va, _slot) = node
+            .classes
+            .alloc_dma_va(
+                cl,
+                0,
+                0x7002,
+                0x3e02,
+                gpu,
+                dir.address,
+                dev_sid,
+                0x1_0000,
+                0x1_0000,
+                None,
+                crate::mmu::v2_map::VA_LIMIT,
+                true,
+                false,
+            )
+            .expect("dynamic VA in the default GSP space");
+        assert_eq!(
+            alloc_va,
+            memory::GSP_KERNEL_CTX_VA_LAST + 1,
+            "dynamic VA must move above the kernel context reservation"
+        );
+        // The availability check agrees: 64 KiB fits above the mapped range, the span up to
+        // `VA_LIMIT` does not, and the call does not change the VA table.
+        let count = node.classes.memory.dma_mappings.iter().flatten().count();
+        assert!(node.classes.dma_va_available(
+            cl,
+            0,
+            0x7003,
+            gpu,
+            dir.address,
+            dev_sid,
+            0x1_0000,
+            None,
+            crate::mmu::v2_map::VA_LIMIT,
+            true,
+            false,
+        ));
+        assert!(!node.classes.dma_va_available(
+            cl,
+            0,
+            0x7003,
+            gpu,
+            dir.address,
+            dev_sid,
+            crate::mmu::v2_map::VA_LIMIT - alloc_va,
+            None,
+            crate::mmu::v2_map::VA_LIMIT,
+            true,
+            false,
+        ));
+        assert_eq!(
+            node.classes.memory.dma_mappings.iter().flatten().count(),
+            count
+        );
+        // An externally owned explicit VA space keeps the kernel context reservation:
+        // the same low occupancy leaves the first free block inside it.
+        let mut ext_p = [0u8; 0x38];
+        ext_p[0x04..0x08]
+            .copy_from_slice(&crate::rmapi::vaspace::FLAG_EXTERNALLY_OWNED.to_le_bytes());
+        let (st, ext_space) = alloc(&mut node, &who, 0x101, 0x90f1, &ext_p);
+        assert_eq!(st, 0);
+        let ext_sid = node.classes.space_id_of(cl, ext_space);
+        assert_ne!(ext_sid, 0);
+        let ext_pdb = 0x5a00_0000u64;
+        assert_eq!(
+            node.classes.set_page_directory(
+                cl,
+                ext_space,
+                Some(crate::rmapi::channel::PageDir {
+                    address: ext_pdb,
+                    entries: 512,
+                    sysmem: false,
+                })
+            ),
+            status::OK
+        );
+        let rec = DmaMapRecord {
+            client: cl,
+            dma: 0x7004,
+            memory: 0x3e04,
+            resolved_mem: 0x3e04,
+            gpu,
+            space_pdb: ext_pdb,
+            space_id: ext_sid,
+            va: first_dyn,
+            size: occupied,
+            phys_gpu: gpu,
+            phys_size: occupied,
+            phys_backing: None,
+            pending_cleanup: true,
+            hw_mapped: false,
+            mem_mapper_cleanup: false,
+            dma_sparse: false,
+        };
+        assert!(node.classes.reserve_unconfirmed_dma_map(rec).is_some());
+        let (ext_va, _) = node
+            .classes
+            .alloc_dma_va(
+                cl,
+                ext_space,
+                0x7005,
+                0x3e05,
+                gpu,
+                ext_pdb,
+                ext_sid,
+                0x1_0000,
+                0x1_0000,
+                None,
+                crate::mmu::v2_map::VA_LIMIT,
+                true,
+                true,
+            )
+            .expect("externally owned dynamic VA");
+        assert_eq!(
+            ext_va,
+            memory::GSP_KERNEL_CTX_VA_BASE,
+            "an externally owned space keeps the kernel context reservation"
+        );
+    }
+
     /// `dma_va_available` must flush unstamped ranged virtual roots before choosing the
     /// indexed search, as `alloc_dma_va` does. On a GSP-RM target an unstamped ranged
     /// virtual object beside a stamped orphan of a second device's root (from a failed
@@ -29608,6 +29857,7 @@ mod pr10_tests {
                 None,
                 b_limit,
                 true,
+                false,
             ),
             "the orphan of B's root occupies every byte of B's window"
         );
@@ -29630,6 +29880,7 @@ mod pr10_tests {
             None,
             b_limit,
             true,
+            false,
         );
         assert!(
             alloc.is_none(),
@@ -32692,7 +32943,7 @@ mod pr10_tests {
     }
 
     #[test]
-    fn fixed_va_overflow_returns_no_memory_and_scatter_unconfirmed_tracks_failed_extent() {
+    fn fixed_va_overflow_returns_invalid_argument_and_scatter_unconfirmed_tracks_failed_extent() {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1073u32;
         let mut g = ga106(0, gpu_id);
@@ -32777,7 +33028,8 @@ mod pr10_tests {
             0
         );
 
-        // T10: Fixed-VA map whose VA reservation returns None (`base + span - 1` overflow) returns NO_MEMORY.
+        // T10: Fixed-VA map whose span overflows `u64` (`base + len` is not representable) is
+        // out of bounds and returns INVALID_ARGUMENT from `fixed_va_out_of_bounds`.
         let mut ovf_top = [0u8; 0x40];
         ovf_top[0..4].copy_from_slice(&cl.to_le_bytes());
         ovf_top[4..8].copy_from_slice(&dev.to_le_bytes());
@@ -32796,7 +33048,7 @@ mod pr10_tests {
                 &mut ovf_top,
                 &mut []
             ),
-            status::NO_MEMORY.0
+            status::INVALID_ARGUMENT.0
         );
 
         // T13 Case A: Scatter extent 0 succeeds, extent 1 fails unconfirmed, AND prefix rollback fails
@@ -33359,6 +33611,7 @@ mod pr10_tests {
                 0x1_0000,
                 None,
                 crate::mmu::v2_map::VA_LIMIT,
+                false,
                 false,
             )
             .expect("dynamic VA allocation on GPU 1");
@@ -37951,6 +38204,7 @@ mod pr10_tests {
                 None,
                 crate::mmu::v2_map::VA_LIMIT,
                 false,
+                false,
             )
             .expect("dynamic VA alloc must succeed outside quarantined range");
         assert!(
@@ -38619,6 +38873,7 @@ mod pr10_tests {
                 0x1_0000,
                 crate::mmu::v2_map::VA_LIMIT,
                 false,
+                false,
             )
             .expect("fallback VA");
         assert!(
@@ -38635,6 +38890,7 @@ mod pr10_tests {
                 0x1_0000,
                 0x1_0000,
                 crate::mmu::v2_map::VA_LIMIT,
+                false,
                 false,
             )
             .expect("fallback VA");
@@ -38653,6 +38909,7 @@ mod pr10_tests {
                 0x1_0000,
                 0x1_0000,
                 crate::mmu::v2_map::VA_LIMIT,
+                false,
                 false,
             )
             .expect("fallback VA");
@@ -38673,21 +38930,24 @@ mod pr10_tests {
                 0x1_0000,
                 small_limit,
                 false,
+                false,
             )
             .expect("small-space fallback VA");
         assert_eq!(small_fallback, crate::rmapi::vaspace::VA_START_MIN);
         assert!(node
             .classes
-            .alloc_space_dma_va(gpu_id, false, 0x56, 0x56, 0x1_0000, 0x1_0000, 0x10_0000, false)
+            .alloc_space_dma_va(
+                gpu_id, false, 0x56, 0x56, 0x1_0000, 0x1_0000, 0x10_0000, false, false,
+            )
             .is_none());
 
         // 3. PRRT_kwDOV-kH5s7AXRYB, PRRT_kwDOV-kH5s7AXq0D & PRRT_kwDOV-kH5s7AX6Uo: Nonempty
         //    DMA_MAP with unsupported backing (Backing::Virtual) must return INVALID_ARGUMENT
         //    BEFORE attempting either fixed or dynamic VA reservation (and without pinning an
         //    export slot). On un-ranged `0x70d2` (`virt_range.is_none()`), a fixed VA of
-        //    `0xffff_ffff_ffff_f000` with `req_len = 0x2000` overflows `base + span - 1` inside
-        //    `record_dma_va_transactional`, which would return `NO_MEMORY` if reservation ran
-        //    before the backing check; returning `INVALID_ARGUMENT` proves early rejection.
+        //    `0xffff_ffff_ffff_f000` with `req_len = 0x2000` has an unrepresentable `base + len`
+        //    and is rejected as out of bounds by `fixed_va_out_of_bounds`; the backing check
+        //    still rejects `Backing::Virtual` with `INVALID_ARGUMENT` before reservation.
         assert!(
             matches!(
                 node.classes.memory.find(cl, 0x70d2).map(|m| m.backing),
