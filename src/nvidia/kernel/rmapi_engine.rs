@@ -3471,7 +3471,10 @@ impl LiveEngine {
         } else {
             0x1000
         };
-        if root_bytes == 0x1000 && !self.retire_native_space_pdb_tree(root) {
+        if root_bytes == 0x1000
+            && (!self.recover_quarantined_native_root_pte_restores(root)
+                || !self.retire_native_space_pdb_tree(root))
+        {
             return Err(());
         }
         let last = self.native_space_pdb_quarantine.len() - 1;
@@ -3484,6 +3487,57 @@ impl LiveEngine {
             self.release_block(root);
         }
         Ok(())
+    }
+
+    /// Clears failed PTE restores that belong to a quarantined native-space root and confirms
+    /// the invalidation before the root's tree is retired. A quarantined root was never
+    /// handed out, so a PTE whose rollback failed is cleared to zero and its record moved to
+    /// `AwaitingInvalidation`; the confirmed bus flush + TLB invalidation then drops it. A
+    /// record that targets the root page itself is left blocking, and live roots never reach
+    /// this path, keeping the `retire_native_space_pdb_tree` guard for them.
+    #[inline(never)]
+    fn recover_quarantined_native_root_pte_restores(&mut self, root: u64) -> bool {
+        if self.failed_pte_restores.as_slice().iter().any(|r| r.pte_addr == root) {
+            return false;
+        }
+        let mut pending = false;
+        for index in 0..self.failed_pte_restores.len() {
+            let restore = self.failed_pte_restores.as_slice()[index];
+            if restore.pdb != root {
+                continue;
+            }
+            pending = true;
+            if restore.state == PteRecoveryState::AwaitingInvalidation {
+                continue;
+            }
+            let addr = if restore.pte_addr != 0 {
+                restore.pte_addr
+            } else {
+                match self.unmap_leaf_checked(restore.pdb, restore.pde0, restore.va) {
+                    Ok((0, _, _)) => 0,
+                    Ok((table, first, _)) => table + first * 8,
+                    Err(_) => return false,
+                }
+            };
+            if addr != 0 && self.pramin_write64_checked(addr, 0).is_err() {
+                return false;
+            }
+            let slot = &mut self.failed_pte_restores.as_mut_slice()[index];
+            slot.pte_addr = addr;
+            slot.state = PteRecoveryState::AwaitingInvalidation;
+        }
+        if !pending {
+            return true;
+        }
+        if self.flush_bus_checked().is_err() || self.flush_tlb_checked(root).is_err() {
+            return false;
+        }
+        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        !self
+            .failed_pte_restores
+            .as_slice()
+            .iter()
+            .any(|r| r.pdb == root || r.pte_addr == root)
     }
 
     /// Reads one intermediate MMU-v2 directory entry of the 4 KiB walk: `Ok(None)` for an
@@ -19028,12 +19082,72 @@ mod tests {
         assert_eq!(eng.native_space_pdbs.as_slice(), &[(14, rebuilt)]);
         assert!(eng.native_space_pdb_quarantine.is_empty());
         assert_eq!(eng.native_space_pdb_cached(0, 14), Some(rebuilt));
-        // The rebuilt root carries the global-context mapping the failed build missed.
-        let (pde2, pde1, pde0, _, pte4k) = v2_tree_of(&mock, rebuilt, GOLDEN_BUNDLE_CB_VA);
+        // The rebuilt root carries the global-context mapping the failed build missed:
+        // check the leaf PTE itself, not only the table chain.
+        let (pde2, pde1, pde0, _, leaf_table) = v2_tree_of(&mock, rebuilt, GOLDEN_BUNDLE_CB_VA);
         assert_ne!(pde2, 0);
         assert_ne!(pde1, 0);
         assert_ne!(pde0, 0);
-        assert_ne!(pte4k, 0);
+        assert_ne!(leaf_table, 0);
+        let leaf_slot = leaf_table + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8;
+        let expected_pte = nv_rs_core::uvm::mmu_v2::make_pte_4k(
+            eng.bundle_cb_phys,
+            true,
+            nv_rs_core::uvm::va_space::Protection::ReadWriteAtomic,
+            true,
+        );
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
+        eng.clear_and_free();
+
+        // A failed global-context PTE write whose rollback also fails leaves a
+        // `MapRollback` restore for the quarantined root. Retrying while that PTE cannot
+        // be cleared keeps the root quarantined; once MMIO recovers the retry clears the
+        // restore, confirms the invalidation, retires the tree and rebuilds the root.
+        let mut eng = v2_native_test_engine(&mock);
+        eng.vram_floor = 0x0100_0000;
+        eng.vram_cursor = 0x2000_1000;
+        eng.bundle_cb_phys = 0x40_0000;
+        let pte4k = 0x2000_1000 - 0x6000;
+        let pte_addr = pte4k + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8;
+        // Skip the two zeroing dwords of the leaf table; fail the PTE write and its rollback.
+        mock.with(|m| {
+            m.fail_write_phys = Some(pte_addr);
+            m.fail_write_remaining = None;
+            m.skip_fail_write_hits = 2;
+        });
+        assert!(eng.ensure_native_space_pdb(15).is_err());
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(15, 0x2000_0000)]);
+        assert_eq!(eng.failed_pte_restores.len(), 1);
+        assert_eq!(eng.failed_pte_restores.as_slice()[0].state, PteRecoveryState::MapRollback);
+        assert_eq!(
+            eng.ensure_native_space_pdb(15),
+            Err(status::NO_MEMORY),
+            "a failed restore that cannot be cleared keeps the root quarantined"
+        );
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(15, 0x2000_0000)]);
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+        });
+        let rebuilt = eng.ensure_native_space_pdb(15).unwrap().unwrap();
+        assert!(eng.native_space_pdb_quarantine.is_empty());
+        assert!(eng.failed_pte_restores.is_empty());
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(15, rebuilt)]);
+        assert_eq!(eng.native_space_pdb_cached(0, 15), Some(rebuilt));
+        let (pde2, pde1, pde0, _, leaf_table) = v2_tree_of(&mock, rebuilt, GOLDEN_BUNDLE_CB_VA);
+        assert_ne!(pde2, 0);
+        assert_ne!(pde1, 0);
+        assert_ne!(pde0, 0);
+        assert_ne!(leaf_table, 0);
+        let leaf_slot = leaf_table + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8;
+        let expected_pte = nv_rs_core::uvm::mmu_v2::make_pte_4k(
+            eng.bundle_cb_phys,
+            true,
+            nv_rs_core::uvm::va_space::Protection::ReadWriteAtomic,
+            true,
+        );
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
         eng.clear_and_free();
     }
 
