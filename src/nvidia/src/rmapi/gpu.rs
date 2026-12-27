@@ -9941,6 +9941,8 @@ struct DmaVaTargetRoot {
     target_space_id: Option<u64>,
     t_sid: u64,
     hw_space: Option<(u32, u64, u64)>,
+    /// Lower bound of the target VA space (`vasStart`, `0` clamped to `VA_START_MIN`).
+    start: u64,
 }
 
 /// What the shared DMA VA search does once it has a free block: allocate it into the
@@ -12367,6 +12369,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let space_entry = self.find_space_entry(client, space);
         let target_explicit_new =
             space_entry.is_some_and(|e| matches!(e.space, Constructed::New(_)));
+        // An explicit/anchor space keeps its own `vasStart`; a device default space
+        // (`space == 0` or an unknown handle) starts at `VA_START_MIN`
+        // (`vaspace::device_space` has no base).
+        let start = space_entry.map_or(crate::rmapi::vaspace::VA_START_MIN, |e| {
+            let space = match e.space {
+                Constructed::New(space) | Constructed::DeviceDefault(space) => space,
+            };
+            memory::effective_va_start(space.start)
+        });
         let target_space_id = if space_id != 0 {
             Some(space_id)
         } else if let Some(e) = space_entry {
@@ -12393,6 +12404,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             target_space_id,
             t_sid,
             hw_space,
+            start,
         }
     }
     /// Shared DMA VA search of [`Self::alloc_dma_va`] and [`Self::dma_va_available`]:
@@ -12427,7 +12439,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             target_space_id,
             t_sid,
             hw_space,
+            start,
         } = self.dma_va_target_root(client, space, dma, gpu, space_pdb, space_id);
+        let target_root = memory::TargetRoot {
+            gpu,
+            explicit_new: target_explicit_new,
+            space_pdb,
+            space_id: t_sid,
+        };
         if shared_gpu.is_none()
             && target_space_id.is_some()
             && self.memory.can_use_virt_root_index()
@@ -12476,6 +12495,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     size,
                     mapped_size,
                     limit,
+                    start,
                     gsp_reserved,
                     externally_owned,
                     gpu,
@@ -12488,6 +12508,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     .dma_va_available_indexed(
                         size,
                         limit,
+                        start,
                         gsp_reserved,
                         externally_owned,
                         gpu,
@@ -12586,8 +12607,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 mapped_size,
                 shared_gpu,
                 limit,
+                start,
                 gsp_reserved,
                 externally_owned,
+                target_root,
                 hw_space,
                 same_space,
                 &mut push_maps,
@@ -12597,8 +12620,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     size,
                     shared_gpu,
                     limit,
+                    start,
                     gsp_reserved,
                     externally_owned,
+                    target_root,
                     hw_space,
                     same_space,
                     &mut push_maps,
@@ -14905,13 +14930,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         size: u64,
         align: u64,
         limit: u64,
+        start: u64,
         gsp_reserved: bool,
         externally_owned: bool,
     ) -> Option<u64> {
         const FALLBACK_VA_BASE: u64 = 0x40_0000_0000;
         let align = align.max(0x1_0000);
         let len = size.max(0x1000).div_ceil(0x1000).checked_mul(0x1000)?;
-        if limit < crate::rmapi::vaspace::VA_START_MIN {
+        // The explicit space's `vasStart` (`0` clamped to `VA_START_MIN`): no address
+        // below it may be returned.
+        let eff_start = memory::effective_va_start(start);
+        if limit < eff_start {
             return None;
         }
         // On a GSP-RM target the server-managed [0x1_0000_0000, 0x1_2000_0000)
@@ -14935,15 +14964,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
         // Prefer the high window [FALLBACK_VA_BASE, limit] when it is available; when the
-        // request does not fit there, retry the low window [VA_START_MIN, FALLBACK_VA_BASE)
-        // bounded by `limit` instead of leaving a discontinuity at 256 GiB.
-        let windows: [(u64, u64); 2] = if limit >= FALLBACK_VA_BASE {
+        // request does not fit there, retry the low window [eff_start, FALLBACK_VA_BASE)
+        // bounded by `limit`, and finally the whole [eff_start, limit] interval so a
+        // mapping larger than either window (roughly 251.5 GiB or more) may still cross
+        // the 256 GiB boundary. Every window's lower bound is the space start.
+        let windows: [(u64, u64); 3] = if limit >= FALLBACK_VA_BASE {
             [
-                (FALLBACK_VA_BASE, limit),
-                (crate::rmapi::vaspace::VA_START_MIN, FALLBACK_VA_BASE - 1),
+                (FALLBACK_VA_BASE.max(eff_start), limit),
+                (eff_start, FALLBACK_VA_BASE - 1),
+                (eff_start, limit),
             ]
         } else {
-            [(crate::rmapi::vaspace::VA_START_MIN, limit), (1, 0)]
+            [(eff_start, limit), (1, 0), (1, 0)]
         };
         for &(win_first, win_last) in &windows {
             if win_first > win_last {
@@ -15187,13 +15219,22 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             || by_resolved.find(client, handle, names).is_some()
     }
 
-    /// Reserves a `dma_maps` slot for `(client, dma, memory, va)` before modifying page tables.
-    /// Rejects any overlapping interval in the same `(gpu, space_pdb, space_id)` (including
-    /// `Backing::QuarantinedVirtual` extents) or `(client, dma)` unless it is an exact same-key,
-    /// same-size non-cleanup remap.
+    /// Reserves a `dma_maps` slot so a later [`Self::reserve_dma_map`] that needs a new
+    /// record cannot fail on slab growth. Only the slot is ensured: the handle indices
+    /// fall back to disabled on allocation failure and are not errors.
+    #[inline(never)]
+    pub fn reserve_dma_map_slot(&mut self) -> bool {
+        self.dma_maps.reserve_extra(1)
+    }
+
+    /// Read-only validation of [`Self::reserve_dma_map`]: rejects any overlapping interval
+    /// in the same `(gpu, space_pdb, space_id)` (including `Backing::QuarantinedVirtual`
+    /// extents) or `(client, dma)` unless it is an exact same-key, same-size non-cleanup
+    /// remap. Returns `Ok(false)` for an exact remap that reuses its record (no slot
+    /// needed), `Ok(true)` when a new `dma_maps` record is required.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn reserve_dma_map(
+    pub fn dma_map_reservable(
         &mut self,
         client: u32,
         dma: u32,
@@ -15203,7 +15244,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         space_id: u64,
         va: u64,
         size: u64,
-    ) -> Result<(), NvStatus> {
+    ) -> Result<bool, NvStatus> {
         let end = va.checked_add(size).ok_or(status::INVALID_ARGUMENT)?;
         if self.has_overlapping_quarantined_va(gpu, space_pdb, space_id, va, end) {
             return Err(status::INVALID_ARGUMENT);
@@ -15250,7 +15291,27 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         };
         let candidates = self.dma_maps_meeting(gpu, space_pdb, space_id, va, end);
         self.each_dma_map_of(candidates, client, dma, &mut check)?;
-        if exact_match {
+        Ok(!exact_match)
+    }
+
+    /// Reserves a `dma_maps` slot for `(client, dma, memory, va)` before modifying page tables.
+    /// Rejects any overlapping interval in the same `(gpu, space_pdb, space_id)` (including
+    /// `Backing::QuarantinedVirtual` extents) or `(client, dma)` unless it is an exact same-key,
+    /// same-size non-cleanup remap.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_dma_map(
+        &mut self,
+        client: u32,
+        dma: u32,
+        memory: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+    ) -> Result<(), NvStatus> {
+        if !self.dma_map_reservable(client, dma, memory, gpu, space_pdb, space_id, va, size)? {
             return Ok(());
         }
         if self
@@ -16599,7 +16660,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let Some((format, default_space, native_gpu)) = self
+        let Some((format, _default_space, native_gpu)) = self
             .gpus
             .facts(device.gpu_id)
             .filter(|facts| facts.boot0 != 0)

@@ -228,6 +228,7 @@ pub fn device_space(
         big_page: default_big,
         externally_owned: false,
         fault_capable: false,
+        native_default_root: false,
     })
 }
 

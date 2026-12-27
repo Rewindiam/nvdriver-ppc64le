@@ -2599,6 +2599,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // `Ok(None)`: the engine has no per-space native root; keep the shared root.
             Ok(None) => status::OK,
             Err(st) => st,
+        }
+    }
+
     /// Upper VA limit of the target space: an explicit space keeps its geometry, a device
     /// default space its `VASPACE_SIZE` limit, otherwise the architecture VA limit.
     #[inline(never)]
@@ -2633,6 +2636,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Lower VA bound of the target space (`vasStart`): an explicit space keeps its
+    /// geometry (a `ALLOW_ZERO_ADDRESS` space with `vasBase == 0` starts at 0), a device
+    /// default space starts at `VA_START_MIN`. The dynamic allocators clamp a start below
+    /// `VA_START_MIN` to it (`memory::effective_va_start`).
+    #[inline(never)]
+    fn space_start_for_map(&self, client: u32, va_space_handle: u32) -> u64 {
+        if va_space_handle != 0 {
+            self.classes
+                .space(client, va_space_handle)
+                .map_or(crate::rmapi::vaspace::VA_START_MIN, |space| space.start)
+        } else {
+            crate::rmapi::vaspace::VA_START_MIN
+        }
+    }
+
     /// VA for `NV_ESC_RM_MAP_MEMORY_DMA` without a fixed offset: reserves the fixed
     /// range transactionally when `fixed_va` is given, otherwise asks for a fresh
     /// dynamic VA from the space allocator and then the fallback allocator. `None`
@@ -2649,6 +2667,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         space_pdb: u64,
         space_id: u64,
         space_limit: u64,
+        space_start: u64,
         map_len_aligned: u64,
         fixed_va: Option<u64>,
         virt_unranged: bool,
@@ -2711,6 +2730,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             map_len_for_va,
             dma_align,
             space_limit,
+            space_start,
             policy.is_gsp,
             policy.externally_owned,
         )?;
@@ -2719,10 +2739,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Whether a dynamic mapping has a VA in the window that
     /// [`Self::allocate_dma_va_for_map`] searches first (the bounded dynamic window, then the
-    /// lower fallback window) and `dma_mappings` can hold the mapping. The bounded check
-    /// mirrors `alloc_dma_va` without changing the VA table, the fallback check calls the
-    /// read-only allocator and the slot is reserved up front so `insert_dma_mapping` cannot
-    /// fail on slab growth; the answer holds for the allocation that follows.
+    /// lower fallback window) and `dma_mappings` and `dma_maps` can hold the mapping. The
+    /// bounded check mirrors `alloc_dma_va` without changing the VA table, the fallback
+    /// check calls the read-only allocator, and both slots are reserved up front so neither
+    /// `insert_dma_mapping` nor `reserve_dma_map` can fail on slab growth; the answer holds
+    /// for the allocation that follows.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn promotion_va_available(
@@ -2734,6 +2755,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         space_pdb: u64,
         space_id: u64,
         space_limit: u64,
+        space_start: u64,
         map_len_for_va: u64,
     ) -> bool {
         let policy = DmaVaPolicy::new(
@@ -2768,12 +2790,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     map_len_for_va,
                     dma_align,
                     space_limit,
+                    space_start,
                     policy.is_gsp,
                     policy.externally_owned,
                 )
                 .is_some()
         };
-        va_available && self.classes.memory.reserve_dma_va_slot()
+        va_available
+            && self.classes.memory.reserve_dma_va_slot()
+            && self.classes.reserve_dma_map_slot()
     }
 
     /// Whether the shared-directory reservation of a fixed mapping can name `fixed_va`
@@ -2844,12 +2869,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         fixed_va: Option<u64>,
         map_len_aligned: u64,
         space_limit: u64,
+        space_start: u64,
         range_last: u64,
     ) -> bool {
         let Some(va) = fixed_va else {
             return false;
         };
         let aligned = va & !0xfff;
+        if aligned < space_start {
+            return true;
+        }
         if map_len_aligned != 0 {
             match aligned.checked_add(map_len_aligned - 1) {
                 Some(va_last) => {
@@ -3057,14 +3086,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(map_len_aligned) = map_len.div_ceil(0x1000).checked_mul(0x1000) else {
             return status::INVALID_ARGUMENT;
         };
-        if map_len_aligned != 0
-            && !matches!(
-                backing,
-                Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
-            )
-        {
-            return status::INVALID_ARGUMENT;
-        }
         let mut plan = DmaMapExecPlan {
             client,
             dma,
@@ -3177,10 +3198,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let map_len_for_va = map_len_aligned.max(0x1000);
         let space_limit = self.space_limit_for_map(client, va_space_handle, dev_handle, dma);
+        let space_start = self.space_start_for_map(client, va_space_handle);
         if Self::fixed_va_out_of_bounds(
             fixed_va,
             map_len_aligned,
             space_limit,
+            space_start,
             virt_range.map_or(u64::MAX, |range| range.last),
         ) {
             return status::INVALID_ARGUMENT;
@@ -3221,7 +3244,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 {
                     return status::INVALID_ARGUMENT;
                 }
-                self.classes.memory.reserve_dma_va_slot()
+                // The same record validation and `dma_maps` slot as the later
+                // `reserve_dma_map`, before the promotion: an exact remap reuses its record.
+                // A conflict (an overlapping `pending_cleanup` record included) keeps the
+                // object unpromoted; the map path below retires overlapping pending
+                // cleanups and reports the final `reserve_dma_map` status.
+                let record_ready = match self.classes.dma_map_reservable(
+                    client,
+                    dma,
+                    handle,
+                    gpu,
+                    space_pdb,
+                    space_id,
+                    aligned,
+                    map_len_aligned,
+                ) {
+                    Ok(needs_slot) => !needs_slot || self.classes.reserve_dma_map_slot(),
+                    Err(_) => false,
+                };
+                record_ready && self.classes.memory.reserve_dma_va_slot()
             } else {
                 self.promotion_va_available(
                     client,
@@ -3231,6 +3272,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     space_pdb,
                     space_id,
                     space_limit,
+                    space_start,
                     map_len_for_va,
                 )
             };
@@ -3260,6 +3302,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             space_pdb,
             space_id,
             space_limit,
+            space_start,
             map_len_aligned,
             fixed_va,
             virt_range.is_none(),
@@ -3278,7 +3321,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     rollback_va_table(self);
                     return status::INVALID_ARGUMENT;
                 };
-                if va_aligned < range.base || va_end > range.last {
+                if va_aligned < range.base || va_aligned < space_start || va_end > range.last {
                     rollback_va_table(self);
                     return status::INVALID_ARGUMENT;
                 }
@@ -3289,11 +3332,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 rollback_va_table(self);
                 return status::INVALID_ARGUMENT;
             };
-            if va_end > crate::mmu::v2_map::VA_LIMIT || va_end.saturating_sub(1) > space_limit {
+            if va_aligned < space_start
+                || va_end > crate::mmu::v2_map::VA_LIMIT
+                || va_end.saturating_sub(1) > space_limit
+            {
                 rollback_va_table(self);
                 return status::INVALID_ARGUMENT;
             }
-        } else if va_aligned >= crate::mmu::v2_map::VA_LIMIT || va_aligned > space_limit {
+        } else if va_aligned < space_start
+            || va_aligned >= crate::mmu::v2_map::VA_LIMIT
+            || va_aligned > space_limit
+        {
             rollback_va_table(self);
             return status::INVALID_ARGUMENT;
         }

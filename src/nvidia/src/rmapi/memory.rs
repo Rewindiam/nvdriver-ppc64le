@@ -1831,24 +1831,40 @@ pub(crate) fn push_dynamic_va_reserved(
         }))
 }
 
-/// Dynamic VA allocation window within an inclusive VA-space limit (`vaSize - 1`).
-/// A space smaller than the 4.5 GiB architecture base (for example a 4 GiB
-/// `VASPACE_SIZE` device) starts at `VA_START_MIN` instead of the base. On a GSP-RM
-/// target the server-managed `[0x1_0000_0000, 0x1_2000_0000)` region is excluded: a
-/// low window is cut at its start, and a window reaching the 4.5 GiB base starts above
+/// 4.5 GiB base of the primary dynamic VA window.
+const DYN_VA_BASE: u64 = 0x1_2000_0000;
+/// Architecture cap of a dynamic VA search (`0x0000_7fff_ffff_ffff`).
+const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
+
+/// Lower bound of dynamic VA allocation for a VA-space start: a zero start (an
+/// `ALLOW_ZERO_ADDRESS` explicit space) and any start below the architecture minimum
+/// are clamped to `VA_START_MIN`.
+pub(crate) const fn effective_va_start(start: u64) -> u64 {
+    if start < crate::rmapi::vaspace::VA_START_MIN {
+        crate::rmapi::vaspace::VA_START_MIN
+    } else {
+        start
+    }
+}
+
+/// Dynamic VA allocation window within an inclusive VA-space limit (`vaSize - 1`) and
+/// exclusive lower bound `start` (an explicit space's `vasStart`; `0` is clamped to
+/// `VA_START_MIN`). A space whose limit lies below the 4.5 GiB architecture base (for
+/// example a 4 GiB `VASPACE_SIZE` device) starts at `start` instead of the base. On a
+/// GSP-RM target the server-managed `[0x1_0000_0000, 0x1_2000_0000)` region is excluded:
+/// a low window is cut at its start, and a window reaching the 4.5 GiB base starts above
 /// it. The kernel context reservation inside the high window is excluded by the search
 /// itself ([`push_dynamic_va_reserved`]). A non-GSP target keeps the whole low window.
-pub(crate) fn dynamic_va_window(limit: u64, gsp_reserved: bool) -> (u64, u64) {
-    const DYN_VA_BASE: u64 = 0x1_2000_0000;
-    const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
+pub(crate) fn dynamic_va_window(limit: u64, gsp_reserved: bool, start: u64) -> (u64, u64) {
+    let start = effective_va_start(start);
     let mut last = limit.min(DYN_VA_LIMIT);
-    let first = if last >= DYN_VA_BASE {
+    let first = if last >= DYN_VA_BASE && start <= DYN_VA_BASE {
         DYN_VA_BASE
     } else {
-        if gsp_reserved && last >= GSP_RESERVED_VA_BASE {
+        if last < DYN_VA_BASE && gsp_reserved && last >= GSP_RESERVED_VA_BASE {
             last = GSP_RESERVED_VA_BASE - 1;
         }
-        crate::rmapi::vaspace::VA_START_MIN
+        start
     };
     (first, last)
 }
@@ -4306,6 +4322,32 @@ impl VirtRootStamp {
     #[inline(always)]
     pub const fn is_zero_sid(self) -> bool {
         self.stamped && self.valid && self.space_id == 0
+    }
+}
+
+/// Target hardware root of a dynamic DMA VA search: stored [`VirtRootStamp`]s are
+/// matched against it directly (`virt_root_matches`) instead of resolving handles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TargetRoot {
+    pub gpu: u32,
+    pub explicit_new: bool,
+    pub space_pdb: u64,
+    pub space_id: u64,
+}
+
+impl TargetRoot {
+    #[inline(always)]
+    pub fn matches(&self, stamp: VirtRootStamp) -> bool {
+        virt_root_matches(
+            stamp.gpu,
+            stamp.explicit_new,
+            stamp.space_pdb,
+            stamp.space_id,
+            self.gpu,
+            self.explicit_new,
+            self.space_pdb,
+            self.space_id,
+        )
     }
 }
 
@@ -8725,32 +8767,37 @@ impl<A: RmAlloc> Table<A> {
         let aliased = alias && sorted_extents_alias(self.scratch.as_slice());
         Ok((merge_sorted_extents(self.scratch.as_mut_slice()), aliased))
     }
-    /// Dynamic VA search geometry for `size` within `limit`: `(dyn_base, dyn_limit, align, span)`.
+    /// Dynamic VA search geometry for `size` within `[start, limit]`: the primary window
+    /// of [`dynamic_va_window`], then the complete valid interval `[start, limit]` (a
+    /// mapping larger than the primary window may cross the 4.5 GiB boundary or start
+    /// below it; the GSP-RM reservations are still excluded by the occupancy extents).
+    /// Returns `(align, span, [primary, secondary])`; a window with `last < first` is
+    /// skipped by the search.
     fn dynamic_va_request(
         size: u64,
         limit: u64,
         gsp_reserved: bool,
-    ) -> Option<(u64, u64, u64, u64)> {
-        let (dyn_base, dyn_limit) = dynamic_va_window(limit, gsp_reserved);
-        if dyn_limit < dyn_base {
-            return None;
-        }
+        start: u64,
+    ) -> Option<(u64, u64, [(u64, u64); 2])> {
         let align: u64 = if size >= 0x20_0000 {
             0x20_0000
         } else {
             0x1_0000
         };
         let span = size.max(0x1000).checked_add(align - 1)? & !(align - 1);
-        Some((dyn_base, dyn_limit, align, span))
+        let windows = [
+            dynamic_va_window(limit, gsp_reserved, start),
+            (effective_va_start(start), limit.min(DYN_VA_LIMIT)),
+        ];
+        Some((align, span, windows))
     }
 
     /// Sorts and merges the occupancy collected in `self.scratch`, adds the GSP-RM
     /// reservations of a dynamic DMA VA search, and returns the first aligned free block
-    /// of `[dyn_base, dyn_limit]` as `(base, span)`.
+    /// of the first `windows` entry that holds `span` as `(base, span)`.
     fn finish_dma_va_search(
         &mut self,
-        dyn_base: u64,
-        dyn_limit: u64,
+        windows: [(u64, u64); 2],
         align: u64,
         span: u64,
         gsp_reserved: bool,
@@ -8765,22 +8812,26 @@ impl<A: RmAlloc> Table<A> {
         }
         sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
-        let base = free_blocks_sorted(
-            dyn_base,
-            dyn_limit,
-            &self.scratch.as_slice()[..merged_len],
-            false,
-            |gap_lo, gap_hi| {
-                let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
-                let end = cand.checked_add(span - 1)?;
-                if end <= gap_hi {
-                    Some(cand)
-                } else {
-                    None
-                }
-            },
-        )?;
-        Some((base, span))
+        let sorted = &self.scratch.as_slice()[..merged_len];
+        for (dyn_base, dyn_limit) in windows {
+            if dyn_limit < dyn_base {
+                continue;
+            }
+            if let Some(base) =
+                free_blocks_sorted(dyn_base, dyn_limit, sorted, false, |gap_lo, gap_hi| {
+                    let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
+                    let end = cand.checked_add(span - 1)?;
+                    if end <= gap_hi {
+                        Some(cand)
+                    } else {
+                        None
+                    }
+                })
+            {
+                return Some((base, span));
+            }
+        }
+        None
     }
 
     /// Allocates a guaranteed non-overlapping GPU VA range for `NV_ESC_RM_MAP_MEMORY_DMA`
@@ -8800,6 +8851,7 @@ impl<A: RmAlloc> Table<A> {
         mapped_size: u64,
         shared_gpu: Option<(u32, u64)>,
         limit: u64,
+        start: u64,
         gsp_reserved: bool,
         externally_owned: bool,
         mut same_space: impl FnMut(u32, u32) -> bool,
@@ -8813,8 +8865,10 @@ impl<A: RmAlloc> Table<A> {
             mapped_size,
             shared_gpu,
             limit,
+            start,
             gsp_reserved,
             externally_owned,
+            TargetRoot::default(),
             None,
             |c, _h, _g, s| same_space(c, s),
             |_| true,
@@ -8834,27 +8888,41 @@ impl<A: RmAlloc> Table<A> {
         size: u64,
         shared_gpu: Option<(u32, u64)>,
         limit: u64,
+        start: u64,
         gsp_reserved: bool,
         externally_owned: bool,
+        target_root: TargetRoot,
         hw_space: Option<(u32, u64, u64)>,
         mut same_space: impl FnMut(u32, u32, u32, u32) -> bool,
         mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Option<(u64, u64)> {
-        let (dyn_base, dyn_limit, align, span) =
-            Self::dynamic_va_request(size, limit, gsp_reserved)?;
+        let (align, span, windows) = Self::dynamic_va_request(size, limit, gsp_reserved, start)?;
         self.scratch.clear();
         // In the shared default directory, skip what any client holds there.
         let on_shared = |gpu: u32| shared_gpu == Some((gpu, 0));
-        for object in self.objects.iter().flatten() {
+        for (slot, object) in self.objects.as_slice().iter().enumerate() {
+            let Some(object) = object else { continue };
             let ext = match object.backing {
                 Backing::Virtual {
                     space: owner,
                     range: Some(ext),
                     ..
-                } if on_shared(object.gpu)
-                    || same_space(object.client, object.handle, object.gpu, owner) =>
-                {
-                    Some(ext)
+                } => {
+                    if on_shared(object.gpu) {
+                        Some(ext)
+                    } else {
+                        // Prefer the stored root stamp: an orphan retained after a failed
+                        // page-table reservation has `handle == 0, space == 0`, so resolving
+                        // it by handle would pick another Device of the client and count an
+                        // independent root's range as occupied (or miss the target's own).
+                        let stamp = self.virt_object_stamp(slot);
+                        let matches = if stamp.stamped {
+                            stamp.valid && target_root.matches(stamp)
+                        } else {
+                            same_space(object.client, object.handle, object.gpu, owner)
+                        };
+                        matches.then_some(ext)
+                    }
                 }
                 Backing::QuarantinedVirtual {
                     space_pdb,
@@ -8876,11 +8944,15 @@ impl<A: RmAlloc> Table<A> {
         }
         for mapping in self.dma_mappings.iter().flatten() {
             let shared = shared_gpu.is_some() && mapping.shared_gpu == shared_gpu;
-            let dma_gpu = self.find(mapping.client, mapping.dma).map_or(0, |o| o.gpu);
-            if shared
-                || (mapping.reserves_va
-                    && same_space(mapping.client, mapping.dma, dma_gpu, mapping.space))
-            {
+            let stamp = mapping.root_stamp();
+            let matches = if stamp.stamped {
+                mapping.reserves_va && stamp.valid && target_root.matches(stamp)
+            } else {
+                let dma_gpu = self.find(mapping.client, mapping.dma).map_or(0, |o| o.gpu);
+                mapping.reserves_va
+                    && same_space(mapping.client, mapping.dma, dma_gpu, mapping.space)
+            };
+            if shared || matches {
                 let ext = Extent {
                     base: mapping.base,
                     last: mapping.last,
@@ -8896,26 +8968,21 @@ impl<A: RmAlloc> Table<A> {
                 return None;
             }
         }
-        self.finish_dma_va_search(
-            dyn_base,
-            dyn_limit,
-            align,
-            span,
-            gsp_reserved,
-            externally_owned,
-        )
+        self.finish_dma_va_search(windows, align, span, gsp_reserved, externally_owned)
     }
 
-    /// Whether [`Self::alloc_dma_va_in_space_with_extra`] would find a VA. Read-only: the VA
-    /// table is not changed, so the answer holds for the allocation that follows.
+    /// Whether [`Self::alloc_dma_va_in_space_with_extra`] would find a VA. Read-only: the
+    /// VA table is not changed, so the answer holds for the allocation that follows.
     #[allow(clippy::too_many_arguments)]
     pub fn dma_va_available_in_space_with_extra(
         &mut self,
         size: u64,
         shared_gpu: Option<(u32, u64)>,
         limit: u64,
+        start: u64,
         gsp_reserved: bool,
         externally_owned: bool,
+        target_root: TargetRoot,
         hw_space: Option<(u32, u64, u64)>,
         same_space: impl FnMut(u32, u32, u32, u32) -> bool,
         push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
@@ -8924,8 +8991,10 @@ impl<A: RmAlloc> Table<A> {
             size,
             shared_gpu,
             limit,
+            start,
             gsp_reserved,
             externally_owned,
+            target_root,
             hw_space,
             same_space,
             push_extra,
@@ -8945,8 +9014,10 @@ impl<A: RmAlloc> Table<A> {
         mapped_size: u64,
         shared_gpu: Option<(u32, u64)>,
         limit: u64,
+        start: u64,
         gsp_reserved: bool,
         externally_owned: bool,
+        target_root: TargetRoot,
         hw_space: Option<(u32, u64, u64)>,
         same_space: impl FnMut(u32, u32, u32, u32) -> bool,
         push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
@@ -8955,8 +9026,10 @@ impl<A: RmAlloc> Table<A> {
             size,
             shared_gpu,
             limit,
+            start,
             gsp_reserved,
             externally_owned,
+            target_root,
             hw_space,
             same_space,
             push_extra,
@@ -8990,6 +9063,7 @@ impl<A: RmAlloc> Table<A> {
         &mut self,
         size: u64,
         limit: u64,
+        start: u64,
         gsp_reserved: bool,
         externally_owned: bool,
         gpu: u32,
@@ -8998,8 +9072,7 @@ impl<A: RmAlloc> Table<A> {
         space_id: u64,
         mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Option<(u64, u64)> {
-        let (dyn_base, dyn_limit, align, span) =
-            Self::dynamic_va_request(size, limit, gsp_reserved)?;
+        let (align, span, windows) = Self::dynamic_va_request(size, limit, gsp_reserved, start)?;
         self.scratch.clear();
         let include_quarantined = !(explicit_new && space_pdb == 0);
         if !self.collect_matching_virtual_extents_indexed(
@@ -9017,14 +9090,7 @@ impl<A: RmAlloc> Table<A> {
                 return None;
             }
         }
-        self.finish_dma_va_search(
-            dyn_base,
-            dyn_limit,
-            align,
-            span,
-            gsp_reserved,
-            externally_owned,
-        )
+        self.finish_dma_va_search(windows, align, span, gsp_reserved, externally_owned)
     }
 
     /// Whether [`Self::alloc_dma_va_indexed`] would find a VA. Read-only: the VA table is
@@ -9034,6 +9100,7 @@ impl<A: RmAlloc> Table<A> {
         &mut self,
         size: u64,
         limit: u64,
+        start: u64,
         gsp_reserved: bool,
         externally_owned: bool,
         gpu: u32,
@@ -9045,6 +9112,7 @@ impl<A: RmAlloc> Table<A> {
         self.find_dma_va_indexed(
             size,
             limit,
+            start,
             gsp_reserved,
             externally_owned,
             gpu,
@@ -9070,6 +9138,7 @@ impl<A: RmAlloc> Table<A> {
         size: u64,
         mapped_size: u64,
         limit: u64,
+        start: u64,
         gsp_reserved: bool,
         externally_owned: bool,
         gpu: u32,
@@ -9081,6 +9150,7 @@ impl<A: RmAlloc> Table<A> {
         let (base, span) = self.find_dma_va_indexed(
             size,
             limit,
+            start,
             gsp_reserved,
             externally_owned,
             gpu,
@@ -9118,6 +9188,7 @@ impl<A: RmAlloc> Table<A> {
         memory: u32,
         size: u64,
         limit: u64,
+        start: u64,
     ) -> Option<u64> {
         self.alloc_dma_va_in_space(
             client,
@@ -9128,6 +9199,7 @@ impl<A: RmAlloc> Table<A> {
             size.max(0x1000),
             None,
             limit,
+            start,
             false,
             false,
             |c, s| c == client && s == space,
@@ -11382,45 +11454,45 @@ pub(super) mod tests {
     fn dynamic_va_allocation_stays_within_small_space_geometry() {
         let limit = 0xffff_ffffu64;
         assert_eq!(
-            dynamic_va_window(limit, false),
+            dynamic_va_window(limit, false, 0),
             (crate::rmapi::vaspace::VA_START_MIN, limit)
         );
-        let too_small = dynamic_va_window(crate::rmapi::vaspace::VA_START_MIN - 1, false);
+        let too_small = dynamic_va_window(crate::rmapi::vaspace::VA_START_MIN - 1, false, 0);
         assert!(too_small.1 < too_small.0);
         // A GSP-RM target excludes its server-managed [0x1_0000_0000, 0x1_2000_0000)
         // region: a low window is cut at 0xffff_ffff, and a window reaching the
         // 4.5 GiB base starts above the region.
         assert_eq!(
-            dynamic_va_window(0x1_1000_0000 - 1, true),
+            dynamic_va_window(0x1_1000_0000 - 1, true, 0),
             (crate::rmapi::vaspace::VA_START_MIN, 0xffff_ffff)
         );
         assert_eq!(
-            dynamic_va_window(0x1_1000_0000 - 1, false),
+            dynamic_va_window(0x1_1000_0000 - 1, false, 0),
             (crate::rmapi::vaspace::VA_START_MIN, 0x1_1000_0000 - 1)
         );
         assert_eq!(
-            dynamic_va_window(crate::mmu::v2_map::VA_LIMIT, true),
+            dynamic_va_window(crate::mmu::v2_map::VA_LIMIT, true, 0),
             (0x1_2000_0000, 0x0000_7fff_ffff_ffff)
         );
         assert_eq!(
-            dynamic_va_window(0x1_1fff_ffff, true),
+            dynamic_va_window(0x1_1fff_ffff, true, 0),
             (crate::rmapi::vaspace::VA_START_MIN, 0xffff_ffff)
         );
         assert_eq!(
-            dynamic_va_window(0x1_2000_0000, true),
+            dynamic_va_window(0x1_2000_0000, true, 0),
             (0x1_2000_0000, 0x1_2000_0000)
         );
         let mut table = Table::<DefaultAlloc>::new();
         let first = table
-            .alloc_dma_va(1, 0x10, 0x70, 0x99, 0x1_0000, limit)
+            .alloc_dma_va(1, 0x10, 0x70, 0x99, 0x1_0000, limit, 0)
             .expect("4 GiB space dynamic VA");
         assert_eq!(first, crate::rmapi::vaspace::VA_START_MIN);
         let second = table
-            .alloc_dma_va(1, 0x10, 0x71, 0x9a, 0x1_0000, limit)
+            .alloc_dma_va(1, 0x10, 0x71, 0x9a, 0x1_0000, limit, 0)
             .expect("next dynamic VA");
         assert_eq!(second, first + 0x1_0000);
         assert!(table
-            .alloc_dma_va(1, 0x11, 0x72, 0x9b, 0x1_0000, 0x10_0000)
+            .alloc_dma_va(1, 0x11, 0x72, 0x9b, 0x1_0000, 0x10_0000, 0)
             .is_none());
         // A GSP-RM target refuses a 4 GiB mapping in a 4.25 GiB space: the only
         // candidate range would overlap [0x1_0000_0000, 0x1_2000_0000).
@@ -11435,6 +11507,7 @@ pub(super) mod tests {
                 0x1_0000_0000,
                 None,
                 gsp_limit,
+                0,
                 true,
                 false,
                 |c, s| c == 2 && s == 0x20,
@@ -11451,6 +11524,7 @@ pub(super) mod tests {
                 0x1_0000,
                 None,
                 gsp_limit,
+                0,
                 true,
                 false,
                 |c, s| c == 2 && s == 0x20,
@@ -11468,6 +11542,7 @@ pub(super) mod tests {
                 0x1_0000,
                 None,
                 crate::mmu::v2_map::VA_LIMIT,
+                0,
                 true,
                 false,
                 |c, s| c == 2 && s == 0x21,
@@ -11485,6 +11560,7 @@ pub(super) mod tests {
                 0x1_0000,
                 None,
                 gsp_limit,
+                0,
                 false,
                 false,
                 |c, s| c == 3 && s == 0x30,
@@ -11516,6 +11592,7 @@ pub(super) mod tests {
                 occupied,
                 None,
                 VA_LIMIT,
+                0,
                 true,
                 false,
                 |c, s| c == 2 && s == 0x20,
@@ -11532,6 +11609,7 @@ pub(super) mod tests {
                 0x1_0000,
                 None,
                 VA_LIMIT,
+                0,
                 true,
                 false,
                 |c, s| c == 2 && s == 0x20,
@@ -11544,8 +11622,10 @@ pub(super) mod tests {
             0x40_0000,
             None,
             VA_LIMIT,
+            0,
             true,
             false,
+            TargetRoot::default(),
             None,
             |c, _h, _g, s| c == 2 && s == 0x20,
             |_| true,
@@ -11554,8 +11634,10 @@ pub(super) mod tests {
             VA_LIMIT - ABOVE_CTX + 1,
             None,
             VA_LIMIT,
+            0,
             true,
             false,
+            TargetRoot::default(),
             None,
             |c, _h, _g, s| c == 2 && s == 0x20,
             |_| true,
@@ -11573,6 +11655,7 @@ pub(super) mod tests {
                 occupied,
                 None,
                 VA_LIMIT,
+                0,
                 true,
                 true,
                 |c, s| c == 3 && s == 0x30,
@@ -11588,6 +11671,7 @@ pub(super) mod tests {
                 0x1_0000,
                 None,
                 VA_LIMIT,
+                0,
                 true,
                 true,
                 |c, s| c == 3 && s == 0x30,
@@ -11605,6 +11689,7 @@ pub(super) mod tests {
                 0x1_0000,
                 None,
                 VA_LIMIT,
+                0,
                 false,
                 false,
                 |c, s| c == 4 && s == 0x40,
@@ -11632,6 +11717,7 @@ pub(super) mod tests {
                 occupied,
                 occupied,
                 VA_LIMIT,
+                0,
                 true,
                 false,
                 1,
@@ -11651,6 +11737,7 @@ pub(super) mod tests {
                 0x1_0000,
                 0x1_0000,
                 VA_LIMIT,
+                0,
                 true,
                 false,
                 1,
@@ -11664,6 +11751,7 @@ pub(super) mod tests {
         assert!(table.dma_va_available_indexed(
             0x1_0000,
             VA_LIMIT,
+            0,
             true,
             false,
             1,
@@ -11675,6 +11763,7 @@ pub(super) mod tests {
         assert!(!table.dma_va_available_indexed(
             VA_LIMIT - ABOVE_CTX + 1,
             VA_LIMIT,
+            0,
             true,
             false,
             1,
@@ -11693,6 +11782,7 @@ pub(super) mod tests {
                 occupied,
                 occupied,
                 VA_LIMIT,
+                0,
                 true,
                 true,
                 1,
@@ -11714,6 +11804,7 @@ pub(super) mod tests {
                 0x1_0000,
                 0x1_0000,
                 VA_LIMIT,
+                0,
                 true,
                 true,
                 1,
@@ -15118,7 +15209,15 @@ pub(super) mod tests {
         check(&mut table, 1, 0x10);
 
         let va = table
-            .alloc_dma_va(1, 0x10, 0x70, 0x99, 0x1_0000, crate::mmu::v2_map::VA_LIMIT)
+            .alloc_dma_va(
+                1,
+                0x10,
+                0x70,
+                0x99,
+                0x1_0000,
+                crate::mmu::v2_map::VA_LIMIT,
+                0,
+            )
             .unwrap();
         assert_eq!(va, 0x1_2002_0000);
         assert_eq!(table.virt_caches[ci].len, 1);
@@ -16728,6 +16827,7 @@ pub(super) mod tests {
                 0x20_0000,
                 0x20_0000,
                 crate::mmu::v2_map::VA_LIMIT,
+                0,
                 false,
                 false,
                 1,
@@ -16752,6 +16852,7 @@ pub(super) mod tests {
                 0x20_0000,
                 0x20_0000,
                 crate::mmu::v2_map::VA_LIMIT,
+                0,
                 false,
                 false,
                 1,
@@ -16772,6 +16873,7 @@ pub(super) mod tests {
                 0x20_0000,
                 0x20_0000,
                 crate::mmu::v2_map::VA_LIMIT,
+                0,
                 false,
                 false,
                 1,
