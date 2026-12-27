@@ -3192,14 +3192,18 @@ pub(crate) unsafe fn gv100_chain(
         }
         let e = {
             let _lock = crate::gp100_events::EventsLock::acquire();
-            let Some(e) = gv100_entry(pci, gpu) else {
-                return nv_rs_irq_bind(owner, inner, inner_ctx);
-            };
-            e.owner = owner;
-            e.inner = Some(*inner);
-            e.inner_ctx = inner_ctx;
-            e.inner_is_live_irq = inner_is_live_irq;
-            e
+            gv100_entry(pci, gpu).map(|e| {
+                e.owner = owner;
+                e.inner = Some(*inner);
+                e.inner_ctx = inner_ctx;
+                e.inner_is_live_irq = inner_is_live_irq;
+                e
+            })
+        };
+        // The lock guard is released above: `nv_rs_irq_bind` takes the sleepable IRQ
+        // transition mutex, which must not be entered with the leaf spinlock held.
+        let Some(e) = e else {
+            return nv_rs_irq_bind(owner, inner, inner_ctx);
         };
         let rc = nv_rs_irq_bind(owner, &CHAIN_OPS, (e as *mut Gv100).cast());
         ga10x_gsp::note(
@@ -3224,14 +3228,16 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
         }
         let e = {
             let _lock = crate::gp100_events::EventsLock::acquire();
-            let Some(e) = gv100_entry(pci, gpu) else {
-                return EINVAL;
-            };
-            e.owner = owner;
-            e.inner = None;
-            e.inner_ctx = core::ptr::null_mut();
-            e.inner_is_live_irq = false;
-            e
+            gv100_entry(pci, gpu).map(|e| {
+                e.owner = owner;
+                e.inner = None;
+                e.inner_ctx = core::ptr::null_mut();
+                e.inner_is_live_irq = false;
+                e
+            })
+        };
+        let Some(e) = e else {
+            return EINVAL;
         };
         let mut rc = nv_rs_irq_bind(owner, &GV100_OPS, (e as *mut Gv100).cast());
         if rc == 0 || rc == -16 {
@@ -4193,6 +4199,111 @@ mod retry_race_tests {
         // Clean up the slot: close the owner.
         gv100_owner_closed(owner);
         assert!(e.pci.load(Ordering::Acquire).is_null());
+    }
+
+    /// `gv100_chain` and `gv100_alone` must call `nv_rs_irq_bind` (which takes the sleepable
+    /// IRQ transition mutex) with `EventsLock` released: both the normal path and the fallback
+    /// when the compatibility table has no free slot.
+    #[test]
+    fn gv100_bind_is_called_with_events_lock_released() {
+        unsafe extern "C" {
+            fn fixture_irq_regs(
+                model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
+            );
+            fn fixture_gp100_events_lock_bind_reset();
+            fn fixture_gp100_events_lock_bind_counts(
+                free_count: *mut usize,
+                held_count: *mut usize,
+            );
+        }
+        unsafe extern "C" fn t_mask(_: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn t_unmask(_: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn t_top(_: *mut c_void, _: u32) -> u32 {
+            0
+        }
+        unsafe extern "C" fn t_thread(_: *mut c_void, _: u32) {}
+        static TEST_OPS: IrqCallbacks = IrqCallbacks {
+            mask: t_mask,
+            unmask: t_unmask,
+            top: t_top,
+            thread: t_thread,
+        };
+        unsafe extern "C" fn regs(_: *mut c_void, _: u64, v: *mut u32, write: bool) -> i32 {
+            if !write {
+                // SAFETY: the fixture passes a valid word.
+                unsafe { *v = 1 };
+            }
+            0
+        }
+        let counts = || {
+            let (mut free, mut held) = (0usize, 0usize);
+            // SAFETY: host test fixture counters.
+            unsafe {
+                fixture_gp100_events_lock_bind_counts(&mut free, &mut held);
+            }
+            (free, held)
+        };
+        /// Clears the register model and the table slots on drop, including on an assertion
+        /// failure, so one failing case cannot leave events enabled for the next test.
+        struct BindFixtureGuard(*mut c_void);
+        impl Drop for BindFixtureGuard {
+            fn drop(&mut self) {
+                gv100_owner_closed(self.0);
+                // SAFETY: reverses the `fixture_irq_regs(Some(regs))` of the test.
+                unsafe { fixture_irq_regs(None) };
+            }
+        }
+        let owner = 0x4100usize as *mut c_void;
+        let pci = 0x2100usize as *mut c_void;
+        // SAFETY: test setup; the guard clears the model and the table on return.
+        unsafe { fixture_irq_regs(Some(regs)) };
+        let _guard = BindFixtureGuard(owner);
+        // SAFETY: host test fixture reset.
+        unsafe { fixture_gp100_events_lock_bind_reset() };
+        let rc = unsafe { gv100_chain(owner, pci, 7, &TEST_OPS, core::ptr::null_mut(), true) };
+        assert_eq!(rc, 0);
+        assert_eq!(counts(), (1, 0), "normal chain bind must run outside EventsLock");
+        gv100_owner_closed(owner);
+        // SAFETY: host test fixture reset.
+        unsafe { fixture_gp100_events_lock_bind_reset() };
+        let _rc = unsafe { gv100_alone(owner, pci, 7) };
+        let (free, held) = counts();
+        assert!(free >= 1, "alone bind must run outside EventsLock");
+        assert_eq!(held, 0, "alone bind must not run under EventsLock");
+        gv100_owner_closed(owner);
+        // Saturate the compatibility table: the fallback bind must also run outside the lock.
+        {
+            let _lock = crate::gp100_events::EventsLock::acquire();
+            for (i, cell) in GV100.0.iter().enumerate() {
+                // SAFETY: the test owns the table under EventsLock.
+                let e = unsafe { &mut *cell.get() };
+                e.pci.store((0x5000 + i) as *mut c_void, Ordering::Release);
+                e.owner = owner;
+                e.gpu.store(u32::try_from(i).unwrap() + 1, Ordering::Release);
+            }
+        }
+        // SAFETY: host test fixture reset.
+        unsafe { fixture_gp100_events_lock_bind_reset() };
+        let rc = unsafe { gv100_chain(owner, pci, 7, &TEST_OPS, core::ptr::null_mut(), true) };
+        assert_eq!(rc, 0);
+        assert_eq!(
+            counts(),
+            (1, 0),
+            "saturated compatibility-table fallback bind must run outside EventsLock"
+        );
+        // SAFETY: host test fixture reset; the saturated slots stay until the guard clears them.
+        unsafe { fixture_gp100_events_lock_bind_reset() };
+        let rc = unsafe { gv100_alone(owner, pci, 7) };
+        assert_ne!(rc, 0, "saturated table leaves alone bind with EINVAL");
+        assert_eq!(
+            counts(),
+            (0, 0),
+            "a saturated table leaves alone bind without nv_rs_irq_bind"
+        );
     }
 
     /// GV100 compatibility path: a generation change between the generation load and the swap

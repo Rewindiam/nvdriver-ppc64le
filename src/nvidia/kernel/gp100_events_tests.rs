@@ -444,6 +444,87 @@ fn table_entries_use_shared_refs_and_reset_only_after_release() {
     assert!(find(pci).is_none());
 }
 
+/// A paused-owner restore that lands after a concurrent unmask stored `on` and read `pending`
+/// as 0 must schedule the deferred pass itself, so the restored word is not lost until the
+/// next interrupt; the generation checks still drop a word whose activation changed.
+#[test]
+fn restore_schedules_deferred_pass_when_owner_resumes_meanwhile() {
+    let pci = 0x1002usize as *mut c_void;
+    let e = {
+        let _lock = EventsLock::acquire();
+        claim(pci).expect("slot claimed")
+    };
+    e.gpu.store(7, Ordering::Release);
+    e.on.store(true, Ordering::Release);
+    e.generation.store(1, Ordering::Release);
+    e.pending.store(0x5, Ordering::Release);
+    // SAFETY: host test fixture counters are reset for this test's later-call check.
+    unsafe {
+        fixture_gp102_engine_events_set(0);
+    }
+    let got = take_pending_generation_with_restore_hook(
+        &e.gpu,
+        &e.on,
+        &e.pending,
+        &e.generation,
+        || {
+            // Owner masks between the generation load and the swap.
+            e.on.store(false, Ordering::Release);
+        },
+        || {},
+        || {
+            // Unmask resumes after its own `pending` read: it only stores `on`.
+            e.on.store(true, Ordering::Release);
+        },
+    );
+    assert_eq!(got, None, "the paused owner keeps the word");
+    assert_eq!(e.pending.load(Ordering::Acquire), 0x5);
+    let (mut posts, mut last_mask, mut later) = (0u32, 0u32, 0u32);
+    // SAFETY: host test fixture query.
+    unsafe {
+        fixture_gp102_engine_events_counts(&mut posts, &mut last_mask, &mut later);
+    }
+    assert_eq!(later, 1, "resumed owner must get a deferred pass for the restored word");
+    assert_eq!(posts, 0, "the restore itself must not post");
+    // The deferred pass takes the restored word for the same activation.
+    assert_eq!(
+        take_pending_generation(&e.gpu, &e.on, &e.pending, &e.generation),
+        Some((7, 0x5))
+    );
+    // A generation change during the restore hook still drops the word and schedules nothing.
+    e.pending.store(0x9, Ordering::Release);
+    // SAFETY: host test fixture configuration.
+    unsafe {
+        fixture_gp102_engine_events_set(0);
+    }
+    let got = take_pending_generation_with_restore_hook(
+        &e.gpu,
+        &e.on,
+        &e.pending,
+        &e.generation,
+        || {
+            e.on.store(false, Ordering::Release);
+        },
+        || {},
+        || {
+            e.on.store(true, Ordering::Release);
+        },
+    );
+    assert_eq!(got, None);
+    assert_eq!(
+        e.pending.load(Ordering::Acquire),
+        0x9,
+        "same activation keeps the word"
+    );
+    // SAFETY: host test fixture query.
+    unsafe {
+        fixture_gp102_engine_events_counts(&mut posts, &mut last_mask, &mut later);
+    }
+    assert_eq!(later, 1, "one more deferred pass for the resumed owner");
+    let _lock = EventsLock::acquire();
+    release(e);
+}
+
 #[test]
 fn take_pending_rejects_slot_reused_between_load_and_swap() {
     let pci = 0x1001usize as *mut c_void;

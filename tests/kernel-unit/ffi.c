@@ -1350,8 +1350,27 @@ void fixture_irq_bind_fail_once(int rc)
     test_irq_bind_fail_once = rc;
 }
 
+static size_t gp100_events_lock_free_at_bind;
+static size_t gp100_events_lock_held_at_bind;
+void fixture_gp100_events_lock_bind_reset(void)
+{
+    __atomic_store_n(&gp100_events_lock_free_at_bind, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gp100_events_lock_held_at_bind, 0, __ATOMIC_SEQ_CST);
+}
+void fixture_gp100_events_lock_bind_counts(size_t *free_count, size_t *held_count)
+{
+    *free_count = __atomic_load_n(&gp100_events_lock_free_at_bind, __ATOMIC_SEQ_CST);
+    *held_count = __atomic_load_n(&gp100_events_lock_held_at_bind, __ATOMIC_SEQ_CST);
+}
+
 int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
 {
+    if (pthread_mutex_trylock(&gp100_events_lock) == 0) {
+        pthread_mutex_unlock(&gp100_events_lock);
+        __atomic_fetch_add(&gp100_events_lock_free_at_bind, 1, __ATOMIC_SEQ_CST);
+    } else {
+        __atomic_fetch_add(&gp100_events_lock_held_at_bind, 1, __ATOMIC_SEQ_CST);
+    }
     if (irq_regs) {
         (void)ptr;
         irq_ops = (const void *)ops;

@@ -1348,6 +1348,29 @@ pub(crate) fn take_pending_generation_with_hooks(
     between: impl FnOnce(),
     before_restore: impl FnOnce(),
 ) -> Option<(u32, u32)> {
+    take_pending_generation_with_restore_hook(
+        gpu,
+        on,
+        pending,
+        generation,
+        between,
+        before_restore,
+        || {},
+    )
+}
+
+/// [`take_pending_generation_with_hooks`] plus a hook between the paused-owner restore and the
+/// resume check inside [`restore_paused_word`], so tests can exercise an unmask that stored `on`
+/// and read `pending` as 0 just before the restore landed.
+pub(crate) fn take_pending_generation_with_restore_hook(
+    gpu: &AtomicU32,
+    on: &AtomicBool,
+    pending: &AtomicU32,
+    generation: &AtomicU32,
+    between: impl FnOnce(),
+    before_restore: impl FnOnce(),
+    after_restore: impl FnOnce(),
+) -> Option<(u32, u32)> {
     let gen0 = generation.load(Ordering::Acquire);
     if !on.load(Ordering::Acquire) {
         return None;
@@ -1376,8 +1399,25 @@ pub(crate) fn take_pending_generation_with_hooks(
         return Some((gpu.load(Ordering::Acquire), p));
     }
     // Paused (masked) owner with the same activation: keep the word for its next post.
-    pending.fetch_or(p, Ordering::AcqRel);
+    restore_paused_word(on, pending, p, after_restore);
     None
+}
+
+/// Puts `p` back for a paused (masked) owner and, if the owner resumed meanwhile, schedules the
+/// deferred pass for it. The GV100 unmask path (`ga10x_events` `unmask_hw`) stores `on` and
+/// reads `pending` without taking `EventsLock`, so it can observe `pending == 0` just before
+/// this restore; the SeqCst fence pairs with the fence in that unmask, so either it sees the
+/// restored word or the `on` check here sees its store and schedules the pass that posts it.
+#[inline(never)]
+fn restore_paused_word(on: &AtomicBool, pending: &AtomicU32, p: u32, after_restore: impl FnOnce()) {
+    pending.fetch_or(p, Ordering::AcqRel);
+    after_restore();
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if on.load(Ordering::Acquire) {
+        // SAFETY: only schedules a work item; `schedule_delayed_work` is callable under the
+        // leaf `spin_lock_irqsave` that `EventsLock` holds in the locked caller.
+        unsafe { nv_rs_rmapi_engine_events_later() };
+    }
 }
 
 /// [`take_pending_generation`] under `EventsLock`: the generation/`on` checks, the `pending`
