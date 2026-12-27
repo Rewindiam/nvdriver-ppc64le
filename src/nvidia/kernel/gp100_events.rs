@@ -81,10 +81,12 @@ static KICK_NOTES: AtomicU32 = AtomicU32::new(0);
 
 /// Leaf `spin_lock_irqsave` guard serializing all `GP100` table and `Entry` state transitions
 /// across hard-IRQ top half, IRQ thread, deferred `retry`, `kick_parked`, and `start`/`stop`.
-struct EventsLock(usize);
+/// The GV100 table in `ga10x_events` uses the same leaf lock for its binding, owner close,
+/// and deferred consumption/restore.
+pub(crate) struct EventsLock(usize);
 
 impl EventsLock {
-    fn acquire() -> Self {
+    pub(crate) fn acquire() -> Self {
         // SAFETY: `nv_rs_gp100_events_lock` acquires the leaf `gp100_events_lock` via
         // `spin_lock_irqsave` and returns saved IRQ flags for the matching unlock in `Drop`.
         Self(unsafe { nv_rs_gp100_events_lock() })
@@ -1246,6 +1248,19 @@ pub(crate) fn take_pending_generation_with(
     generation: &AtomicU32,
     between: impl FnOnce(),
 ) -> Option<(u32, u32)> {
+    take_pending_generation_with_hooks(gpu, on, pending, generation, between, || {})
+}
+
+/// [`take_pending_generation_with`] plus a hook between the post-swap `on` check and the
+/// paused-owner restore, so tests can exercise an owner close or slot reuse in that window.
+pub(crate) fn take_pending_generation_with_hooks(
+    gpu: &AtomicU32,
+    on: &AtomicBool,
+    pending: &AtomicU32,
+    generation: &AtomicU32,
+    between: impl FnOnce(),
+    before_restore: impl FnOnce(),
+) -> Option<(u32, u32)> {
     let gen0 = generation.load(Ordering::Acquire);
     if !on.load(Ordering::Acquire) {
         return None;
@@ -1260,12 +1275,50 @@ pub(crate) fn take_pending_generation_with(
     if generation.load(Ordering::Acquire) != gen0 {
         return None;
     }
-    if !on.load(Ordering::Acquire) {
-        // Paused (masked) owner with the same activation: keep the word for its next post.
-        pending.fetch_or(p, Ordering::AcqRel);
+    if on.load(Ordering::Acquire) {
+        return Some((gpu.load(Ordering::Acquire), p));
+    }
+    before_restore();
+    // Re-check after the hook: the production path holds `EventsLock`, so an owner close or
+    // slot rebind (`gv100_owner_closed` / `gv100_entry` in `ga10x_events`) cannot run here
+    // either; the unlocked helper still drops a word when a hook changed the activation.
+    if generation.load(Ordering::Acquire) != gen0 {
         return None;
     }
-    Some((gpu.load(Ordering::Acquire), p))
+    if on.load(Ordering::Acquire) {
+        return Some((gpu.load(Ordering::Acquire), p));
+    }
+    // Paused (masked) owner with the same activation: keep the word for its next post.
+    pending.fetch_or(p, Ordering::AcqRel);
+    None
+}
+
+/// [`take_pending_generation`] under `EventsLock`: the generation/`on` checks, the `pending`
+/// swap and the paused-owner restore are one atomic step with respect to `gv100_entry` (slot
+/// bind/reuse), `gv100_owner_closed` and the other GV100 event transitions that take the
+/// same lock.
+pub(crate) fn take_pending_generation_locked(
+    gpu: &AtomicU32,
+    on: &AtomicBool,
+    pending: &AtomicU32,
+    generation: &AtomicU32,
+) -> Option<(u32, u32)> {
+    let _lock = EventsLock::acquire();
+    take_pending_generation_with_hooks(gpu, on, pending, generation, || {}, || {})
+}
+
+/// [`take_pending_generation_locked`] with the test hooks of
+/// [`take_pending_generation_with_hooks`]; still holds `EventsLock` across the hooks.
+pub(crate) fn take_pending_generation_locked_with_hooks(
+    gpu: &AtomicU32,
+    on: &AtomicBool,
+    pending: &AtomicU32,
+    generation: &AtomicU32,
+    between: impl FnOnce(),
+    before_restore: impl FnOnce(),
+) -> Option<(u32, u32)> {
+    let _lock = EventsLock::acquire();
+    take_pending_generation_with_hooks(gpu, on, pending, generation, between, before_restore)
 }
 
 #[cfg(test)]
