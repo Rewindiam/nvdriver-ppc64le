@@ -210,7 +210,9 @@ pub fn device_space(
     va_size: u64,
 ) -> Result<VaSpace, NvStatus> {
     let limit_max = va_limit_max(format);
-    let limit = if va_size == 0 {
+    // Stock `gvaspaceConstruct_` treats a zero limit as the whole space; `vaSize == 1`
+    // derives limit 0 and is the same whole-format request.
+    let limit = if va_size <= 1 {
         limit_max
     } else {
         let limit = va_size - 1;
@@ -752,10 +754,20 @@ mod tests {
             device_space(MmuFormat::Ver1, BIG_PAGE_64K, (1u64 << 40) + 1),
             Err(status::INVALID_ARGUMENT)
         );
-        // A zero size (no VASPACE_SIZE) is the whole format.
+        // A zero size (no VASPACE_SIZE) is the whole format, and so is a size of 1 whose
+        // derived limit is 0.
         assert_eq!(
             device_space(MmuFormat::Ver2, BIG_PAGE_64K, 0),
             Ok(VaSpace::device_default(MmuFormat::Ver2, BIG_PAGE_64K))
+        );
+        assert_eq!(
+            device_space(MmuFormat::Ver2, BIG_PAGE_64K, 1),
+            Ok(VaSpace::device_default(MmuFormat::Ver2, BIG_PAGE_64K))
+        );
+        // Ordinary bounded requests stay bounded.
+        assert_eq!(
+            device_space(MmuFormat::Ver2, BIG_PAGE_64K, 0x10_0001).map(|s| s.limit),
+            Ok(0x10_0000)
         );
     }
     #[test]

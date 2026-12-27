@@ -29563,16 +29563,22 @@ mod pr10_tests {
                 before,
                 "the failed mapping must not leave a mapping record (fixed {fixed:?})"
             );
-            // The refused map leaves the object unpromoted; retrying after the
-            // refusal only checks that the failure path left the tables coherent
-            // (the failed dynamic allocation itself drops the displacement note
-            // through `bump_dma_ref` -> `touch_video` in `insert_dma_mapping`).
+            // The refused map returns the storage error before inserting the temporary
+            // VA record, so the displacement note survives and the retry promotes the
+            // object back to video memory.
             let mut dma = [0u8; 0x40];
             fill(&mut dma);
             assert_eq!(
                 run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
                 0,
                 "fixed {fixed:?}"
+            );
+            assert!(
+                matches!(
+                    node.classes.memory.find(cl, source.handle).unwrap().backing,
+                    Backing::Video { .. }
+                ),
+                "the successful retry must promote the displaced object back to video memory (fixed {fixed:?})"
             );
         }
     }
@@ -29653,7 +29659,73 @@ mod pr10_tests {
                 0,
                 "fixed {fixed:?}"
             );
+            assert!(
+                matches!(
+                    node.classes.memory.find(cl, source.handle).unwrap().backing,
+                    Backing::Video { .. }
+                ),
+                "the successful retry must promote the displaced object back to video memory (fixed {fixed:?})"
+            );
         }
+    }
+
+    /// An exact fixed-VA remap of a system-memory object replaces its `(client, space,
+    /// base)` `dma_mappings` record in place, so the pre-promotion storage check must not
+    /// demand a new `dma_mappings` slot when the slab cannot grow.
+    #[test]
+    fn eviction_exact_fixed_va_remap_reuses_dma_va_slot_without_growth() {
+        let (mut node, mut os, mut eng, source, dev) = eviction_fixture(v100(0));
+        let who = caller(74, false, 1);
+        let cl = source.client;
+        assert_eq!(
+            node.classes.evict_one(&mut os, &mut eng, source.gpu),
+            Ok(true)
+        );
+        let host_backing = node.classes.memory.find(cl, source.handle).unwrap().backing;
+        assert!(matches!(host_backing, Backing::System { .. }));
+        let mut dma = [0u8; 0x40];
+        dma[..4].copy_from_slice(&cl.to_le_bytes());
+        dma[4..8].copy_from_slice(&dev.to_le_bytes());
+        dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        dma[12..16].copy_from_slice(&source.handle.to_le_bytes());
+        dma[24..32].copy_from_slice(&source.size.to_le_bytes());
+        dma[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+        dma[0x30..0x38].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        // First fixed map without eviction so the displaced object stays in system memory
+        // with its record in place.
+        eng.eviction = None;
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            0
+        );
+        assert!(matches!(
+            node.classes.memory.find(cl, source.handle).unwrap().backing,
+            Backing::System { .. }
+        ));
+        let records = node.classes.memory.dma_mappings.iter().flatten().count();
+        assert_eq!(records, 1);
+        // Remap at the same VA with a slab that cannot grow: the record is replaced in
+        // place.
+        let mut dma = [0u8; 0x40];
+        dma[..4].copy_from_slice(&cl.to_le_bytes());
+        dma[4..8].copy_from_slice(&dev.to_le_bytes());
+        dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        dma[12..16].copy_from_slice(&source.handle.to_le_bytes());
+        dma[24..32].copy_from_slice(&source.size.to_le_bytes());
+        dma[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes());
+        dma[0x30..0x38].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        let st = {
+            crate::rmapi::slab::fail::set(Some("DmaMapping"));
+            let st = run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []);
+            crate::rmapi::slab::fail::set(None);
+            st
+        };
+        assert_eq!(st, 0);
+        assert_eq!(
+            node.classes.memory.dma_mappings.iter().flatten().count(),
+            records
+        );
     }
 
     /// A fixed-VA mapping that collides in the shared default directory with another
@@ -29907,8 +29979,9 @@ mod pr10_tests {
             phys_backing: None,
             pending_cleanup: true,
             hw_mapped: false,
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: false,
+            made: None,
         };
         assert!(node.classes.reserve_unconfirmed_dma_map(rec).is_some());
         // A dynamic 64 KiB mapping in the default space skips the kernel context range.
@@ -30005,8 +30078,9 @@ mod pr10_tests {
             phys_backing: None,
             pending_cleanup: true,
             hw_mapped: false,
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: false,
+            made: None,
         };
         assert!(node.classes.reserve_unconfirmed_dma_map(rec).is_some());
         let (ext_va, _) = node
@@ -52751,6 +52825,8 @@ fn vbios_pwr_devices_match_stock_tesla_p4_0x2080a610() {
         copy = devs;
         assert!(!parse_pwr(|a| rd(&bad, a), true, &mut copy) && copy == empty);
     }
+}
+
 /// `alloc_space_dma_va` prefers `[FALLBACK_VA_BASE, limit]` when `limit >= 256 GiB`, but a
 /// request that fits below 256 GiB must still succeed instead of hitting a discontinuity at
 /// `FALLBACK_VA_BASE`; test coverage immediately below, at, and above 256 GiB.

@@ -12441,12 +12441,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             hw_space,
             start,
         } = self.dma_va_target_root(client, space, dma, gpu, space_pdb, space_id);
-        let target_root = memory::TargetRoot {
-            gpu,
-            explicit_new: target_explicit_new,
-            space_pdb,
-            space_id: t_sid,
-        };
+        let target_root = memory::TargetRoot::resolved(gpu, target_explicit_new, space_pdb, t_sid);
         if shared_gpu.is_none()
             && target_space_id.is_some()
             && self.memory.can_use_virt_root_index()

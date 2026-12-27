@@ -332,6 +332,37 @@ struct NegotiatedVersion {
     version: [u8; 64],
 }
 
+/// Inputs of [`ControlNode::preflight_and_promote_map`]: a small struct so the helper call in
+/// [`ControlNode::map_memory_dma`] passes one pointer and keeps the function's stack frame
+/// bounded (kernel module build gate counts argument pushes as stack use).
+struct MapPromotionCheck {
+    client: u32,
+    va_space_handle: u32,
+    dma: u32,
+    handle: u32,
+    gpu: u32,
+    space_pdb: u64,
+    space_id: u64,
+    space_limit: u64,
+    space_start: u64,
+    map_len_for_va: u64,
+    map_len_aligned: u64,
+    /// `u64::MAX` for a dynamic mapping (a fixed VA is never `u64::MAX`, which is beyond
+    /// `VA_LIMIT` and rejected earlier as out of bounds).
+    fixed_va: u64,
+    flags: u8,
+}
+
+impl MapPromotionCheck {
+    const VIRT_NON_RANGED: u8 = 1;
+    const IS_GSP: u8 = 2;
+    const EXTERNALLY_OWNED: u8 = 4;
+
+    fn flag(&self, bit: u8) -> bool {
+        self.flags & bit != 0
+    }
+}
+
 struct DmaMapExecPlan {
     client: u32,
     dma: u32,
@@ -361,6 +392,12 @@ struct DmaMapPrepAux {
     pte_adjust: u64,
     virt_range: Option<memory::Extent>,
     fixed_va: Option<u64>,
+    /// Request device handle (`NVOS46` word 4); the VA-space limit is resolved per
+    /// `(client, dev_handle, dma, va_space_handle)` in `reserve_map_memory_dma_va`.
+    dev_handle: u32,
+    /// Requested map length after range clamping; gates the pre-reservation promotion
+    /// (`req_map != 0`) in `reserve_map_memory_dma_va`.
+    req_map: u64,
 }
 
 pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
@@ -2757,7 +2794,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         space_limit: u64,
         space_start: u64,
         map_len_for_va: u64,
-    ) -> bool {
+    ) -> Result<(), NvStatus> {
         let policy = DmaVaPolicy::new(
             self.gpus.facts(gpu),
             gpu,
@@ -2796,9 +2833,159 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 )
                 .is_some()
         };
-        va_available
-            && self.classes.memory.reserve_dma_va_slot()
-            && self.classes.reserve_dma_map_slot()
+        // The status matches what the map would return after the promotion: no VA in the
+        // window (`NO_MEMORY`), a refused `dma_mappings` slot (the dynamic allocation ends
+        // in `NO_MEMORY`), or a refused `dma_maps` record (`INSUFFICIENT_RESOURCES` from
+        // `reserve_dma_map`). Returning it here keeps a failed map from inserting the
+        // temporary VA record, whose `bump_dma_ref` would drop the displacement note.
+        if !va_available {
+            return Err(status::NO_MEMORY);
+        }
+        if !self.classes.memory.reserve_dma_va_slot() {
+            return Err(status::NO_MEMORY);
+        }
+        if !self.classes.reserve_dma_map_slot() {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        Ok(())
+    }
+
+    /// Pre-promotion storage preflight and promotion of a displaced `System` object for
+    /// `NV_ESC_RM_MAP_MEMORY_DMA`. The fixed path validates its VA and reserves its mapping
+    /// record next, the dynamic path chooses a VA first: in both cases every check before
+    /// the mapping record and a `dma_mappings` slot are settled before the promotion, so a
+    /// failed map does not leave the object promoted. Returns `OK` when the map may go on.
+    #[inline(never)]
+    fn preflight_and_promote_map(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        mem: &mut memory::Object,
+        p: &MapPromotionCheck,
+    ) -> NvStatus {
+        let storage_ready = if p.fixed_va != u64::MAX {
+            match self.fixed_map_storage_preflight(
+                p.client,
+                p.va_space_handle,
+                p.dma,
+                p.handle,
+                p.gpu,
+                p.space_pdb,
+                p.space_id,
+                p.fixed_va,
+                p.map_len_for_va,
+                p.map_len_aligned,
+                p.flag(MapPromotionCheck::VIRT_NON_RANGED),
+                p.flag(MapPromotionCheck::IS_GSP),
+                p.flag(MapPromotionCheck::EXTERNALLY_OWNED),
+            ) {
+                Ok(ready) => ready,
+                Err(st) => return st,
+            }
+        } else {
+            match self.promotion_va_available(
+                p.client,
+                p.va_space_handle,
+                p.dma,
+                p.gpu,
+                p.space_pdb,
+                p.space_id,
+                p.space_limit,
+                p.space_start,
+                p.map_len_for_va,
+            ) {
+                Ok(()) => true,
+                Err(st) => return st,
+            }
+        };
+        if storage_ready
+            && let Some(heap) = self.gpus.facts(p.gpu).and_then(|f| f.video)
+            && let Some(ce) = engine.eviction_engine(p.gpu)
+            && let Some(local) = self.classes.promote_before_map(os, ce, *mem, heap)
+        {
+            mem.backing = local;
+        }
+        status::OK
+    }
+
+    /// Pre-promotion storage preflight for a fixed-VA map: the VA span and shared-directory
+    /// checks, the GSP reserved range and quarantined spans, then the `dma_maps` record slot
+    /// (when [`gpu::GpuClasses::dma_map_reservable`] reports that the exact remap needs one)
+    /// and a `dma_mappings` slot (unless an exact `(client, space, base)` record is replaced
+    /// in place and reuses its slot). `Ok(false)` when the record validation fails: the map
+    /// path below retires overlapping pending cleanups and reports the final status.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn fixed_map_storage_preflight(
+        &mut self,
+        client: u32,
+        va_space_handle: u32,
+        dma: u32,
+        handle: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        map_len_for_va: u64,
+        map_len_aligned: u64,
+        virt_non_ranged: bool,
+        is_gsp: bool,
+        externally_owned: bool,
+    ) -> Result<bool, NvStatus> {
+        if !self.fixed_va_available(client, gpu, space_pdb, va, map_len_for_va) {
+            return Err(status::NO_MEMORY);
+        }
+        let aligned = va & !0xfff;
+        if self.gsp_reserved_va(
+            aligned,
+            map_len_aligned,
+            virt_non_ranged,
+            is_gsp,
+            externally_owned,
+        ) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        if let Some(end) = aligned.checked_add(map_len_aligned)
+            && self
+                .classes
+                .has_overlapping_quarantined_va(gpu, space_pdb, space_id, aligned, end)
+        {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        // The same record validation and `dma_maps` slot as the later `reserve_dma_map`,
+        // before the promotion: an exact remap reuses its record. A conflict (an
+        // overlapping `pending_cleanup` record included) keeps the object unpromoted; the
+        // map path below retires overlapping pending cleanups and reports the final
+        // `reserve_dma_map` status.
+        match self.classes.dma_map_reservable(
+            client,
+            dma,
+            handle,
+            gpu,
+            space_pdb,
+            space_id,
+            aligned,
+            map_len_aligned,
+        ) {
+            Ok(needs_slot) => {
+                if needs_slot && !self.classes.reserve_dma_map_slot() {
+                    return Err(status::INSUFFICIENT_RESOURCES);
+                }
+                // `record_dma_va_transactional` removes an exact `(client, space, base)`
+                // record before inserting its replacement, so a remap over it needs no
+                // additional `dma_mappings` slot.
+                if !self
+                    .classes
+                    .memory
+                    .dma_va_slot_reusable(client, va_space_handle, aligned)
+                    && !self.classes.memory.reserve_dma_va_slot()
+                {
+                    return Err(status::NO_MEMORY);
+                }
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
     }
 
     /// Whether the shared-directory reservation of a fixed mapping can name `fixed_va`
@@ -3007,7 +3194,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let pte_adjust = eff_offset & 0xfff;
         let mem_off_aligned = eff_offset & !0xfff;
-        let Some(mut mem) = self
+        let Some(mem) = self
             .classes
             .memory
             .find(client, mem_h)
@@ -3114,6 +3301,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             pte_adjust,
             virt_range,
             fixed_va,
+            dev_handle,
+            req_map,
         };
         let st = self.reserve_map_memory_dma_va(os, engine, &mut plan, &aux);
         if st != status::OK {
@@ -3141,7 +3330,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let pte_adjust = aux.pte_adjust;
         let virt_range = aux.virt_range;
         let fixed_va = aux.fixed_va;
-        let backing = plan.mem.backing;
+        let dev_handle = aux.dev_handle;
+        let req_map = aux.req_map;
+        let mem_h = plan.mem_h;
         // P0-3: on a pre-GSP GPU an explicit native space (`native_default_root`) gets its own
         // root page directory in VRAM instead of sharing the GPU default root, so two clients
         // cannot collide at the same VA (0x51 NO_MEMORY in the shared default root). This runs
@@ -3217,74 +3408,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if req_map != 0
             && gpu == phys_gpu
             && handle == mem_h
-            && matches!(mem.backing, Backing::System { .. })
+            && matches!(plan.mem.backing, Backing::System { .. })
         {
-            // The fixed path validates its VA and reserves its mapping record next, the
-            // dynamic path chooses a VA first: in both cases every check before the
-            // mapping record and a `dma_mappings` slot are settled before the promotion,
-            // so a failed map does not leave the object promoted.
-            let storage_ready = if let Some(va) = fixed_va {
-                if !self.fixed_va_available(client, gpu, space_pdb, va, map_len_for_va) {
-                    return status::NO_MEMORY;
-                }
-                let aligned = va & !0xfff;
-                if self.gsp_reserved_va(
-                    aligned,
-                    map_len_aligned,
-                    virt_range.is_none(),
-                    is_gsp,
-                    externally_owned,
-                ) {
-                    return status::INVALID_ARGUMENT;
-                }
-                if let Some(end) = aligned.checked_add(map_len_aligned)
-                    && self
-                        .classes
-                        .has_overlapping_quarantined_va(gpu, space_pdb, space_id, aligned, end)
-                {
-                    return status::INVALID_ARGUMENT;
-                }
-                // The same record validation and `dma_maps` slot as the later
-                // `reserve_dma_map`, before the promotion: an exact remap reuses its record.
-                // A conflict (an overlapping `pending_cleanup` record included) keeps the
-                // object unpromoted; the map path below retires overlapping pending
-                // cleanups and reports the final `reserve_dma_map` status.
-                let record_ready = match self.classes.dma_map_reservable(
-                    client,
-                    dma,
-                    handle,
-                    gpu,
-                    space_pdb,
-                    space_id,
-                    aligned,
-                    map_len_aligned,
-                ) {
-                    Ok(needs_slot) => !needs_slot || self.classes.reserve_dma_map_slot(),
-                    Err(_) => false,
-                };
-                record_ready && self.classes.memory.reserve_dma_va_slot()
-            } else {
-                self.promotion_va_available(
-                    client,
-                    va_space_handle,
-                    dma,
-                    gpu,
-                    space_pdb,
-                    space_id,
-                    space_limit,
-                    space_start,
-                    map_len_for_va,
-                )
+            let mut flags = 0;
+            if virt_range.is_none() {
+                flags |= MapPromotionCheck::VIRT_NON_RANGED;
+            }
+            if is_gsp {
+                flags |= MapPromotionCheck::IS_GSP;
+            }
+            if externally_owned {
+                flags |= MapPromotionCheck::EXTERNALLY_OWNED;
+            }
+            let check = MapPromotionCheck {
+                client,
+                va_space_handle,
+                dma,
+                handle,
+                gpu,
+                space_pdb,
+                space_id,
+                space_limit,
+                space_start,
+                map_len_for_va,
+                map_len_aligned,
+                fixed_va: fixed_va.unwrap_or(u64::MAX),
+                flags,
             };
-            if storage_ready
-                && let Some(heap) = self.gpus.facts(gpu).and_then(|f| f.video)
-                && let Some(ce) = engine.eviction_engine(gpu)
-                && let Some(local) = self.classes.promote_before_map(os, ce, mem, heap)
-            {
-                mem.backing = local;
+            let st = self.preflight_and_promote_map(os, engine, &mut plan.mem, &check);
+            if st != status::OK {
+                return st;
             }
         }
-        let backing = mem.backing;
+        let backing = plan.mem.backing;
         if map_len_aligned != 0
             && !matches!(
                 backing,

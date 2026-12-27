@@ -4327,8 +4327,12 @@ impl VirtRootStamp {
 
 /// Target hardware root of a dynamic DMA VA search: stored [`VirtRootStamp`]s are
 /// matched against it directly (`virt_root_matches`) instead of resolving handles.
+/// `present` is false for [`TargetRoot::NONE`] (the convenience `alloc_dma_va_in_space`
+/// wrapper supplies no root): stamped entries are then matched through the `same_space`
+/// callback like unstamped ones, since an all-zero root is a real root of GPU 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TargetRoot {
+    pub present: bool,
     pub gpu: u32,
     pub explicit_new: bool,
     pub space_pdb: u64,
@@ -4336,18 +4340,38 @@ pub struct TargetRoot {
 }
 
 impl TargetRoot {
+    pub const NONE: Self = Self {
+        present: false,
+        gpu: 0,
+        explicit_new: false,
+        space_pdb: 0,
+        space_id: 0,
+    };
+
+    #[inline(always)]
+    pub const fn resolved(gpu: u32, explicit_new: bool, space_pdb: u64, space_id: u64) -> Self {
+        Self {
+            present: true,
+            gpu,
+            explicit_new,
+            space_pdb,
+            space_id,
+        }
+    }
+
     #[inline(always)]
     pub fn matches(&self, stamp: VirtRootStamp) -> bool {
-        virt_root_matches(
-            stamp.gpu,
-            stamp.explicit_new,
-            stamp.space_pdb,
-            stamp.space_id,
-            self.gpu,
-            self.explicit_new,
-            self.space_pdb,
-            self.space_id,
-        )
+        self.present
+            && virt_root_matches(
+                stamp.gpu,
+                stamp.explicit_new,
+                stamp.space_pdb,
+                stamp.space_id,
+                self.gpu,
+                self.explicit_new,
+                self.space_pdb,
+                self.space_id,
+            )
     }
 }
 
@@ -8868,7 +8892,7 @@ impl<A: RmAlloc> Table<A> {
             start,
             gsp_reserved,
             externally_owned,
-            TargetRoot::default(),
+            TargetRoot::NONE,
             None,
             |c, _h, _g, s| same_space(c, s),
             |_| true,
@@ -8916,7 +8940,7 @@ impl<A: RmAlloc> Table<A> {
                         // it by handle would pick another Device of the client and count an
                         // independent root's range as occupied (or miss the target's own).
                         let stamp = self.virt_object_stamp(slot);
-                        let matches = if stamp.stamped {
+                        let matches = if stamp.stamped && target_root.present {
                             stamp.valid && target_root.matches(stamp)
                         } else {
                             same_space(object.client, object.handle, object.gpu, owner)
@@ -8945,7 +8969,7 @@ impl<A: RmAlloc> Table<A> {
         for mapping in self.dma_mappings.iter().flatten() {
             let shared = shared_gpu.is_some() && mapping.shared_gpu == shared_gpu;
             let stamp = mapping.root_stamp();
-            let matches = if stamp.stamped {
+            let matches = if stamp.stamped && target_root.present {
                 mapping.reserves_va && stamp.valid && target_root.matches(stamp)
             } else {
                 let dma_gpu = self.find(mapping.client, mapping.dma).map_or(0, |o| o.gpu);
@@ -9271,6 +9295,25 @@ impl<A: RmAlloc> Table<A> {
                 }
                 None
             }
+        }
+    }
+    /// Whether [`Self::record_dma_va_transactional`] at `(client, space, base)` replaces
+    /// an existing record in place: that path removes the matching slot before inserting
+    /// its replacement, so no additional `dma_mappings` slot is needed when one exists.
+    #[inline(never)]
+    pub fn dma_va_slot_reusable(&self, client: u32, space: u32, base: u64) -> bool {
+        let key = dma_base_key(base);
+        let matches = |m: DmaMapping| m.client == client && m.space == space && m.base == base;
+        if self.dma_index.is_active() {
+            self.dma_index
+                .find(client, key, |slot| {
+                    self.dma_mappings[slot].is_some_and(matches)
+                })
+                .is_some()
+        } else {
+            self.dma_mappings
+                .iter()
+                .any(|slot| slot.is_some_and(matches))
         }
     }
     /// Whether an explicit fixed-VA mapping of `size` bytes at `base` can be recorded
@@ -11625,7 +11668,7 @@ pub(super) mod tests {
             0,
             true,
             false,
-            TargetRoot::default(),
+            TargetRoot::NONE,
             None,
             |c, _h, _g, s| c == 2 && s == 0x20,
             |_| true,
@@ -11637,7 +11680,7 @@ pub(super) mod tests {
             0,
             true,
             false,
-            TargetRoot::default(),
+            TargetRoot::NONE,
             None,
             |c, _h, _g, s| c == 2 && s == 0x20,
             |_| true,
@@ -11696,6 +11739,100 @@ pub(super) mod tests {
             )
             .expect("non-GSP dynamic VA");
         assert_eq!(plain, FIRST);
+    }
+
+    /// The convenience [`Table::alloc_dma_va_in_space`] wrapper passes
+    /// [`TargetRoot::NONE`] (no target root): stamped virtual objects and stamped DMA
+    /// mappings of the space are then matched through `same_space` instead of the
+    /// all-zero root, so a second allocation for the same client/space does not reuse
+    /// their VA.
+    #[test]
+    fn alloc_dma_va_in_space_without_target_root_matches_stamped_entries_via_callback() {
+        let mut table: Table = Table::new();
+        let r1 = Extent {
+            base: 0x20_0000,
+            last: 0x3f_ffff,
+        };
+        table
+            .insert_stamped(
+                Object {
+                    client: 1,
+                    handle: 0x100,
+                    gpu: 1,
+                    size: 0x20_0000,
+                    backing: Backing::Virtual {
+                        space: 0x10,
+                        range: Some(r1),
+                        pte_kind: 0,
+                        page_size: PAGE_64K,
+                        sparse: false,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                },
+                VirtRootStamp::resolved(1, false, 0x1_0000_0000, 10),
+            )
+            .unwrap();
+        const LIMIT: u64 = 0xbf_ffff;
+        let (dm_va, _) = table
+            .alloc_dma_va_indexed(
+                1,
+                0x10,
+                0x70,
+                0x80,
+                0x20_0000,
+                0x20_0000,
+                LIMIT,
+                0,
+                false,
+                false,
+                1,
+                false,
+                0x1_0000_0000,
+                10,
+                |_| true,
+            )
+            .expect("stamped reserving mapping");
+        assert_eq!(dm_va, 0x40_0000, "r1 is occupied in the indexed space");
+        // No target root: the stamped virtual object (r1) and the stamped mapping (dm_va)
+        // both block the next allocation through the same_space callback (the all-zero
+        // root would skip both).
+        let next = table
+            .alloc_dma_va(1, 0x10, 0x71, 0x81, 0x20_0000, LIMIT, 0)
+            .expect("convenience dynamic VA");
+        assert_eq!(next, 0x60_0000);
+        // The availability check agrees with the absent root: neither r1 nor dm_va fits
+        // a request that would fit the whole window if they were skipped.
+        assert!(!table.dma_va_available_in_space_with_extra(
+            0x70_0000,
+            None,
+            LIMIT,
+            0,
+            false,
+            false,
+            TargetRoot::NONE,
+            None,
+            |c, _h, _g, s| c == 1 && s == 0x10,
+            |_| true,
+        ));
+        // A different space of the same client is not blocked by the stamped entries.
+        assert!(table.dma_va_available_in_space_with_extra(
+            0x70_0000,
+            None,
+            LIMIT,
+            0,
+            false,
+            false,
+            TargetRoot::NONE,
+            None,
+            |c, _h, _g, s| c == 1 && s == 0x11,
+            |_| true,
+        ));
+        let other = table
+            .alloc_dma_va(1, 0x11, 0x72, 0x82, 0x20_0000, LIMIT, 0)
+            .expect("other space dynamic VA");
+        assert_eq!(other, 0x20_0000);
     }
 
     /// The indexed GSP dynamic search excludes the kernel context reservation the same
