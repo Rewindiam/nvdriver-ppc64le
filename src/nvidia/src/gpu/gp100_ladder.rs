@@ -95,8 +95,11 @@ impl Rung {
 ///
 /// The PCI address is not a card identity. The two cards of the first recording have the same
 /// board and VBIOS 86.00.41.00.06 and differ per card: LADDER_01 starts at 712.5/718.75 mV
-/// (evaluated rail difference 4924 uV); the cards at 02:00.0 / 03:00.0 (recorded 2026-12-20)
-/// start at 706.25/712.5 and 700/706.25 mV (differences 5027 and 5155 uV).
+/// (evaluated rail difference 4924 uV). After the card swap of 2026-12-27 17:52 the card at
+/// 02:00.0 is the one recorded at 03:00.0 in 2026-12-20 (serial 0323616004194, evaluated rail
+/// difference 5155 uV, starts at 693.75/700 mV in the 2026-12-27 trace), and the card at
+/// 03:00.0 is a new card (serial 0323216087378, difference 5321/5322 uV, starts at
+/// 681.25/687.5 mV).
 /// Another P100-PCIE-16GB on the same address is not the recorded card, so `Off` withholds
 /// every recorded table; the runtime `ladder_fits` check against the card's own #41 answer is
 /// still the final gate before any voltage or clock request when they are allowed.
@@ -368,10 +371,11 @@ pub fn outer_limit_uv(domain: u16, bus: u8, device: u8, function: u8) -> Option<
         (0, 0x0a, 0, 0) => Some(800_000),
         (0, 0x09, 0, 0) => Some(850_000),
         // 01:00.0: stock's highest target (825 mV) plus three steps, the most a regulator was
-        // seen above its target on the ladder cards. 02:00.0 / 03:00.0 (2026-12-20): the same
-        // 843.75 mV (read-back 818.75 mV at 1328 MHz in the windows, 843.75 mV on 02 in the
-        // 2026-12-19 dump; highest recorded targets 812.5 mV (02) / 800 mV (03) + three steps =
-        // 831.25 / 818.75 mV).
+        // seen above its target on the ladder cards. 02:00.0 / 03:00.0: the same 843.75 mV
+        // (2026-12-20: read-back 818.75 mV at 1328 MHz; after the 2026-12-27 swap: 27.12
+        // read-back max 818.75 mV (02) / 812.5 mV (03), highest recorded targets 800 mV (both)
+        // + three steps = 818.75 mV; 843.75 mV stays as in the 20.12 tables, and the plan's
+        // stage 2 target 800 + 12.5 = 812.5 mV fits under it).
         (0, 0x01, 0, 0) | (0, 0x02, 0, 0) | (0, 0x03, 0, 0) => Some(843_750),
         _ => None,
     }
@@ -435,11 +439,17 @@ pub fn evaluated_range(
         (0, 0x09, 0, 0) => Some([[706_922, 710_605], [711_654, 715_337]]),
         // 01:00.0: stock's own #41 answers (4 starts, mmiotrace 2026-12-17).
         (0, 0x01, 0, 0) => Some([[706_976, 708_315], [711_900, 713_239]]),
-        // 02:00.0 / 03:00.0: stock's own #41 answers in the 2026-12-20 stock windows
-        // (161337, 162930, 164541, 171316) at 30-32 C: 18 answers / 9 answers, differences
-        // 5027 / 5155.
-        (0, 0x02, 0, 0) => Some([[700_410, 701_392], [705_437, 706_419]]),
-        (0, 0x03, 0, 0) => Some([[694_932, 696_071], [700_087, 701_225]]),
+        // 02:00.0 (2026-12-27: the card that was at 03:00.0 until the swap of 17:52, serial
+        // 0323616004194): stock's own #41 answers in the 2026-12-27 trace — dmesg notes
+        // 17:52-18:56 (699374/704529, 688370/693525, 688504/693658, 687053/692208,
+        // 687410/692565) and queue hash41.jsonl (685468/690623, 690022/695176) — differences
+        // 5154/5155. Low end 685468/690623, high end 699374/704529 (both 5155).
+        (0, 0x02, 0, 0) => Some([[685_468, 699_374], [690_623, 704_529]]),
+        // 03:00.0 (2026-12-27: the new card, serial 0323216087378): stock's own #41 answers in
+        // the 2026-12-27 trace — dmesg notes 17:52-18:56 (689769/695090, 678340/683661,
+        // 678295/683617, 675929/681251, 677581/682902) — differences 5321/5322. Low end
+        // 675929/681251 (5322), high end 689769/695090 (5321).
+        (0, 0x03, 0, 0) => Some([[675_929, 689_769], [681_251, 695_090]]),
         _ => None,
     }
 }
@@ -992,26 +1002,30 @@ pub const LADDER_01: [Rung; 3] = [
     rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [825_000, 825_000], [825_000, 825_000], 2),
 ];
 
-/// P100-PCIE-16GB card 02 (PCI 0000:02:00.0), 2026-12-20 stock windows (161337, 162930, 164541,
-/// 171316): CLK SET points 810 (706.25/712.5 mV), 2379/2354/2303/2126 (743.75/743.75 mV) and
-/// 2657/2607/2556/2379 (812.5/812.5 mV, captured in 171316 reload1, reply seq 37) —
-/// `PlanTop::Stock` builds (stage 1 2379, stage 2 2657).
+/// P100-PCIE-16GB at 02:00.0: after the card swap of 2026-12-27 17:52 this is the card that was
+/// at 03:00.0 in the 2026-12-20 stock windows (serial 0323616004194, evaluated rail difference
+/// 5155 uV). Lower rung from the 2026-12-27 stock trace (18:38-18:58): CLK SET 810
+/// (693.75/700 mV, 10 points, matches idle VID/PWM read-back). The upper rungs are the same
+/// card's 2026-12-20 CLK SET points (windows 161337, 162930, 164541, 171316): 2379/2379/2328/2151
+/// (743.75/743.75 mV) and 2657/2607/2556/2379 (800/800 mV) — `PlanTop::Stock` builds (stage 1
+/// 2379, stage 2 2657). The one-off 2632/2455 points of 171316 are steps to 2657 and are not
+/// separate rungs.
 #[rustfmt::skip]
 pub const LADDER_02: [Rung; 3] = [
-    rung([810_000, 1_544_000, 1_544_000, 1_670_000], [706_250, 712_500], [706_250, 712_500], 40),
-    rung([2_379_000, 2_354_000, 2_303_000, 2_126_000], [743_750, 743_750], [743_750, 743_750], 1),
-    rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [812_500, 812_500], [812_500, 812_500], 1),
+    rung([810_000, 1_544_000, 1_544_000, 1_670_000], [693_750, 700_000], [693_750, 700_000], 10),
+    rung([2_379_000, 2_379_000, 2_328_000, 2_151_000], [743_750, 743_750], [743_750, 743_750], 3),
+    rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [800_000, 800_000], [800_000, 800_000], 2),
 ];
 
-/// P100-PCIE-16GB card 03 (PCI 0000:03:00.0), 2026-12-20 stock windows (161337, 162930, 164541,
-/// 171316): CLK SET points 810 (706.25/706.25 mV), 2379/2379/2328/2151 (743.75/743.75 mV) and
-/// 2657/2607/2556/2379 (800/800 mV, captured in the 164541 and 171316 reloads) — PlanTop::Stock
-/// builds (stage 1 2379, stage 2 2657). The one-off 2632/2455 points of 171316 are steps to 2657
-/// (same other domains as 2657 / one step over 2379) and are not separate rungs.
+/// P100-PCIE-16GB at 03:00.0: the new card of the 2026-12-27 swap (serial 0323216087378,
+/// evaluated rail difference 5321/5322 uV). From the 2026-12-27 stock trace (18:38-18:58):
+/// CLK SET points 810 (681.25/687.5 mV, 10 points, matches idle VID/PWM read-back),
+/// 2379/2379/2328/2151 (731.25/731.25 mV, 1 point) and 2657/2607/2556/2379 (800/800 mV,
+/// 2 points) — `PlanTop::Stock` builds (stage 1 2379, stage 2 2657).
 #[rustfmt::skip]
 pub const LADDER_03: [Rung; 3] = [
-    rung([810_000, 1_544_000, 1_544_000, 1_670_000], [706_250, 706_250], [706_250, 706_250], 29),
-    rung([2_379_000, 2_379_000, 2_328_000, 2_151_000], [743_750, 743_750], [743_750, 743_750], 3),
+    rung([810_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [681_250, 687_500], 10),
+    rung([2_379_000, 2_379_000, 2_328_000, 2_151_000], [731_250, 731_250], [731_250, 731_250], 1),
     rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [800_000, 800_000], [800_000, 800_000], 2),
 ];
 
@@ -1639,13 +1653,16 @@ mod tests {
         assert_eq!(Source::from_parameter(1), Some(Source::Off));
         assert_eq!(Source::from_parameter(2), None);
         assert_eq!(Source::from_parameter(u32::MAX), None);
+        // 2026-12-27 swap: 02 is the card that was at 03 in 2026-12-20 (diff 5155), 03 is the
+        // new card (diff 5321/5322); first-point voltages from the 2026-12-27 trace/idle
+        // read-back.
         assert_eq!(
             ladder(0, 0x02, 0, 0).map(|r| r[0].target_uv),
-            Some([706_250, 712_500])
+            Some([693_750, 700_000])
         );
         assert_eq!(
             ladder(0, 0x03, 0, 0).map(|r| r[0].target_uv),
-            Some([706_250, 706_250])
+            Some([681_250, 687_500])
         );
         assert_eq!(
             ladder(0, 0x01, 0, 0).map(|r| r[0].target_uv),
@@ -1653,9 +1670,83 @@ mod tests {
         );
         let difference = |bus| evaluated_difference(&evaluated_range(0, bus, 0, 0).unwrap());
         assert_eq!(difference(0x01), 4924);
-        assert_eq!(difference(0x02), 5027);
-        assert_eq!(difference(0x03), 5155);
+        assert_eq!(difference(0x02), 5155);
+        assert_eq!(difference(0x03), 5322);
         assert_eq!(difference(0x0a), 5533);
+    }
+
+    /// The 2026-12-27 card swap: the card at 02:00.0 is the one recorded at 03:00.0 in
+    /// 2026-12-20 (serial 0323616004194, evaluated rail difference 5155 uV), the card at
+    /// 03:00.0 is new (serial 0323216087378, difference 5321/5322 uV). Every #41 answer the
+    /// driver logged for either card in the 2026-12-27 trace passes at its address and is
+    /// refused at the other one (the difference between the rails, `EVALUATED_DIFFERENCE_TOLERANCE_UV`
+    /// of 8 uV), despite the widened ranges overlapping.
+    #[test]
+    fn swapped_cards_fit_only_their_own_address_20261227() {
+        const CARD_02: (u16, u8, u8, u8) = (0, 0x02, 0, 0);
+        const CARD_03: (u16, u8, u8, u8) = (0, 0x03, 0, 0);
+        // (own rail 0, own rail 1) from dmesg notes 0x4c4703ab (17:52, 18:28, 18:31,
+        // 18:44, 18:56) and queue hash41.jsonl (18:40, 18:54); shared words as in `evaluated`.
+        let card_02: [(u32, u32); 7] = [
+            (699_374, 704_529),
+            (688_370, 693_525),
+            (688_504, 693_658),
+            (687_053, 692_208),
+            (687_410, 692_565),
+            (685_468, 690_623),
+            (690_022, 695_176),
+        ];
+        let card_03: [(u32, u32); 5] = [
+            (689_769, 695_090),
+            (678_340, 683_661),
+            (678_295, 683_617),
+            (675_929, 681_251),
+            (677_581, 682_902),
+        ];
+        for (rail0, rail1) in card_02 {
+            assert!((rail1 - rail0).abs_diff(5_155) <= 1);
+            let words = evaluated([rail0, rail1]);
+            assert_eq!(ladder_fits(0x10de, 0x15f8, CARD_02, words), Ok(()));
+            assert_eq!(
+                ladder_fits(0x10de, 0x15f8, CARD_03, words),
+                Err(NotThisCard::Difference {
+                    uv: rail1 - rail0,
+                    ladder_uv: 5_322,
+                })
+            );
+        }
+        for (rail0, rail1) in card_03 {
+            assert!((rail1 - rail0).abs_diff(5_321) <= 1);
+            let words = evaluated([rail0, rail1]);
+            assert_eq!(ladder_fits(0x10de, 0x15f8, CARD_03, words), Ok(()));
+            assert_eq!(
+                ladder_fits(0x10de, 0x15f8, CARD_02, words),
+                Err(NotThisCard::Difference {
+                    uv: rail1 - rail0,
+                    ladder_uv: 5_155,
+                })
+            );
+        }
+        // The 2026-12-20 answers of the old cards at their old addresses no longer fit: the old
+        // 02 card (difference 5027) fits neither address, the old 03 card (5155) fits 02.
+        let old_02 = evaluated([700_410, 705_437]);
+        assert_eq!(
+            ladder_fits(0x10de, 0x15f8, CARD_02, old_02),
+            Err(NotThisCard::Difference {
+                uv: 5_027,
+                ladder_uv: 5_155,
+            })
+        );
+        assert!(ladder_fits(0x10de, 0x15f8, CARD_03, old_02).is_err());
+        let old_03 = evaluated([694_932, 700_087]);
+        assert_eq!(ladder_fits(0x10de, 0x15f8, CARD_02, old_03), Ok(()));
+        assert_eq!(
+            ladder_fits(0x10de, 0x15f8, CARD_03, old_03),
+            Err(NotThisCard::Difference {
+                uv: 5_155,
+                ladder_uv: 5_322,
+            })
+        );
     }
 
     /// The state step 9 left on a card: the read-backs, the boot clocks.
@@ -2465,14 +2556,15 @@ mod bus01_02_ladders {
         }
     }
 
-    /// The 02/03 cards' numbers: stock's first-point voltages, outer limit 843.75 mV,
-    /// plan_top 0/1/2+, and the guard windows the plan computes (825 mV on 02, 812.5 mV on 03
-    /// at stage 2; 756.25 mV at stage 1), with the window bounded by the first-point read-back.
+    /// The 02/03 cards' numbers after the 2026-12-27 swap: stock's first-point voltages,
+    /// outer limit 843.75 mV, plan_top 0/1/2+, and the guard windows the plan computes (812.5 mV
+    /// at stage 2 on both cards; 756.25 mV at stage 1 on 02, 743.75 mV on 03), with the window
+    /// bounded by the first-point read-back.
     #[test]
     fn bus02_03_plan_top_guard_and_first_point() {
         for (bus, first, stage2_guard) in [
-            (0x02u8, [706_250, 712_500], [825_000; RAILS]),
-            (0x03, [700_000, 706_250], [812_500; RAILS]),
+            (0x02u8, [693_750, 700_000], [812_500; RAILS]),
+            (0x03, [681_250, 687_500], [812_500; RAILS]),
         ] {
             assert_eq!(first_point_uv(0, bus, 0, 0), first);
             assert_eq!(outer_limit_uv(0, bus, 0, 0), Some(843_750));
@@ -2497,10 +2589,19 @@ mod bus01_02_ladders {
             );
             assert_eq!(
                 one.point(one.aim()).unwrap().rails.map(|r| r.target_uv),
-                [756_250; RAILS]
+                if bus == 0x02 {
+                    [756_250; RAILS]
+                } else {
+                    [743_750; RAILS]
+                }
             );
+            let stage1_guard = if bus == 0x02 {
+                [756_250; RAILS]
+            } else {
+                [743_750; RAILS]
+            };
             let (duty, code) = plan_window(&one, first, 160, 0, 0);
-            assert_eq!(window_caps(code, duty, 160), [756_250; RAILS]);
+            assert_eq!(window_caps(code, duty, 160), stage1_guard);
             assert_eq!(PlanTop::from_parameter(0), Some(PlanTop::Stock));
             assert_eq!(PlanTop::from_parameter(1), Some(PlanTop::StageOne));
             for bad in [2u32, 3, u32::MAX] {

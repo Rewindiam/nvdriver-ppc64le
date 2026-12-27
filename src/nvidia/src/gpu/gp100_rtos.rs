@@ -30,9 +30,10 @@ pub fn duty_cap(domain: u16, bus: u8, device: u8, function: u8) -> u32 {
         (0, 0x0a, 0, 0) => 62,
         // 01:00.0: stock's rail 1 at 810 MHz, 718.75 mV, at period 160
         (0, 0x01, 0, 0) => 67,
-        // 02:00.0 / 03:00.0 (2026-12-20 stock windows): rail 1 at 810 MHz, 712.5 / 706.25 mV
-        (0, 0x02, 0, 0) => 66,
-        (0, 0x03, 0, 0) => 65,
+        // 02:00.0 / 03:00.0 (2026-12-27 stock trace after the card swap): rail 1 at 810 MHz,
+        // 700 / 687.5 mV (matches idle PWM duty 64 / 62)
+        (0, 0x02, 0, 0) => 64,
+        (0, 0x03, 0, 0) => 62,
         _ => 62,
     }
 }
@@ -475,8 +476,8 @@ mod tests {
     fn caps_follow_the_pci_address_and_default_low() {
         assert_eq!(duty_cap(0, 0x0a, 0, 0), 62);
         assert_eq!(duty_cap(0, 0x09, 0, 0), 68);
-        assert_eq!(duty_cap(0, 0x02, 0, 0), 66);
-        assert_eq!(duty_cap(0, 0x03, 0, 0), 65);
+        assert_eq!(duty_cap(0, 0x02, 0, 0), 64);
+        assert_eq!(duty_cap(0, 0x03, 0, 0), 62);
         assert_eq!(duty_cap(0, 0x0b, 0, 0), 62);
         assert_eq!(duty_cap(1, 0x09, 0, 0), 62);
         assert_eq!(duty_cap(0, 0x09, 0, 1), 62);

@@ -103,9 +103,10 @@ pub fn first_point_uv(domain: u16, bus: u8, device: u8, function: u8) -> [u32; R
         (0, 0x09, 0, 0) => [712_500, 718_750],
         // 01:00.0 (mmiotrace 2026-12-17, every start)
         (0, 0x01, 0, 0) => [712_500, 718_750],
-        // 02:00.0 / 03:00.0: 2026-12-20 stock windows (CLK SET at 810 MHz, matches idle VID/PWM)
-        (0, 0x02, 0, 0) => [706_250, 712_500],
-        (0, 0x03, 0, 0) => [700_000, 706_250],
+        // 02:00.0 / 03:00.0: 2026-12-27 stock trace after the card swap (CLK SET at 810 MHz,
+        // matches idle VID/PWM read-back: 02 693.75/700, 03 681.25/687.5)
+        (0, 0x02, 0, 0) => [693_750, 700_000],
+        (0, 0x03, 0, 0) => [681_250, 687_500],
         _ => [712_500, 718_750],
     }
 }
@@ -1064,8 +1065,8 @@ mod tests {
     fn targets_never_below_stocks_first_point() {
         assert_eq!(first_point_uv(0, 0x0a, 0, 0), [675_000, 681_250]);
         assert_eq!(first_point_uv(0, 0x09, 0, 0), [712_500, 718_750]);
-        assert_eq!(first_point_uv(0, 0x02, 0, 0), [706_250, 712_500]);
-        assert_eq!(first_point_uv(0, 0x03, 0, 0), [700_000, 706_250]);
+        assert_eq!(first_point_uv(0, 0x02, 0, 0), [693_750, 700_000]);
+        assert_eq!(first_point_uv(0, 0x03, 0, 0), [681_250, 687_500]);
         assert_eq!(first_point_uv(0, 0x01, 0, 0), [712_500, 718_750]);
         assert_eq!(first_point_uv(0, 0x41, 0, 0), [712_500, 718_750]);
         for rail in 0..RAILS {
