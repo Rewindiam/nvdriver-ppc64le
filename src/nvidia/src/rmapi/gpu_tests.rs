@@ -52411,6 +52411,125 @@ fn vbios_pwr_devices_match_stock_tesla_p4_0x2080a610() {
         copy = devs;
         assert!(!parse_pwr(|a| rd(&bad, a), true, &mut copy) && copy == empty);
     }
+/// `alloc_space_dma_va` prefers `[FALLBACK_VA_BASE, limit]` when `limit >= 256 GiB`, but a
+/// request that fits below 256 GiB must still succeed instead of hitting a discontinuity at
+/// `FALLBACK_VA_BASE`; test coverage immediately below, at, and above 256 GiB.
+#[test]
+fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
+    use super::memory;
+    const FALLBACK_VA_BASE: u64 = 0x40_0000_0000;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let gpu_id = 0u32;
+    let classes = &node.classes;
+
+    // limit immediately below 256 GiB: the low window is the only one; a 252 GiB mapping
+    // fits below FALLBACK_VA_BASE and starts at VA_START_MIN.
+    let below = FALLBACK_VA_BASE - 1;
+    let len_252gib = 252 * (1u64 << 30);
+    let va = classes
+        .alloc_space_dma_va(
+            gpu_id, false, 0x71, 0x11, len_252gib, 0x1_0000, below, false, false,
+        )
+        .expect("252 GiB must fit in [VA_START_MIN, 256 GiB)");
+    assert_eq!(va, crate::rmapi::vaspace::VA_START_MIN);
+    assert!(va + len_252gib - 1 <= below);
+
+    // limit immediately above 256 GiB: the high window [256 GiB, limit] is tried first,
+    // cannot hold the mapping, and the low window [VA_START_MIN, 256 GiB) is retried.
+    let above = FALLBACK_VA_BASE + 1;
+    let va = classes
+        .alloc_space_dma_va(
+            gpu_id, false, 0x72, 0x12, len_252gib, 0x1_0000, above, false, false,
+        )
+        .expect("252 GiB must fit in the low window even when limit is just above 256 GiB");
+    assert_eq!(va, crate::rmapi::vaspace::VA_START_MIN);
+
+    // A request that fits in the high window still prefers it.
+    let high_limit = FALLBACK_VA_BASE + 0x10_0000 - 1;
+    let va = classes
+        .alloc_space_dma_va(
+            gpu_id, false, 0x73, 0x13, 0x1_0000, 0x1_0000, high_limit, false, false,
+        )
+        .expect("small mapping in the high window");
+    assert_eq!(va, FALLBACK_VA_BASE, "prefers the high window when it fits");
+    // A small request with limit just above 256 GiB does not fit in the high window and
+    // falls back to the low window instead of failing.
+    let va = classes
+        .alloc_space_dma_va(
+            gpu_id, false, 0x73, 0x13, 0x1_0000, 0x1_0000, above, false, false,
+        )
+        .expect("small mapping falls back to the low window");
+    assert_eq!(va, crate::rmapi::vaspace::VA_START_MIN);
+
+    // Exactly 256 GiB limit: high window [256 GiB, 256 GiB] is too small, low window
+    // [VA_START_MIN, 256 GiB - 1] holds the mapping.
+    let at = FALLBACK_VA_BASE;
+    let va = classes
+        .alloc_space_dma_va(
+            gpu_id, false, 0x74, 0x14, len_252gib, 0x1_0000, at, false, false,
+        )
+        .expect("252 GiB must fit at limit == 256 GiB");
+    assert_eq!(va, crate::rmapi::vaspace::VA_START_MIN);
+
+    // A request larger than the whole low window does not fit at limit just above 256 GiB:
+    // both windows are tried and the allocator reports no space.
+    let too_big = FALLBACK_VA_BASE;
+    assert!(classes
+        .alloc_space_dma_va(gpu_id, false, 0x75, 0x15, too_big, 0x1_0000, above, false, false)
+        .is_none());
+    // The same size fits when the limit covers it above FALLBACK_VA_BASE.
+    let va = classes
+        .alloc_space_dma_va(
+            gpu_id,
+            false,
+            0x76,
+            0x16,
+            too_big,
+            0x1_0000,
+            FALLBACK_VA_BASE + too_big - 1,
+            false,
+            false,
+        )
+        .expect("256 GiB fits in the high window when limit extends past it");
+    assert_eq!(va, FALLBACK_VA_BASE);
+
+    // GSP reservations come from push_dynamic_va_reserved: a low-window mapping that would
+    // overlap the split-VAS range is bumped above it.
+    let span = memory::GSP_RESERVED_VA_BASE; // 4 GiB from VA_START_MIN overlaps the base
+    let gsp_limit = 0x3_0000_0000 - 1;
+    let gsp = classes
+        .alloc_space_dma_va(
+            gpu_id, false, 0x77, 0x17, span, 0x1_0000, gsp_limit, true, false,
+        )
+        .expect("mapping overlapping the split-VAS reservation is bumped above it");
+    assert!(
+        gsp > memory::GSP_RESERVED_VA_LAST,
+        "gsp mapping {gsp:#x} must skip the split-VAS reservation"
+    );
+    assert_eq!(gsp, memory::GSP_RESERVED_VA_LAST + 1);
+
+    // The kernel-context range is skipped for a non-externally owned space and kept when
+    // the space is externally owned.
+    let ctx_span = memory::GSP_KERNEL_CTX_VA_BASE - FALLBACK_VA_BASE + 1;
+    let ctx_limit = memory::GSP_KERNEL_CTX_VA_LAST + ctx_span + 0x2_0000; // page rounding slack
+    let ctx = classes
+        .alloc_space_dma_va(
+            gpu_id, false, 0x78, 0x18, ctx_span, 0x1_0000, ctx_limit, true, false,
+        )
+        .expect("mapping overlapping the kernel-context reservation is bumped above it");
+    assert!(
+        ctx > memory::GSP_KERNEL_CTX_VA_LAST,
+        "gsp mapping {ctx:#x} must skip the kernel-context reservation"
+    );
+    assert_eq!(ctx, memory::GSP_KERNEL_CTX_VA_LAST + 1);
+    let ext = classes
+        .alloc_space_dma_va(
+            gpu_id, false, 0x79, 0x19, ctx_span, 0x1_0000, ctx_limit, true, true,
+        )
+        .expect("externally owned space keeps the kernel-context range");
+    assert_eq!(ext, FALLBACK_VA_BASE);
 }
 
 #[test]

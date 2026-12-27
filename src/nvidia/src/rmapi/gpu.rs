@@ -14911,44 +14911,89 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         const FALLBACK_VA_BASE: u64 = 0x40_0000_0000;
         let align = align.max(0x1_0000);
         let len = size.max(0x1000).div_ceil(0x1000).checked_mul(0x1000)?;
-        let first = if limit >= FALLBACK_VA_BASE {
-            FALLBACK_VA_BASE
-        } else {
-            crate::rmapi::vaspace::VA_START_MIN
-        };
-        if limit < first {
+        if limit < crate::rmapi::vaspace::VA_START_MIN {
             return None;
         }
         // On a GSP-RM target the server-managed [0x1_0000_0000, 0x1_2000_0000)
         // region and the kernel context range [0xf0_0000_0000, 0xff_ffff_ffff] are
         // not available to a dynamic mapping; an externally owned space keeps the
-        // kernel context range.
+        // kernel context range. The shared `push_dynamic_va_reserved` policy is the
+        // single source of truth for these reservations.
         let mut reserved = [(0u64, 0u64); 2];
         let mut reserved_len = 0usize;
         if gsp_reserved {
-            reserved[reserved_len] = (memory::GSP_RESERVED_VA_BASE, memory::GSP_RESERVED_VA_LAST);
-            reserved_len += 1;
-            if !externally_owned {
-                reserved[reserved_len] = (
-                    memory::GSP_KERNEL_CTX_VA_BASE,
-                    memory::GSP_KERNEL_CTX_VA_LAST,
-                );
+            let mut push = |ext: memory::Extent| {
+                if reserved_len == reserved.len() {
+                    return false;
+                }
+                reserved[reserved_len] = (ext.base, ext.last);
                 reserved_len += 1;
+                true
+            };
+            if !memory::push_dynamic_va_reserved(externally_owned, &mut push) {
+                return None;
             }
         }
+        // Prefer the high window [FALLBACK_VA_BASE, limit] when it is available; when the
+        // request does not fit there, retry the low window [VA_START_MIN, FALLBACK_VA_BASE)
+        // bounded by `limit` instead of leaving a discontinuity at 256 GiB.
+        let windows: [(u64, u64); 2] = if limit >= FALLBACK_VA_BASE {
+            [
+                (FALLBACK_VA_BASE, limit),
+                (crate::rmapi::vaspace::VA_START_MIN, FALLBACK_VA_BASE - 1),
+            ]
+        } else {
+            [(crate::rmapi::vaspace::VA_START_MIN, limit), (1, 0)]
+        };
+        for &(win_first, win_last) in &windows {
+            if win_first > win_last {
+                continue;
+            }
+            if let Some(va) = self.alloc_space_dma_va_in(
+                gpu,
+                explicit_new,
+                space_pdb,
+                space_id,
+                align,
+                len,
+                win_first,
+                win_last,
+                &reserved[..reserved_len],
+            ) {
+                return Some(va);
+            }
+        }
+        None
+    }
+    /// Searches `[first, last]` in alignment steps, skipping `reserved` extents, live
+    /// `dma_maps` records and virtual allocations of the same hardware root.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_space_dma_va_in(
+        &self,
+        gpu: u32,
+        explicit_new: bool,
+        space_pdb: u64,
+        space_id: u64,
+        align: u64,
+        len: u64,
+        first: u64,
+        last: u64,
+        reserved: &[(u64, u64)],
+    ) -> Option<u64> {
         // The first candidate must honor the requested alignment too; later candidates are
         // aligned when a collision bumps them.
         let mut cand = first.div_ceil(align).checked_mul(align)?;
         loop {
             let cand_end = cand.checked_add(len - 1)?;
-            if cand_end > limit {
+            if cand_end > last {
                 return None;
             }
             let mut next_cand: Option<u64> = None;
-            for &(reserved_base, reserved_last) in &reserved[..reserved_len] {
+            for &(reserved_base, reserved_last) in reserved {
                 if cand <= reserved_last && cand_end >= reserved_base {
                     let bumped =
-                        (reserved_last.saturating_add(1).saturating_add(align - 1)) & !(align - 1);
+                        reserved_last.checked_add(1)?.checked_add(align - 1)? & !(align - 1);
                     if bumped > cand {
                         next_cand = Some(next_cand.map_or(bumped, |n| n.max(bumped)));
                     }
@@ -14958,8 +15003,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 if dma_record_matches_space(rec, gpu, space_pdb, space_id) && rec.size != 0 {
                     let r_end = rec.va.saturating_add(rec.size - 1);
                     if cand <= r_end && cand_end >= rec.va {
-                        let bumped =
-                            (r_end.saturating_add(1).saturating_add(align - 1)) & !(align - 1);
+                        let bumped = r_end.checked_add(1)?.checked_add(align - 1)? & !(align - 1);
                         if bumped > cand {
                             next_cand = Some(next_cand.map_or(bumped, |n| n.max(bumped)));
                         }
@@ -15037,8 +15081,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     };
                     if let Some(ext) = ext_opt {
                         if cand <= ext.last && cand_end >= ext.base {
-                            let bumped = (ext.last.saturating_add(1).saturating_add(align - 1))
-                                & !(align - 1);
+                            let bumped =
+                                ext.last.checked_add(1)?.checked_add(align - 1)? & !(align - 1);
                             if bumped > cand {
                                 next_cand = Some(next_cand.map_or(bumped, |n| n.max(bumped)));
                             }

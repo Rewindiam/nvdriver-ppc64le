@@ -2696,6 +2696,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         ) {
             return Some((alloc_va, Some((slot, None))));
         }
+        // The fallback allocator does not record into `dma_mappings`; still require a
+        // mapping slot before handing out a VA, so a slab that cannot grow ends the map
+        // in NO_MEMORY instead of returning a VA whose mapping record cannot be kept.
+        if !self.classes.memory.reserve_dma_va_slot() {
+            return None;
+        }
         let dma_align = DmaVaPolicy::fallback_align(map_len_for_va, video_or_system);
         let alloc_va = self.classes.alloc_space_dma_va(
             gpu,
