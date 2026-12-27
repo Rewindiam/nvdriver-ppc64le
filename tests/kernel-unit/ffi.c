@@ -220,8 +220,17 @@ void fixture_gp102_events_set(u32 mask) { fixture_gp102_events_mask = mask; }
 u32 nv_rs_gp102_events(void) { return fixture_gp102_events_mask; }
 
 static pthread_mutex_t gp100_events_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Test-only probe of the actual host lock path: counts acquisitions that had to wait
+ * because another thread held `EventsLock` (a failed `trylock`). */
+static size_t gp100_events_lock_waits;
 size_t nv_rs_gp100_events_lock(void)
 {
+    int rc = pthread_mutex_trylock(&gp100_events_lock);
+    if (rc == 0)
+        return 0;
+    if (rc != EBUSY)
+        abort();
+    __atomic_fetch_add(&gp100_events_lock_waits, 1, __ATOMIC_SEQ_CST);
     if (pthread_mutex_lock(&gp100_events_lock))
         abort();
     return 0;
@@ -231,6 +240,11 @@ void nv_rs_gp100_events_unlock(size_t flags)
 {
     if (flags || pthread_mutex_unlock(&gp100_events_lock))
         abort();
+}
+
+size_t fixture_gp100_events_lock_waits(void)
+{
+    return __atomic_load_n(&gp100_events_lock_waits, __ATOMIC_SEQ_CST);
 }
 
 /* The waits of the code under test do not sleep; the clock counts them as if they had. */

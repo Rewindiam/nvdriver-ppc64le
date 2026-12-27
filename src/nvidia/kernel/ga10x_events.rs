@@ -3996,8 +3996,18 @@ mod retry_race_tests {
     /// A paused-owner restore and an owner close are serialized by `EventsLock`: the close
     /// waits for the restore window to end, then clears the slot, so the restored word can
     /// never land after the close and survive into a later bind of the same slot.
+    ///
+    /// Contention is confirmed on the closer's actual acquisition path: the host fixture
+    /// records a failed `trylock` of `EventsLock` before blocking, and the test waits for that
+    /// count to rise before checking that close has not completed. The closer cannot be
+    /// descheduled after "starting" and pass the test without reaching the lock.
     #[test]
     fn gv100_restore_is_serialized_with_owner_close() {
+        unsafe extern "C" {
+            fn fixture_gp100_events_lock_waits() -> usize;
+        }
+        // SAFETY: host kernel-unit fixture counter, read-only and serialized per test process.
+        let waits_base = unsafe { fixture_gp100_events_lock_waits() };
         let owner = 0x3000usize as *mut c_void;
         let pci = 0x2000usize as *mut c_void;
         let idx = GV100
@@ -4023,7 +4033,6 @@ mod retry_race_tests {
         }
         let paused = AtomicBool::new(false);
         let proceed = AtomicBool::new(false);
-        let closer_started = AtomicBool::new(false);
         let close_done = AtomicBool::new(false);
         let owner_addr = owner as usize;
         let got = std::thread::scope(|scope| {
@@ -4051,24 +4060,33 @@ mod retry_race_tests {
             while !paused.load(Ordering::Acquire) {
                 core::hint::spin_loop();
             }
-            let closer_started = &closer_started;
             let close_done = &close_done;
             let closer = scope.spawn(move || {
-                closer_started.store(true, Ordering::Release);
                 gv100_owner_closed(owner_addr as *mut c_void);
                 close_done.store(true, Ordering::Release);
             });
-            while !closer_started.load(Ordering::Acquire) {
-                core::hint::spin_loop();
+            // Wait until the closer's own acquisition path reports contention (its `trylock`
+            // failed because the consumer holds `EventsLock`), or it finished without ever
+            // contending (a regression: no wait recorded).
+            let mut saw_wait = false;
+            while !saw_wait && !close_done.load(Ordering::Acquire) {
+                // SAFETY: read-only host fixture counter.
+                saw_wait = unsafe { fixture_gp100_events_lock_waits() } > waits_base;
+                if !saw_wait {
+                    core::hint::spin_loop();
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
             let closed_early = close_done.load(Ordering::Acquire);
             proceed.store(true, Ordering::Release);
             let got = consumer.join().unwrap();
             closer.join().unwrap();
-            (closed_early, got)
+            (saw_wait, closed_early, got)
         });
-        let (closed_early, got) = got;
+        let (saw_wait, closed_early, got) = got;
+        assert!(
+            saw_wait,
+            "the closer must reach EventsLock and wait on it before the restore window ends"
+        );
         assert!(
             !closed_early,
             "owner close must wait for the paused restore window"
