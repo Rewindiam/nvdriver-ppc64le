@@ -44,6 +44,7 @@ use crate::irq::{IrqCallbacks, HANDLED, MSI, NONE, WAKE_THREAD};
 use crate::rmapi_node::RmapiNodeLockGuard;
 use nv_rs_core::gpu::gp100_cold_post::PCI_ID;
 use nv_rs_core::gpu::gp100_nonstall::{self as ns, flags, mode, note, Bar0, Routing};
+use nv_rs_core::gpu::{gv100::load::access::PciAddress, msix};
 
 unsafe extern "C" {
     fn nv_rs_irq_prepare(
@@ -62,6 +63,13 @@ unsafe extern "C" {
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    fn nv_rs_pci_bdf(
+        pci: *mut c_void,
+        domain: *mut u16,
+        bus: *mut u8,
+        dev: *mut u8,
+        func: *mut u8,
+    ) -> bool;
     fn nv_rs_gp100_events() -> u32;
     fn nv_rs_gp100_events_lock() -> usize;
     fn nv_rs_gp100_events_unlock(flags: usize);
@@ -874,8 +882,72 @@ fn errno_note(rc: i32) -> u32 {
     0x8000_0000 | rc.unsigned_abs()
 }
 
+/// The effective `NVreg_EnableMSI` policy of this PCI function: module parameter, global
+/// `NVreg_RegistryDwords` and the matching per-device entry, as `ColdPciPolicy::resolve` applies
+/// it before admitting MSI or MSI-X. The GP100 runtime vector is an MSI and is requested only
+/// when the same decision is `1`.
+#[inline(never)]
+fn effective_msi_config(pci: *mut c_void) -> u32 {
+    let (parameter, global, per_device) = crate::irq::module_registry_options();
+    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    // SAFETY: `pci` is a live PCI adapter handle; the out-pointers are live locals.
+    if !unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
+        // Without the PCI address the per-device entries cannot be matched: apply the module
+        // parameter and the global registry only.
+        return msix::startup_msi(
+            parameter,
+            global,
+            &[],
+            PciAddress {
+                domain: 0,
+                bus: 0,
+                slot: 0,
+                function: 0,
+            },
+        );
+    }
+    msix::startup_msi(
+        parameter,
+        global,
+        per_device,
+        PciAddress {
+            domain: u32::from(domain),
+            bus,
+            slot: dev,
+            function: func,
+        },
+    )
+}
+
+/// Re-enables the PMC bits that [`gp100_mask`] cleared out of the enables [`start`] read before
+/// the vector existed: only the intersection with this activation's `owned_*` masks belongs to
+/// this attempt, so an already running cold Pascal handler keeps its interrupt-driven service
+/// when the vector preparation or arm fails.
+#[inline(never)]
+fn restore_prior_enables(
+    pci: *mut c_void,
+    en_stall_before: u32,
+    en_nonstall_before: u32,
+    owned_stall: u32,
+    owned_nonstall: u32,
+) {
+    let stall = en_stall_before & owned_stall;
+    let nonstall = en_nonstall_before & owned_nonstall;
+    if stall | nonstall == 0 {
+        return;
+    }
+    let mut io = Io(pci);
+    if nonstall != 0 {
+        io.wr(ns::PMC_INTR_EN_SET_NONSTALL, nonstall);
+    }
+    if stall != 0 {
+        io.wr(ns::PMC_INTR_EN_SET_STALL, stall);
+    }
+}
+
 /// After the GP100 runtime's live engine is active: the vector, the handlers and the enables.
-/// Any failure leaves the runtime exactly as before (no interrupts, libcuda's poll fallback).
+/// Any failure leaves the runtime as it was before (the enables the cold owner had are restored,
+/// no GP100 interrupts, libcuda's poll fallback).
 #[inline(never)]
 pub(crate) fn start(pci: *mut c_void) {
     if pci.is_null() {
@@ -884,6 +956,13 @@ pub(crate) fn start(pci: *mut c_void) {
     // SAFETY: `nv_rs_gp100_events` reads the read-only `gp100_events` module parameter.
     let want = unsafe { nv_rs_gp100_events() };
     if want & (mode::NONSTALL | mode::GR_STALL) == 0 {
+        // SAFETY: `pci` is a live PCI adapter handle.
+        unsafe { nv_rs_bringup_note(pci, note::START, 1) };
+        return;
+    }
+    if effective_msi_config(pci) != 1 {
+        // The effective `NVreg_EnableMSI`/`NVreg_RegistryDwords` decision excludes MSI for this
+        // function: leave the cold Pascal handler's enables and libcuda's poll fallback alone.
         // SAFETY: `pci` is a live PCI adapter handle.
         unsafe { nv_rs_bringup_note(pci, note::START, 1) };
         return;
@@ -938,9 +1017,10 @@ pub(crate) fn start(pci: *mut c_void) {
         return;
     };
     // The vector is prepared before any FIFO/PBDMA source register changes: `nv_rs_irq_prepare`
-    // runs `gp100_mask` (which only clears the PMC enables in `owned_*`) and allocates the
-    // vector, so a failed prepare leaves the runtime's polling state untouched. `EventsLock` is
-    // not held across any of these calls.
+    // runs `gp100_mask` (which clears the PMC enables in `owned_*`) and allocates the vector.
+    // `gp100_mask` also clears bits an already running cold Pascal owner had enabled, so a
+    // failed prepare hands those bits back before releasing the slot. `EventsLock` is not held
+    // across any of these calls.
     let mut irq = core::ptr::null_mut();
     let ctx = (e as *const Entry).cast_mut().cast::<c_void>();
     // SAFETY: `pci` is a live PCI adapter handle, `GP100_OPS` is `'static`, and `ctx` points to
@@ -948,6 +1028,7 @@ pub(crate) fn start(pci: *mut c_void) {
     let rc = unsafe { nv_rs_irq_prepare(pci, MSI, 1, &GP100_OPS, ctx, &mut irq) };
     if rc != 0 || irq.is_null() {
         let rc = if rc != 0 { rc } else { ENODEV };
+        restore_prior_enables(pci, en0, en_nonstall_before, owned_stall, owned_nonstall);
         release_claimed(e);
         // SAFETY: `pci` is a live PCI adapter handle.
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(rc)) };
@@ -993,6 +1074,7 @@ pub(crate) fn start(pci: *mut c_void) {
         if pfifo_saved {
             ns::restore_pfifo_interrupts(&mut io, &saved);
         }
+        restore_prior_enables(pci, en0, en_nonstall_before, owned_stall, owned_nonstall);
         // SAFETY: `pci` is a live PCI adapter handle.
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(rc)) };
         if closed == 0 {
@@ -1301,15 +1383,18 @@ pub(crate) fn take_pending_generation_with_hooks(
 /// [`take_pending_generation`] under `EventsLock`: the generation/`on` checks, the `pending`
 /// swap and the paused-owner restore are one atomic step with respect to `gv100_entry` (slot
 /// bind/reuse), `gv100_owner_closed` and the other GV100 event transitions that take the
-/// same lock.
+/// same lock. Also returns the activation generation captured with the word, so a post made
+/// after the lock is released is accounted only to the activation it was taken from.
 pub(crate) fn take_pending_generation_locked(
     gpu: &AtomicU32,
     on: &AtomicBool,
     pending: &AtomicU32,
     generation: &AtomicU32,
-) -> Option<(u32, u32)> {
+) -> Option<(u32, u32, u32)> {
     let _lock = EventsLock::acquire();
+    let gen0 = generation.load(Ordering::Acquire);
     take_pending_generation_with_hooks(gpu, on, pending, generation, || {}, || {})
+        .map(|(gpu, p)| (gpu, p, gen0))
 }
 
 /// [`take_pending_generation_locked`] with the test hooks of

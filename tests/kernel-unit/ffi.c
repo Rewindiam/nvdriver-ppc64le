@@ -1203,6 +1203,7 @@ void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status,
         *irq = 0;
 }
 static bool fixture_gp102_irq_on;
+static bool fixture_gp102_irq_masks_before_prepare;
 static int fixture_gp102_irq_prepare_rc;
 static int fixture_gp102_irq_arm_rc;
 static int fixture_gp102_irq_close_rc;
@@ -1221,6 +1222,7 @@ static int fixture_gp102_irq_sentinel;
 void fixture_gp102_irq_mock(bool enable, int prepare_rc, int arm_rc, int close_rc)
 {
     fixture_gp102_irq_on = enable;
+    fixture_gp102_irq_masks_before_prepare = false;
     fixture_gp102_irq_prepare_rc = prepare_rc;
     fixture_gp102_irq_arm_rc = arm_rc;
     fixture_gp102_irq_close_rc = close_rc;
@@ -1234,6 +1236,12 @@ void fixture_gp102_irq_mock(bool enable, int prepare_rc, int arm_rc, int close_r
     fixture_gp102_irq_max_vectors = 0;
     fixture_gp102_irq_ops = NULL;
     fixture_gp102_irq_ctx = NULL;
+}
+/* Production `nv_rs_irq_prepare_internal` calls `ops->mask(context)` before allocating vectors;
+ * the mock does so only when a test enables this flag, so existing callback counts stay. */
+void fixture_gp102_irq_prepare_masks(bool enable)
+{
+    fixture_gp102_irq_masks_before_prepare = enable;
 }
 void fixture_gp102_irq_close_rc_set(int close_rc)
 {
@@ -1273,6 +1281,8 @@ int nv_rs_irq_prepare(void *pci, u32 allowed, u32 max_vectors, const struct nv_r
     fixture_gp102_irq_max_vectors = max_vectors;
     fixture_gp102_irq_ops = ops;
     fixture_gp102_irq_ctx = ctx;
+    if (fixture_gp102_irq_masks_before_prepare)
+        (void)ops->mask(ctx);
     if (fixture_gp102_irq_prepare_rc == 0)
         *out = &fixture_gp102_irq_sentinel;
     return fixture_gp102_irq_prepare_rc;
@@ -1643,7 +1653,7 @@ static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
 /* Every BAR0 read ('r') and write ('w') of the register fixture and every word written through the BAR1 window ('W',
  * at its window offset), in order, since the fixture was last switched on, and the token of each
  * nv_rs_rmapi_os_free_pages ('f'). Past the end only the count goes on. */
-#define NV_RS_TEST_ACCESS_LOG 64u
+#define NV_RS_TEST_ACCESS_LOG 512u
 struct fixture_access {
     u32 kind;
     u64 offset;
@@ -1918,6 +1928,8 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
             value &= ~(1u << 31);
         else if (offset == 0x00000160u && !pmc_en_set_ignored)
             *gsp_reg(0x00000140u) |= value;
+        else if (offset == 0x00000164u && !pmc_en_set_ignored)
+            *gsp_reg(0x00000144u) |= value;
         else if (offset == 0x00000180u)
             *gsp_reg(0x00000140u) &= ~value;
         else if (offset == 0x00000184u)
@@ -2221,13 +2233,23 @@ void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
 u32 nv_rs_os_context(void) { return 0; }
 void nv_rs_os_busy_ms(u32 ms) { (void)ms; }
+/* Defaults match production `registry_adapter.c`: `NVreg_EnableMSI=1`, no registry strings. */
+static u32 fixture_registry_msi_enable = 1;
+static const char *fixture_registry_msi_global;
+static const char *fixture_registry_msi_per_device;
+void fixture_registry_msi_options(u32 enable, const char *global, const char *per_device)
+{
+    fixture_registry_msi_enable = enable;
+    fixture_registry_msi_global = global;
+    fixture_registry_msi_per_device = per_device;
+}
 u32 nv_rs_registry_msi_options(const char **global, const char **per_device)
 {
     if (global)
-        *global = NULL;
+        *global = fixture_registry_msi_global;
     if (per_device)
-        *per_device = NULL;
-    return 0;
+        *per_device = fixture_registry_msi_per_device;
+    return fixture_registry_msi_enable;
 }
 /* Cold-PCI registration fixture: aborts by default unless a test enables
  * `fixture_cold_irq_set(true, err)` to exercise `ColdRegistration` ->

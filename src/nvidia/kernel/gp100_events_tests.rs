@@ -9,7 +9,10 @@ unsafe extern "C" {
     safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
     fn fixture_gp100_events_set(mask: u32);
     fn fixture_gp102_irq_mock(enable: bool, prepare_rc: i32, arm_rc: i32, close_rc: i32);
+    fn fixture_gp102_irq_prepare_masks(enable: bool);
+    fn fixture_gp102_irq_counts(prepares: *mut u32, arms: *mut u32, closes: *mut u32);
     fn fixture_gp102_irq_last_ctx() -> *mut c_void;
+    fn fixture_registry_msi_options(enable: u32, global: *const i8, per_device: *const i8);
     fn fixture_gp102_engine_events_set(rc: i32);
     fn fixture_gp102_engine_events_hook(hook: Option<extern "C" fn()>);
     fn fixture_gp102_engine_events_counts(
@@ -69,7 +72,9 @@ impl Drop for TestFixture {
         unsafe {
             fixture_gp102_engine_events_hook(None);
             fixture_gp102_engine_events_set(0);
+            fixture_gp102_irq_prepare_masks(false);
             fixture_gp102_irq_mock(false, 0, 0, 0);
+            fixture_registry_msi_options(1, core::ptr::null(), core::ptr::null());
             fixture_gp100_events_set(0);
             fixture_gsp_read_fails_once(0, 0);
             fixture_gsp_regs(false);
@@ -103,7 +108,7 @@ fn program_valid_ptop(pci: *mut c_void) {
 
 fn access_log() -> std::vec::Vec<(u32, u64, u32)> {
     // SAFETY: reads the single-threaded fixture's access log entries.
-    let n = unsafe { fixture_access_count() };
+    let n = unsafe { fixture_access_count() }.min(512);
     (0..n)
         .map(|i| {
             let (mut kind, mut off, mut value) = (0u32, 0u64, 0u32);
@@ -302,6 +307,112 @@ fn post_failure_drops_old_word_across_stop_and_start() {
     });
     assert_eq!(got, (22, 0x2));
     stop(f.pci);
+}
+
+fn start_note() -> u32 {
+    crate::rmapi_engine::take_test_notes()
+        .into_iter()
+        .filter(|&(code, _)| code == note::START)
+        .map(|(_, value)| value)
+        .last()
+        .unwrap_or(u32::MAX)
+}
+
+#[test]
+fn effective_enable_msi_gate_excludes_runtime_msi_request() {
+    for (enable, global, per_device) in [
+        (0u32, None, None),
+        (1, Some(c"EnableMSI=0"), None),
+        (1, None, Some(c"pci=0:0.0;EnableMSI=0")),
+    ] {
+        let f = TestFixture::new(17, mode::NONSTALL | mode::GR_STALL);
+        program_valid_ptop(f.pci);
+        let global_ptr = global.map_or(core::ptr::null(), |s| s.as_ptr());
+        let per_device_ptr = per_device.map_or(core::ptr::null(), |s| s.as_ptr());
+        // SAFETY: single-threaded fixture configuration with static NUL-terminated strings.
+        unsafe {
+            fixture_registry_msi_options(enable, global_ptr, per_device_ptr);
+            fixture_access_reset();
+            let _ = crate::rmapi_engine::take_test_notes();
+        }
+        start(f.pci);
+        let mut prepares = 0;
+        let mut arms = 0;
+        let mut closes = 0;
+        // SAFETY: host fixture counters.
+        unsafe { fixture_gp102_irq_counts(&mut prepares, &mut arms, &mut closes) };
+        assert_eq!((prepares, arms, closes), (0, 0, 0));
+        assert_eq!(start_note(), 1, "EnableMSI excludes MSI: polling note");
+        assert!(
+            access_log()
+                .iter()
+                .all(|a| a.0 == b'r' as u32),
+            "no register write when MSI is excluded"
+        );
+        drop(f);
+    }
+}
+
+#[test]
+fn prepare_or_arm_failure_restores_the_prior_pmc_enables() {
+    const OWNED_STALL: u32 = (1 << 12) | ns::PFIFO_STALL_BIT;
+    const OWNED_NONSTALL: u32 = (1 << 12) | (1 << 22) | (1 << 5) | (1 << 6);
+    const FOREIGN_STALL: u32 = 1 << 9;
+    const FOREIGN_NONSTALL: u32 = 1 << 3;
+    for (prepare_rc, arm_rc, expected_note) in [
+        (-16, 0, 0x8000_0000 | 16),
+        (0, ENODEV, 0x8000_0000 | 19),
+    ] {
+        let f = TestFixture::new(19, mode::NONSTALL | mode::GR_STALL);
+        program_valid_ptop(f.pci);
+        // What the cold Pascal owner had enabled before this start.
+        let prior_stall = OWNED_STALL | FOREIGN_STALL;
+        let prior_nonstall = OWNED_NONSTALL | FOREIGN_NONSTALL;
+        {
+            let mut io = Io(f.pci);
+            io.wr(ns::PMC_INTR_EN_STALL, prior_stall);
+            io.wr(ns::PMC_INTR_EN_NONSTALL, prior_nonstall);
+            assert_eq!(io.rd(ns::PMC_INTR_EN_STALL), prior_stall);
+            assert_eq!(io.rd(ns::PMC_INTR_EN_NONSTALL), prior_nonstall);
+        }
+        // SAFETY: single-threaded fixture configuration.
+        unsafe {
+            fixture_gp102_irq_mock(true, prepare_rc, arm_rc, 0);
+            fixture_gp102_irq_prepare_masks(true);
+            fixture_access_reset();
+            let _ = crate::rmapi_engine::take_test_notes();
+        }
+        start(f.pci);
+        let mut prepares = 0;
+        let mut arms = 0;
+        let mut closes = 0;
+        // SAFETY: host fixture counters.
+        unsafe { fixture_gp102_irq_counts(&mut prepares, &mut arms, &mut closes) };
+        assert_eq!(prepares, 1);
+        assert_eq!(arms, u32::from(arm_rc != 0));
+        assert_eq!(closes, u32::from(arm_rc != 0));
+        assert_eq!(start_note(), expected_note);
+        let log = access_log();
+        assert!(
+            log.iter()
+                .any(|&(kind, off, value)| kind == b'w' as u32
+                    && off == u64::from(ns::PMC_INTR_EN_SET_STALL)
+                    && value == OWNED_STALL),
+            "restores the overlapping stall enables: {log:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|&(kind, off, value)| kind == b'w' as u32
+                    && off == u64::from(ns::PMC_INTR_EN_SET_NONSTALL)
+                    && value == OWNED_NONSTALL),
+            "restores the overlapping non-stall enables: {log:?}"
+        );
+        let mut io = Io(f.pci);
+        assert_eq!(io.rd(ns::PMC_INTR_EN_STALL), prior_stall);
+        assert_eq!(io.rd(ns::PMC_INTR_EN_NONSTALL), prior_nonstall);
+        assert!(find(f.pci).is_none(), "failed start releases the slot");
+        drop(f);
+    }
 }
 
 #[test]

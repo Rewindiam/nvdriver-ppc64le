@@ -2267,14 +2267,23 @@ pub(crate) fn retry(
         if e.pci.load(Ordering::Acquire).is_null() {
             continue;
         }
-        if let Some((gpu, p)) = crate::gp100_events::take_pending_generation_locked(
+        if let Some((gpu, p, gen0)) = crate::gp100_events::take_pending_generation_locked(
             &e.gpu,
             &e.on,
             &e.pending,
             &e.generation,
         ) {
             post_now(gpu, p);
-            e.posts.fetch_add(1, Ordering::Relaxed);
+            // Account the post only to the activation the word was taken from: a concurrent
+            // `gv100_owner_closed` (or a slot rebind after it) bumps `generation`, resets the
+            // counters and releases the slot, so the increment is serialized with it.
+            let _lock = crate::gp100_events::EventsLock::acquire();
+            if !e.pci.load(Ordering::Acquire).is_null()
+                && e.generation.load(Ordering::Acquire) == gen0
+                && e.on.load(Ordering::Acquire)
+            {
+                e.posts.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     crate::gp102_events::retry(&mut post_now);
@@ -4100,6 +4109,90 @@ mod retry_race_tests {
             0,
             "a restore that began before owner close is cleared by it; no stale word survives for slot reuse"
         );
+    }
+
+    /// The deferred retry accounts a GV100 post only to the activation the pending word was
+    /// taken from: an owner close or a slot rebind during `post_now` resets `posts` and releases
+    /// the slot, and the post made for the old activation must not land on the freed or
+    /// rebound entry.
+    #[test]
+    fn gv100_retry_post_counter_is_attributed_to_captured_activation() {
+        let owner = 0x3100usize as *mut c_void;
+        let pci = 0x2100usize as *mut c_void;
+        let idx = GV100
+            .0
+            .iter()
+            .position(|c| {
+                // SAFETY: test-only single-threaded fixture setup; no IRQ is bound to a free slot.
+                unsafe { (*c.get()).pci.load(Ordering::Acquire).is_null() }
+            })
+            .expect("free GV100 slot");
+        let setup = |pending: u32, generation: u32| {
+            let _lock = crate::gp100_events::EventsLock::acquire();
+            // SAFETY: test owns the free slot under `EventsLock`; no IRQ callbacks are bound.
+            let m = unsafe { &mut *GV100.0[idx].get() };
+            m.pci.store(pci, Ordering::Release);
+            m.owner = owner;
+            m.gpu.store(7, Ordering::Release);
+            m.on.store(true, Ordering::Release);
+            m.pending.store(pending, Ordering::Release);
+            m.generation.store(generation, Ordering::Release);
+            m.posts.store(0, Ordering::Release);
+        };
+        // 1. Unchanged activation: the post is counted.
+        setup(0x5, 1);
+        let mut posted = Vec::new();
+        retry(|gpu, p| posted.push((gpu, p)), &mut []);
+        assert!(posted.contains(&(7, 0x5)), "posted: {posted:?}");
+        // SAFETY: the slot is owned by this single-threaded test.
+        let e = unsafe { &*GV100.0[idx].get() };
+        assert_eq!(e.posts.load(Ordering::Acquire), 1);
+
+        // 2. Owner close during `post_now`: the reset entry does not get the old activation's post.
+        setup(0x6, 2);
+        let mut posted = Vec::new();
+        retry(
+            |gpu, p| {
+                posted.push((gpu, p));
+                gv100_owner_closed(owner);
+            },
+            &mut [],
+        );
+        assert_eq!(posted, [(7, 0x6)]);
+        assert_eq!(e.posts.load(Ordering::Acquire), 0);
+        assert!(e.pci.load(Ordering::Acquire).is_null());
+
+        // 3. Slot rebound to a new activation during `post_now`: the generation changed, so the
+        //    old activation's post is not counted for the new one.
+        setup(0x7, 3);
+        let mut posted = Vec::new();
+        retry(
+            |gpu, p| {
+                posted.push((gpu, p));
+                gv100_owner_closed(owner);
+                let _lock = crate::gp100_events::EventsLock::acquire();
+                // SAFETY: test owns the free slot under `EventsLock`; no IRQ callbacks are bound.
+                let m = unsafe { &mut *GV100.0[idx].get() };
+                m.pci.store(pci, Ordering::Release);
+                m.owner = owner;
+                m.gpu.store(9, Ordering::Release);
+                m.on.store(true, Ordering::Release);
+                m.pending.store(0x8, Ordering::Release);
+                m.generation.store(5, Ordering::Release);
+                m.posts.store(0, Ordering::Release);
+            },
+            &mut [],
+        );
+        assert_eq!(posted, [(7, 0x7)]);
+        assert_eq!(
+            e.posts.load(Ordering::Acquire),
+            0,
+            "old post must not be counted into the rebound activation"
+        );
+        assert_eq!(e.pending.load(Ordering::Acquire), 0x8);
+        // Clean up the slot: close the owner.
+        gv100_owner_closed(owner);
+        assert!(e.pci.load(Ordering::Acquire).is_null());
     }
 
     /// GV100 compatibility path: a generation change between the generation load and the swap
