@@ -14922,6 +14922,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         explicit_new: bool,
         space_pdb: u64,
         space_id: u64,
+        client: u32,
+        dma: u32,
         size: u64,
         align: u64,
         limit: u64,
@@ -14981,6 +14983,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 explicit_new,
                 space_pdb,
                 space_id,
+                client,
+                dma,
                 align,
                 len,
                 win_first,
@@ -14993,7 +14997,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         None
     }
     /// Searches `[first, last]` in alignment steps, skipping `reserved` extents, live
-    /// `dma_maps` records and virtual allocations of the same hardware root.
+    /// `dma_maps` records of the same hardware root or of the target `(client, dma)` handle
+    /// across roots, and virtual allocations of the same hardware root.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn alloc_space_dma_va_in(
@@ -15002,6 +15007,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         explicit_new: bool,
         space_pdb: u64,
         space_id: u64,
+        client: u32,
+        dma: u32,
         align: u64,
         len: u64,
         first: u64,
@@ -15027,7 +15034,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
             }
             for rec in self.dma_maps.iter().flatten() {
-                if dma_record_matches_space(rec, gpu, space_pdb, space_id) && rec.size != 0 {
+                // `reserve_dma_map` also rejects an overlap with a record of the same
+                // `(client, dma)` handle in any root, so the search must skip those too.
+                if rec.size != 0
+                    && (dma_record_matches_space(rec, gpu, space_pdb, space_id)
+                        || (rec.client != 0 && rec.client == client && rec.dma == dma))
+                {
                     let r_end = rec.va.saturating_add(rec.size - 1);
                     if cand <= r_end && cand_end >= rec.va {
                         let bumped = r_end.checked_add(1)?.checked_add(align - 1)? & !(align - 1);
@@ -15240,6 +15252,54 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         va: u64,
         size: u64,
     ) -> Result<bool, NvStatus> {
+        self.dma_map_reservable_with(
+            client, dma, memory, gpu, space_pdb, space_id, va, size, false,
+        )
+    }
+
+    /// True when [`Self::dma_map_reservable`] rejects `[va, va + size)` only because of
+    /// overlapping `pending_cleanup` records (or rejects it at all): draining those cleanups
+    /// can make the map reservable, while a live record conflict or a quarantined range
+    /// cannot.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn dma_map_pending_cleanup_conflict_only(
+        &mut self,
+        client: u32,
+        dma: u32,
+        memory: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+    ) -> bool {
+        let Some(end) = va.checked_add(size) else {
+            return false;
+        };
+        if self.has_overlapping_quarantined_va(gpu, space_pdb, space_id, va, end) {
+            return false;
+        }
+        self.dma_map_reservable_with(
+            client, dma, memory, gpu, space_pdb, space_id, va, size, true,
+        )
+        .is_ok()
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn dma_map_reservable_with(
+        &mut self,
+        client: u32,
+        dma: u32,
+        memory: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+        ignore_pending: bool,
+    ) -> Result<bool, NvStatus> {
         let end = va.checked_add(size).ok_or(status::INVALID_ARGUMENT)?;
         if self.has_overlapping_quarantined_va(gpu, space_pdb, space_id, va, end) {
             return Err(status::INVALID_ARGUMENT);
@@ -15258,6 +15318,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 {
                     exact_match = true;
                 }
+                return Ok(());
+            }
+            if slot.pending_cleanup && ignore_pending {
                 return Ok(());
             }
             let same_space = dma_record_matches_space(slot, gpu, space_pdb, space_id)

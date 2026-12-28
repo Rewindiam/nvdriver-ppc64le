@@ -29648,10 +29648,9 @@ mod pr10_tests {
                 before,
                 "the failed mapping must not leave a mapping record (fixed {fixed:?})"
             );
-            // The refused map leaves the object unpromoted; retrying after the
-            // refusal only checks that the failure path left the tables coherent
-            // (the failed dynamic allocation itself drops the displacement note
-            // through `insert_dma_mapping` -> `bump_dma_ref` -> `touch_video`).
+            // The refused map returns its storage error before inserting the temporary
+            // VA record, so the displacement note survives and the retry promotes the
+            // object back to video memory.
             let mut dma = [0u8; 0x40];
             fill(&mut dma);
             assert_eq!(
@@ -29726,6 +29725,188 @@ mod pr10_tests {
             node.classes.memory.dma_mappings.iter().flatten().count(),
             records
         );
+    }
+
+    /// A displaced object whose fixed-VA map conflicts with a live mapping of the same
+    /// client must be rejected before the temporary VA insertion (which would drop its
+    /// displacement note): it stays in system memory and still promotes on the retry after
+    /// the conflicting mapping is unmapped.
+    #[test]
+    fn eviction_fixed_va_live_record_conflict_preserves_promotion_eligibility() {
+        let (mut node, mut os, mut eng, source, dev) = eviction_fixture(v100(0));
+        let who = caller(74, false, 1);
+        let cl = source.client;
+        let fixed = 0x10_0000u64;
+        let fill_map = |dma: &mut [u8; 0x40], handle: u32, mem: u32, va: u64| {
+            dma[..4].copy_from_slice(&cl.to_le_bytes());
+            dma[4..8].copy_from_slice(&dev.to_le_bytes());
+            dma[8..12].copy_from_slice(&handle.to_le_bytes());
+            dma[12..16].copy_from_slice(&mem.to_le_bytes());
+            dma[24..32].copy_from_slice(&source.size.to_le_bytes());
+            dma[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+            dma[0x30..0x38].copy_from_slice(&va.to_le_bytes());
+        };
+        // Map the other object of the same client at the fixed VA under a separate DMA handle.
+        let mut va = [0u8; 24];
+        va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x7001, 0x70, &mut va),
+            0
+        );
+        let mut dma = [0u8; 0x40];
+        fill_map(&mut dma, 0x7001, 0x4101, fixed);
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            0
+        );
+        assert_eq!(
+            node.classes.evict_one(&mut os, &mut eng, source.gpu),
+            Ok(true)
+        );
+        let host_backing = node.classes.memory.find(cl, source.handle).unwrap().backing;
+        assert!(matches!(host_backing, Backing::System { .. }));
+        assert!(node.classes.memory.has_displaced());
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        eng.copy_endpoints.clear();
+        let before = node.classes.memory.dma_mappings.iter().flatten().count();
+        let mut dma = [0u8; 0x40];
+        fill_map(&mut dma, 0x70f2, source.handle, fixed);
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            node.classes.memory.find(cl, source.handle).unwrap().backing,
+            host_backing,
+            "a live-record conflict must leave the displaced object in system memory"
+        );
+        assert!(
+            eng.copy_endpoints.is_empty(),
+            "no promotion copy may run on a live-record conflict"
+        );
+        assert!(node.classes.memory.has_displaced());
+        assert_eq!(
+            node.classes.memory.dma_mappings.iter().flatten().count(),
+            before,
+            "the rejected map must not leave a mapping record"
+        );
+        // Unmap the conflicting mapping, then retry: the object is promoted to video memory.
+        let mut unmap = [0u8; 0x30];
+        unmap[..4].copy_from_slice(&cl.to_le_bytes());
+        unmap[4..8].copy_from_slice(&dev.to_le_bytes());
+        unmap[8..12].copy_from_slice(&0x7001u32.to_le_bytes());
+        unmap[12..16].copy_from_slice(&0x4101u32.to_le_bytes());
+        unmap[24..32].copy_from_slice(&fixed.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x58, &mut unmap, &mut []),
+            0
+        );
+        let mut dma = [0u8; 0x40];
+        fill_map(&mut dma, 0x70f2, source.handle, fixed);
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            0
+        );
+        assert!(
+            matches!(
+                node.classes.memory.find(cl, source.handle).unwrap().backing,
+                Backing::Video { .. }
+            ),
+            "the retry after unmap must promote the displaced object back to video memory"
+        );
+        assert!(!node.classes.memory.has_displaced());
+    }
+
+    /// The dynamic fallback VA search of device B (distinct root, same client, `hDma == 0`)
+    /// must skip a `dma_maps` record of device A's root that shares the `(client, dma)` key:
+    /// `reserve_dma_map` rejects that overlap, so the fallback has to pick the next aligned
+    /// address that fits the actual mapping.
+    #[test]
+    fn alloc_space_dma_va_fallback_skips_same_client_dma_record_of_other_root() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x109b_u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(101, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev1) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+        let (st, dev2) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+        let sid2 = node.classes.device_default_space_id(cl, dev2);
+        for (dev, pdb) in [(dev1, 0x4600_0000u64), (dev2, 0x4700_0000u64)] {
+            assert_eq!(
+                node.classes.set_device_default_directory(
+                    cl,
+                    dev,
+                    Some(PageDir {
+                        address: pdb,
+                        entries: 512,
+                        sysmem: false,
+                    }),
+                ),
+                status::OK
+            );
+        }
+        // Device A, bound DMA handle 0x5057, 4 KiB fixed mapping at 0x100000.
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&(2u32 << 25).to_le_bytes());
+        sys_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev1,
+                0x3e11,
+                memory::CLASS_SYSTEM,
+                &mut sys_p
+            ),
+            0
+        );
+        let mut map = [0u8; 0x40];
+        map[..4].copy_from_slice(&cl.to_le_bytes());
+        map[4..8].copy_from_slice(&dev1.to_le_bytes());
+        map[8..12].copy_from_slice(&0u32.to_le_bytes()); // hDma == 0
+        map[12..16].copy_from_slice(&0x3e11u32.to_le_bytes());
+        map[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        map[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes());
+        map[0x30..0x38].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut map, &mut []),
+            0
+        );
+        assert!(node
+            .classes
+            .find_dma_map(cl, 0, 0x3e11, 0x10_0000)
+            .is_some());
+        // Device B, other root, same client, hDma == 0: the fallback over [0x10_0000, 0x11_0fff]
+        // would pick 0x100000, which `reserve_dma_map` rejects for the same (client, dma) key.
+        let va = node
+            .classes
+            .alloc_space_dma_va(
+                gpu_id,
+                false,
+                0x4700_0000,
+                sid2,
+                cl,
+                0,
+                0x1000,
+                0x1_0000,
+                0x11_0fff,
+                0,
+                false,
+                false,
+            )
+            .expect("fallback VA in device B's root");
+        assert_eq!(va, 0x11_0000);
     }
 
     /// A fixed-VA mapping that collides in the shared default directory with another
@@ -39279,6 +39460,8 @@ mod pr10_tests {
                 false,
                 0,
                 dev2_sid,
+                0,
+                0,
                 0x1_0000,
                 0x1_0000,
                 crate::mmu::v2_map::VA_LIMIT,
@@ -39298,6 +39481,8 @@ mod pr10_tests {
                 false,
                 pdb2.address,
                 dev2_sid,
+                0,
+                0,
                 0x1_0000,
                 0x1_0000,
                 crate::mmu::v2_map::VA_LIMIT,
@@ -39318,6 +39503,8 @@ mod pr10_tests {
                 false,
                 pdb1.address,
                 dev1_sid,
+                0,
+                0,
                 0x1_0000,
                 0x1_0000,
                 crate::mmu::v2_map::VA_LIMIT,
@@ -39339,6 +39526,8 @@ mod pr10_tests {
                 false,
                 0x55,
                 0x55,
+                0,
+                0,
                 0x1_0000,
                 0x1_0000,
                 small_limit,
@@ -39351,7 +39540,7 @@ mod pr10_tests {
         assert!(node
             .classes
             .alloc_space_dma_va(
-                gpu_id, false, 0x56, 0x56, 0x1_0000, 0x1_0000, 0x10_0000, 0, false, false
+                gpu_id, false, 0x56, 0x56, 0, 0, 0x1_0000, 0x1_0000, 0x10_0000, 0, false, false
             )
             .is_none());
 
@@ -52846,7 +53035,7 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     let len_252gib = 252 * (1u64 << 30);
     let va = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x71, 0x11, len_252gib, 0x1_0000, below, 0, false, false,
+            gpu_id, false, 0x71, 0x11, 0, 0, len_252gib, 0x1_0000, below, 0, false, false,
         )
         .expect("252 GiB must fit in [VA_START_MIN, 256 GiB)");
     assert_eq!(va, crate::rmapi::vaspace::VA_START_MIN);
@@ -52857,7 +53046,7 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     let above = FALLBACK_VA_BASE + 1;
     let va = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x72, 0x12, len_252gib, 0x1_0000, above, 0, false, false,
+            gpu_id, false, 0x72, 0x12, 0, 0, len_252gib, 0x1_0000, above, 0, false, false,
         )
         .expect("252 GiB must fit in the low window even when limit is just above 256 GiB");
     assert_eq!(va, crate::rmapi::vaspace::VA_START_MIN);
@@ -52866,7 +53055,7 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     let high_limit = FALLBACK_VA_BASE + 0x10_0000 - 1;
     let va = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x73, 0x13, 0x1_0000, 0x1_0000, high_limit, 0, false, false,
+            gpu_id, false, 0x73, 0x13, 0, 0, 0x1_0000, 0x1_0000, high_limit, 0, false, false,
         )
         .expect("small mapping in the high window");
     assert_eq!(va, FALLBACK_VA_BASE, "prefers the high window when it fits");
@@ -52874,7 +53063,7 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     // falls back to the low window instead of failing.
     let va = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x73, 0x13, 0x1_0000, 0x1_0000, above, 0, false, false,
+            gpu_id, false, 0x73, 0x13, 0, 0, 0x1_0000, 0x1_0000, above, 0, false, false,
         )
         .expect("small mapping falls back to the low window");
     assert_eq!(va, crate::rmapi::vaspace::VA_START_MIN);
@@ -52884,7 +53073,7 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     let at = FALLBACK_VA_BASE;
     let va = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x74, 0x14, len_252gib, 0x1_0000, at, 0, false, false,
+            gpu_id, false, 0x74, 0x14, 0, 0, len_252gib, 0x1_0000, at, 0, false, false,
         )
         .expect("252 GiB must fit at limit == 256 GiB");
     assert_eq!(va, crate::rmapi::vaspace::VA_START_MIN);
@@ -52894,7 +53083,9 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     // and the allocator reports no space.
     let too_big = FALLBACK_VA_BASE;
     assert!(classes
-        .alloc_space_dma_va(gpu_id, false, 0x75, 0x15, too_big, 0x1_0000, above, 0, false, false)
+        .alloc_space_dma_va(
+            gpu_id, false, 0x75, 0x15, 0, 0, too_big, 0x1_0000, above, 0, false, false
+        )
         .is_none());
     // The same size fits when the limit covers it above FALLBACK_VA_BASE.
     let va = classes
@@ -52903,6 +53094,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
             false,
             0x76,
             0x16,
+            0,
+            0,
             too_big,
             0x1_0000,
             FALLBACK_VA_BASE + too_big - 1,
@@ -52923,6 +53116,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
             false,
             0x7a,
             0x1a,
+            0,
+            0,
             too_big,
             0x1_0000,
             crossing_limit,
@@ -52943,6 +53138,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
             true,
             0x8000_0000,
             0x81,
+            0,
+            0,
             0x1_0000,
             0x1_0000,
             0x50_0100_0000,
@@ -52959,6 +53156,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
                 true,
                 0x8000_0000,
                 0x81,
+                0,
+                0,
                 0x1_0000,
                 0x1_0000,
                 0x2000_0000,
@@ -52976,7 +53175,7 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     let gsp_limit = 0x3_0000_0000 - 1;
     let gsp = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x77, 0x17, span, 0x1_0000, gsp_limit, 0, true, false,
+            gpu_id, false, 0x77, 0x17, 0, 0, span, 0x1_0000, gsp_limit, 0, true, false,
         )
         .expect("mapping overlapping the split-VAS reservation is bumped above it");
     assert!(
@@ -52991,7 +53190,7 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     let ctx_limit = memory::GSP_KERNEL_CTX_VA_LAST + ctx_span + 0x2_0000; // page rounding slack
     let ctx = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x78, 0x18, ctx_span, 0x1_0000, ctx_limit, 0, true, false,
+            gpu_id, false, 0x78, 0x18, 0, 0, ctx_span, 0x1_0000, ctx_limit, 0, true, false,
         )
         .expect("mapping overlapping the kernel-context reservation is bumped above it");
     assert!(
@@ -53001,7 +53200,7 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     assert_eq!(ctx, memory::GSP_KERNEL_CTX_VA_LAST + 1);
     let ext = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x79, 0x19, ctx_span, 0x1_0000, ctx_limit, 0, true, true,
+            gpu_id, false, 0x79, 0x19, 0, 0, ctx_span, 0x1_0000, ctx_limit, 0, true, true,
         )
         .expect("externally owned space keeps the kernel-context range");
     assert_eq!(ext, FALLBACK_VA_BASE);

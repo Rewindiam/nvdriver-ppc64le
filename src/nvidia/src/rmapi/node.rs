@@ -335,6 +335,16 @@ struct NegotiatedVersion {
 /// Inputs of [`ControlNode::preflight_and_promote_map`]: a small struct so the helper call in
 /// [`ControlNode::map_memory_dma`] passes one pointer and keeps the function's stack frame
 /// bounded (kernel module build gate counts argument pushes as stack use).
+/// Result of the pre-promotion storage preflight for a fixed-VA map.
+enum FixedMapPreflight {
+    /// The storage is settled and the map may promote (`true`) or go on as is (`false`).
+    Ready(bool),
+    /// Record validation failed only on overlapping `pending_cleanup` records.
+    PendingCleanup,
+    /// The map is rejected before any promotion or VA-table change.
+    Rejected(NvStatus),
+}
+
 struct MapPromotionCheck {
     client: u32,
     va_space_handle: u32,
@@ -2764,6 +2774,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             self.classes.space_is_explicit_new(client, va_space_handle),
             space_pdb,
             space_id,
+            client,
+            dma,
             map_len_for_va,
             dma_align,
             space_limit,
@@ -2824,6 +2836,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     self.classes.space_is_explicit_new(client, va_space_handle),
                     space_pdb,
                     space_id,
+                    client,
+                    dma,
                     map_len_for_va,
                     dma_align,
                     space_limit,
@@ -2864,23 +2878,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         p: &MapPromotionCheck,
     ) -> NvStatus {
         let storage_ready = if p.fixed_va != u64::MAX {
-            match self.fixed_map_storage_preflight(
-                p.client,
-                p.va_space_handle,
-                p.dma,
-                p.handle,
-                p.gpu,
-                p.space_pdb,
-                p.space_id,
-                p.fixed_va,
-                p.map_len_for_va,
-                p.map_len_aligned,
-                p.flag(MapPromotionCheck::VIRT_NON_RANGED),
-                p.flag(MapPromotionCheck::IS_GSP),
-                p.flag(MapPromotionCheck::EXTERNALLY_OWNED),
-            ) {
-                Ok(ready) => ready,
-                Err(st) => return st,
+            let mut attempt = 0;
+            loop {
+                match self.fixed_map_storage_preflight(
+                    p.client,
+                    p.va_space_handle,
+                    p.dma,
+                    p.handle,
+                    p.gpu,
+                    p.space_pdb,
+                    p.space_id,
+                    p.fixed_va,
+                    p.map_len_for_va,
+                    p.map_len_aligned,
+                    p.flag(MapPromotionCheck::VIRT_NON_RANGED),
+                    p.flag(MapPromotionCheck::IS_GSP),
+                    p.flag(MapPromotionCheck::EXTERNALLY_OWNED),
+                ) {
+                    FixedMapPreflight::Ready(ready) => break ready,
+                    FixedMapPreflight::Rejected(st) => return st,
+                    FixedMapPreflight::PendingCleanup if attempt == 0 => {
+                        attempt += 1;
+                        self.retry_overlapping_pending_dma_cleanups(
+                            os,
+                            engine,
+                            p.client,
+                            p.dma,
+                            p.gpu,
+                            p.space_pdb,
+                            p.space_id,
+                            p.fixed_va & !0xfff,
+                            p.map_len_aligned,
+                        );
+                    }
+                    FixedMapPreflight::PendingCleanup => return status::INVALID_ARGUMENT,
+                }
             }
         } else {
             match self.promotion_va_available(
@@ -2912,8 +2944,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// checks, the GSP reserved range and quarantined spans, then the `dma_maps` record slot
     /// (when [`gpu::GpuClasses::dma_map_reservable`] reports that the exact remap needs one)
     /// and a `dma_mappings` slot (unless an exact `(client, space, base)` record is replaced
-    /// in place and reuses its slot). `Ok(false)` when the record validation fails: the map
-    /// path below retires overlapping pending cleanups and reports the final status.
+    /// in place and reuses its slot). A conflict with a live `dma_maps` record is rejected
+    /// here, before the map path inserts its temporary VA record (whose `bump_dma_ref` drops
+    /// the displaced object's promotion note): the object stays in system memory and keeps
+    /// its eligibility for a retry. `PendingCleanup` is a conflict only with overlapping
+    /// `pending_cleanup` records: the caller retires them and repeats the preflight.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn fixed_map_storage_preflight(
@@ -2931,9 +2966,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         virt_non_ranged: bool,
         is_gsp: bool,
         externally_owned: bool,
-    ) -> Result<bool, NvStatus> {
+    ) -> FixedMapPreflight {
         if !self.fixed_va_available(client, gpu, space_pdb, va, map_len_for_va) {
-            return Err(status::NO_MEMORY);
+            return FixedMapPreflight::Rejected(status::NO_MEMORY);
         }
         let aligned = va & !0xfff;
         if self.gsp_reserved_va(
@@ -2943,21 +2978,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             is_gsp,
             externally_owned,
         ) {
-            return Err(status::INVALID_ARGUMENT);
+            return FixedMapPreflight::Rejected(status::INVALID_ARGUMENT);
         }
         if let Some(end) = aligned.checked_add(map_len_aligned)
             && self
                 .classes
                 .has_overlapping_quarantined_va(gpu, space_pdb, space_id, aligned, end)
         {
-            return Err(status::INVALID_ARGUMENT);
+            return FixedMapPreflight::Rejected(status::INVALID_ARGUMENT);
         }
         // The same record validation and `dma_maps` slot as the later `reserve_dma_map`,
-        // before the promotion: an exact remap reuses its record. A conflict (an
-        // overlapping `pending_cleanup` record included) keeps the object unpromoted; the
-        // map path below retires overlapping pending cleanups and reports the final
-        // `reserve_dma_map` status.
-        match self.classes.dma_map_reservable(
+        // before the promotion: an exact remap reuses its record. A conflict is rejected
+        // here, before the temporary VA insertion of the map path (whose `bump_dma_ref`
+        // would drop the object's displacement note): the caller drains overlapping
+        // `pending_cleanup` records and repeats the preflight, while a conflict with a live
+        // record fails without promoting and keeps the object promotable for a retry.
+        let needs_slot = match self.classes.dma_map_reservable(
             client,
             dma,
             handle,
@@ -2967,25 +3003,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             aligned,
             map_len_aligned,
         ) {
-            Ok(needs_slot) => {
-                if needs_slot && !self.classes.reserve_dma_map_slot() {
-                    return Err(status::INSUFFICIENT_RESOURCES);
+            Ok(needs_slot) => needs_slot,
+            Err(st) if st == status::INVALID_ARGUMENT => {
+                if self.classes.dma_map_pending_cleanup_conflict_only(
+                    client,
+                    dma,
+                    handle,
+                    gpu,
+                    space_pdb,
+                    space_id,
+                    aligned,
+                    map_len_aligned,
+                ) {
+                    return FixedMapPreflight::PendingCleanup;
                 }
-                // `record_dma_va_transactional` removes an exact `(client, space, base)`
-                // record before inserting its replacement, so a remap over it needs no
-                // additional `dma_mappings` slot.
-                if !self
-                    .classes
-                    .memory
-                    .dma_va_slot_reusable(client, va_space_handle, aligned)
-                    && !self.classes.memory.reserve_dma_va_slot()
-                {
-                    return Err(status::NO_MEMORY);
-                }
-                Ok(true)
+                return FixedMapPreflight::Rejected(status::INVALID_ARGUMENT);
             }
-            Err(_) => Ok(false),
+            Err(st) => return FixedMapPreflight::Rejected(st),
+        };
+        if needs_slot && !self.classes.reserve_dma_map_slot() {
+            return FixedMapPreflight::Rejected(status::INSUFFICIENT_RESOURCES);
         }
+        // `record_dma_va_transactional` removes an exact `(client, space, base)`
+        // record before inserting its replacement, so a remap over it needs no
+        // additional `dma_mappings` slot.
+        if !self
+            .classes
+            .memory
+            .dma_va_slot_reusable(client, va_space_handle, aligned)
+            && !self.classes.memory.reserve_dma_va_slot()
+        {
+            return FixedMapPreflight::Rejected(status::NO_MEMORY);
+        }
+        FixedMapPreflight::Ready(true)
     }
 
     /// Whether the shared-directory reservation of a fixed mapping can name `fixed_va`
