@@ -2959,9 +2959,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // and a later unmap would clear the golden translation. Checked before the VA
             // record is taken, so a refusal leaves no `dma_mappings` entry to roll back.
             if map_len_aligned != 0
-                && engine.native_gr_reserved(gpu, space_id).is_some_and(|r| {
-                    aligned <= r.last && aligned.saturating_add(map_len_aligned - 1) >= r.base
-                })
+                && engine.native_gr_reserved(gpu, space_id).overlaps(
+                    aligned,
+                    aligned.saturating_add(map_len_aligned - 1),
+                )
             {
                 return status::INVALID_ARGUMENT;
             }

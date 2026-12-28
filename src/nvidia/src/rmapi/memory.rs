@@ -610,6 +610,15 @@ pub struct Extent {
     pub last: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GrRanges(pub [Option<Extent>; 3]);
+
+impl GrRanges {
+    pub fn overlaps(&self, base: u64, last: u64) -> bool {
+        self.0.iter().flatten().any(|r| base <= r.last && last >= r.base)
+    }
+}
+
 pub(crate) fn heapsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
     heapsort_with(items, key, |items, a, b| items.swap(a, b));
 }
@@ -8379,7 +8388,7 @@ impl<A: RmAlloc> Table<A> {
         block: &mut [u8],
         heap: &Heap,
         reserved: Option<Extent>,
-        extra_reserved: Option<Extent>,
+        extra_reserved: impl IntoIterator<Item = Extent>,
         turing_plus: bool,
         geom: PageGeometry,
         hw_space: Option<(u32, u64, u64)>,
@@ -8392,7 +8401,7 @@ impl<A: RmAlloc> Table<A> {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
-        if let Some(extra) = extra_reserved {
+        for extra in extra_reserved {
             if !self.scratch.try_push(extra) {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
@@ -8496,7 +8505,7 @@ impl<A: RmAlloc> Table<A> {
         block: &mut [u8],
         heap: &Heap,
         reserved: Option<Extent>,
-        extra_reserved: Option<Extent>,
+        extra_reserved: impl IntoIterator<Item = Extent>,
         turing_plus: bool,
         geom: PageGeometry,
         gpu: u32,
@@ -8561,7 +8570,7 @@ impl<A: RmAlloc> Table<A> {
         };
         // the reserved ranges join them
         let (mut valid, mut overlap) = (true, false);
-        for ext in [reserved, extra_reserved].into_iter().flatten() {
+        for ext in reserved.into_iter().chain(extra_reserved) {
             video_cache_insert_extent(&mut self.scratch, &mut len, &mut valid, &mut overlap, ext);
         }
         if !valid {

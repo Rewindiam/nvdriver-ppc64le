@@ -24433,8 +24433,7 @@ mod pr10_tests {
         fail_native_pdb: bool,
         /// Calls to `release_native_space_pdb`: `(gpu, space_id)`.
         released_native_pdbs: Vec<(u32, u64)>,
-        /// Extent the native per-space roots report as their GR global-buffer reservation.
-        native_gr: Option<memory::Extent>,
+        native_gr: memory::GrRanges,
     }
 
     impl TestEngine {
@@ -24567,9 +24566,12 @@ mod pr10_tests {
             self.released_native_pdbs.push((gpu, space_id));
             self.native_pdbs.retain(|&(id, _)| id != space_id);
         }
-        fn native_gr_reserved(&self, _: u32, space_id: u64) -> Option<memory::Extent> {
-            self.native_gr
-                .filter(|_| self.native_pdbs.iter().any(|&(id, _)| id == space_id))
+        fn native_gr_reserved(&self, _: u32, space_id: u64) -> memory::GrRanges {
+            if self.native_space_pdb_cached(0, space_id).is_some() {
+                self.native_gr
+            } else {
+                memory::GrRanges::default()
+            }
         }
         fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
             RamfcPolicy {
@@ -25447,12 +25449,11 @@ mod pr10_tests {
         let who = caller(13, false, 1);
         let mut os = TestOs::default();
         let mut eng = TestEngine::active();
-        // The golden GR context buffers are initialised on the engine's golden instance; its
-        // native per-space root maps them at the fixed VAs (union of bundle CB and pagepool).
-        eng.native_gr = Some(memory::Extent {
-            base: 0x1_0000_6000,
-            last: 0x1_0021_ffff,
-        });
+        eng.native_gr = memory::GrRanges([
+            Some(memory::Extent { base: 0x1_0000_6000, last: 0x1_0000_9fff }),
+            Some(memory::Extent { base: 0x1_0020_0000, last: 0x1_0021_ffff }),
+            None,
+        ]);
         let cl = root(&mut node, &who);
 
         let mut dev_p = device_block(cl);
@@ -25519,6 +25520,27 @@ mod pr10_tests {
             run_escape(node, os, eng, who, 0x57, &mut top, &mut [])
         };
 
+        let reserve = |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, handle: u32, va: u64, flags: u32| {
+            let mut params = [0u8; memory::PARAMS];
+            params[0..4].copy_from_slice(&1u32.to_le_bytes());
+            params[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | flags).to_le_bytes());
+            params[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            params[80..88].copy_from_slice(&va.to_le_bytes());
+            params[108..112].copy_from_slice(&vas.to_le_bytes());
+            alloc_with(node, os, eng, who, cl, dev, handle, memory::CLASS_VIRTUAL, &mut params)
+        };
+
+        // Reserve the tail of the pagepool before the root exists.
+        assert_eq!(
+            reserve(&mut node, &mut os, &mut eng, 0x50a1, 0x1_0021_0000, memory::FLAG_SPARSE),
+            0
+        );
+        // A channel can create the root before a DMA map publishes the directory.
+        eng.native_space_pdb(gpu_id, space_id).unwrap().unwrap();
+        assert_eq!(
+            reserve(&mut node, &mut os, &mut eng, 0x50a0, 0x1_0020_0000, 0),
+            status::INSUFFICIENT_RESOURCES.0
+        );
         // Fixed map over the reserved GR range: refused, no PTE written, no VA record kept.
         assert_eq!(
             map_fixed(&mut node, &mut os, &mut eng, dma, mem, 0x1_0000_6000),
@@ -25546,46 +25568,24 @@ mod pr10_tests {
             (pdb, 0x1_0022_0000)
         );
 
-        // Fixed 0x50a0 reservation in the same native space: the reserved GR range refuses it.
-        let mut virt_p = [0u8; memory::PARAMS];
-        virt_p[0..4].copy_from_slice(&1u32.to_le_bytes());
-        virt_p[8..12].copy_from_slice(
-            &(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | memory::FLAG_SPARSE).to_le_bytes(),
-        );
-        virt_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
-        virt_p[80..88].copy_from_slice(&0x1_0000_6000u64.to_le_bytes());
-        virt_p[108..112].copy_from_slice(&vas.to_le_bytes());
+        eng.unmap_sparse_log.clear();
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x50a1u32.to_le_bytes());
         assert_eq!(
-            alloc_with(
-                &mut node,
-                &mut os,
-                &mut eng,
-                who,
-                cl,
-                dev,
-                0x50a0,
-                memory::CLASS_VIRTUAL,
-                &mut virt_p
-            ),
-            status::INSUFFICIENT_RESOURCES.0
-        );
-        // The same reservation just outside the reserved range succeeds (the fixed DMA map
-        // above occupies 0x1_0022_0000, so the reservation takes a clear address).
-        virt_p[80..88].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
-        assert_eq!(
-            alloc_with(
-                &mut node,
-                &mut os,
-                &mut eng,
-                who,
-                cl,
-                dev,
-                0x50a0,
-                memory::CLASS_VIRTUAL,
-                &mut virt_p
-            ),
+            run_escape(&mut node, &mut os, &mut eng, who, escape::RM_FREE, &mut free_top, &mut []),
             0
         );
+        assert!(eng.unmap_sparse_log.is_empty());
+        assert!(node.classes.memory.find(cl, 0x50a1).is_none());
+
+        assert_eq!(
+            reserve(&mut node, &mut os, &mut eng, 0x50a0, 0x1_0000_6000, memory::FLAG_SPARSE),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        assert_eq!(reserve(&mut node, &mut os, &mut eng, 0x50a0, 0x1_0010_0000, 0), 0);
+        assert_eq!(map_fixed(&mut node, &mut os, &mut eng, dma, mem, 0x1_0011_0000), 0);
     }
 
     /// P0-3: the CodeRabbit `gpu.rs:10479` collision scenario. A default-space (shared root,

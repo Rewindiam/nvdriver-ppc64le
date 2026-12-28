@@ -52,7 +52,7 @@ use nv_rs_core::rmapi::channel::{
     ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
     RunlistOwner, CONTEXT_BUFFERS, RUNQUEUES,
 };
-use nv_rs_core::rmapi::memory::Extent;
+use nv_rs_core::rmapi::memory::{Extent, GrRanges};
 use nv_rs_core::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
 use nv_rs_core::rmapi::status;
 use nv_rs_core::uvm::interface_dispatch::{UvmPageDirectoryRoot, MAX_UVM_GPUS};
@@ -12060,13 +12060,8 @@ impl LiveEngine {
         (status::OK, false, true)
     }
 
-    /// Union extent of the GR global buffer ranges mapped into the native per-space root of
-    /// `space_id` (ready or quarantined), or `None` when the root does not exist, the root
-    /// was built without global-context mappings (`maps_globals`), or none of the three
-    /// physical buffers is set. Only the ranges whose physical buffer is non-zero are mapped
-    /// by `uvm_map_global_ctx_in_pde3`, so only they are reserved.
     #[inline(never)]
-    pub fn native_gr_reserved_extent(&self, space_id: u64) -> Option<Extent> {
+    pub fn native_gr_reserved_extent(&self, space_id: u64) -> GrRanges {
         if space_id == 0
             || !self
                 .native_space_pdbs
@@ -12075,54 +12070,25 @@ impl LiveEngine {
                 .chain(self.native_space_pdb_quarantine.as_slice().iter())
                 .any(|&(id, _)| id == space_id)
         {
-            return None;
+            return GrRanges::default();
         }
         if !self.uses_mmu_v2() {
-            return None;
+            return GrRanges::default();
         }
-        let mut reserved: Option<Extent> = None;
-        for (va, phys, size) in self.global_ctx_buffers_phys() {
-            if phys == 0 {
-                continue;
-            }
-            let Some(last) = va.checked_add(size - 1) else {
-                continue;
-            };
-            reserved = Some(match reserved {
-                Some(cur) => Extent {
-                    base: cur.base.min(va),
-                    last: cur.last.max(last),
-                },
-                None => Extent { base: va, last },
-            });
-        }
-        reserved
+        GrRanges(self.global_ctx_buffers_phys().map(|(base, phys, size)| {
+            (phys != 0).then_some(Extent { base, last: base + size - 1 })
+        }))
     }
 
-    /// `native_gr_reserved_extent` for a root page directory, for the map/unmap writers that
-    /// receive only `pde3`.
-    pub fn native_gr_reserved_for_root(&self, pde3: u64) -> Option<Extent> {
-        if pde3 == 0 {
-            return None;
-        }
-        let space_id = self
-            .native_space_pdbs
+    /// Check the mapped buffers of the root supplied to the MMU writers.
+    #[inline(never)]
+    pub fn gr_reserved_overlap(&self, pde3: u64, va_base: u64, va_end: u64) -> bool {
+        pde3 != 0 && va_base < va_end && self.native_space_pdbs
             .as_slice()
             .iter()
             .chain(self.native_space_pdb_quarantine.as_slice().iter())
             .find(|&&(_, root)| root == pde3)
-            .map(|&(id, _)| id)?;
-        self.native_gr_reserved_extent(space_id)
-    }
-
-    /// `true` when the MMU v2 range `[va_base, va_end)` in root `pde3` meets the GR global
-    /// buffers that the native root maps for the golden GR context.
-    #[inline(never)]
-    pub fn gr_reserved_overlap(&self, pde3: u64, va_base: u64, va_end: u64) -> bool {
-        let Some(reserved) = self.native_gr_reserved_for_root(pde3) else {
-            return false;
-        };
-        va_base <= reserved.last && va_end > reserved.base
+            .is_some_and(|&(id, _)| self.native_gr_reserved_extent(id).overlaps(va_base, va_end - 1))
     }
 
     fn append_single_runlist_channel(&mut self, gpu: u32, channel: nv_rs_core::fifo::RunlistChannel) -> NvStatus {
@@ -15831,7 +15797,7 @@ impl Engine for LiveEngine {
         self.release_cached_native_space_pdb(space_id);
     }
 
-    fn native_gr_reserved(&self, _gpu: u32, space_id: u64) -> Option<Extent> {
+    fn native_gr_reserved(&self, _gpu: u32, space_id: u64) -> GrRanges {
         self.native_gr_reserved_extent(space_id)
     }
 
@@ -20886,11 +20852,11 @@ impl Engine for LiveEnginePool {
             })
     }
 
-    fn native_gr_reserved(&self, gpu: u32, space_id: u64) -> Option<Extent> {
+    fn native_gr_reserved(&self, gpu: u32, space_id: u64) -> GrRanges {
         self.engines
             .iter()
             .find(|e| e.gpu_id == gpu)
-            .and_then(|e| e.native_gr_reserved_extent(space_id))
+            .map_or_else(GrRanges::default, |e| e.native_gr_reserved_extent(space_id))
     }
 
     fn release_native_space_pdb(&mut self, gpu: u32, space_id: u64) {
@@ -27819,16 +27785,15 @@ mod tests {
         eng.bundle_cb_phys = 0x40_0000;
         let space_id = 21u64;
         let root = eng.ensure_native_space_pdb(space_id).unwrap().unwrap();
-        let reserved = eng.native_gr_reserved_extent(space_id).unwrap();
+        let reserved = eng.native_gr_reserved_extent(space_id).0[0].unwrap();
         assert_eq!(reserved.base, GOLDEN_BUNDLE_CB_VA);
         assert_eq!(
             reserved.last,
             GOLDEN_BUNDLE_CB_VA + GOLDEN_BUNDLE_CB_SIZE as u64 - 1
         );
-        assert_eq!(eng.native_gr_reserved_for_root(root), Some(reserved));
-        assert_eq!(eng.native_gr_reserved_for_root(0x1234_0000), None);
-        assert_eq!(eng.native_gr_reserved_extent(0), None);
-        assert_eq!(eng.native_gr_reserved_extent(space_id + 1), None);
+        assert_eq!(eng.native_gr_reserved_extent(0), GrRanges::default());
+        assert_eq!(eng.native_gr_reserved_extent(space_id + 1), GrRanges::default());
+        assert!(!eng.gr_reserved_overlap(0x1234_0000, GOLDEN_BUNDLE_CB_VA, GOLDEN_BUNDLE_CB_VA + 0x1000));
         assert!(eng
             .gr_reserved_overlap(root, GOLDEN_BUNDLE_CB_VA, GOLDEN_BUNDLE_CB_VA + 0x1000));
         assert!(!eng.gr_reserved_overlap(root, GOLDEN_BUNDLE_CB_VA + 0x5000, GOLDEN_BUNDLE_CB_VA + 0x6000));
@@ -27886,20 +27851,19 @@ mod tests {
         assert_eq!(eng.unmap_in_pdb_checked(root, 0x2000_0000, 0x1000, false), status::OK);
 
         // Releasing the root removes the reservation; a different space's root is unaffected.
-        let mut eng2 = v2_native_test_engine(&mock);
-        eng2.bundle_cb_phys = 0x50_0000;
-        let root2 = eng2.ensure_native_space_pdb(22).unwrap().unwrap();
-        let reserved2 = eng2.native_gr_reserved_extent(22).unwrap();
-        assert_eq!(reserved2.base, GOLDEN_BUNDLE_CB_VA);
-        assert_eq!(
-            reserved2.last,
-            GOLDEN_BUNDLE_CB_VA + GOLDEN_BUNDLE_CB_SIZE as u64 - 1
-        );
+        eng.pagepool_phys = 0x50_0000;
+        let root2 = eng.ensure_native_space_pdb(22).unwrap().unwrap();
+        assert_ne!(root, root2);
+        let (_, _, _, _, table2) = v2_tree_of(&mock, root2, GOLDEN_BUNDLE_CB_VA);
+        assert_ne!(table2, leaf_table);
+        let slot2 = table2 + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8;
+        assert_eq!(mock.with(|m| m.read64(slot2)), expected_pte);
+        assert!(!eng.gr_reserved_overlap(root2, 0x1_0010_0000, 0x1_0011_0000));
+        assert!(eng.gr_reserved_overlap(root2, GOLDEN_PAGEPOOL_VA, GOLDEN_PAGEPOOL_VA + 0x1000));
         eng.release_cached_native_space_pdb(space_id);
-        assert_eq!(eng.native_gr_reserved_extent(space_id), None);
-        assert_eq!(eng.native_gr_reserved_for_root(root), None);
-        assert_eq!(eng2.native_gr_reserved_extent(22), Some(reserved2));
-        eng2.clear_and_free();
+        assert_eq!(eng.native_gr_reserved_extent(space_id), GrRanges::default());
+        assert!(!eng.gr_reserved_overlap(root, GOLDEN_BUNDLE_CB_VA, GOLDEN_BUNDLE_CB_VA + 0x1000));
+        assert_eq!(mock.with(|m| m.read64(slot2)), expected_pte);
         eng.clear_and_free();
     }
 

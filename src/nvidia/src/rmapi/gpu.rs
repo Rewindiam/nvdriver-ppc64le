@@ -12530,7 +12530,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         reply: &mut [u8],
         heap: &memory::Heap,
         reserved: Option<memory::Extent>,
-        kernel_ctx_reserved: Option<memory::Extent>,
+        extra_reserved: impl IntoIterator<Item = memory::Extent>,
         turing_plus: bool,
         geom: memory::PageGeometry,
         gpu_id: u32,
@@ -12556,7 +12556,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             reply,
             heap,
             reserved,
-            kernel_ctx_reserved,
+            extra_reserved,
             turing_plus,
             geom,
             gpu_id,
@@ -12598,7 +12598,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         reply: &mut [u8],
         heap: &memory::Heap,
         reserved: Option<memory::Extent>,
-        kernel_ctx_reserved: Option<memory::Extent>,
+        extra_reserved: impl IntoIterator<Item = memory::Extent>,
         turing_plus: bool,
         geom: memory::PageGeometry,
         target_explicit_new: bool,
@@ -12630,7 +12630,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             reply,
             heap,
             reserved,
-            kernel_ctx_reserved,
+            extra_reserved,
             turing_plus,
             geom,
             target_hw_space,
@@ -16982,21 +16982,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         };
         // A pre-GSP native per-space root maps the three GR global buffers for the golden GR
         // context; reserve their VAs from the client virtual allocations of this space.
-        let native_gr_reserved = if target_hw_space.is_some() {
-            self.engine
-                .native_gr_reserved(device.gpu_id, target_space_id)
+        let native_gr = if is_gsp_rm {
+            memory::GrRanges::default()
         } else {
-            None
+            self.engine.native_gr_reserved(device.gpu_id, target_space_id)
         };
-        let reserved = gsp_reserved.or(native_gr_reserved);
+        let extra_reserved = kernel_ctx_reserved.into_iter().chain(native_gr.0.into_iter().flatten());
         self.classes
             .flush_unstamped_virtual_roots(Some((object.client, device)));
         let range = if self.classes.memory.can_use_virt_root_index() {
             match self.classes.virtual_alloc_indexed(
                 &mut reply,
                 &heap,
-                reserved,
-                kernel_ctx_reserved,
+                gsp_reserved,
+                extra_reserved,
                 turing_plus,
                 geom,
                 device.gpu_id,
@@ -17014,8 +17013,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 device,
                 &mut reply,
                 &heap,
-                reserved,
-                kernel_ctx_reserved,
+                gsp_reserved,
+                extra_reserved,
                 turing_plus,
                 geom,
                 target_explicit_new,
@@ -17910,6 +17909,41 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
     }
 
+    // A sparse reservation can predate the native root. Clear its gaps while
+    // preserving the GR leaves, including when retrying the whole reservation.
+    #[inline(never)]
+    fn clear_sparse_reservation(
+        &mut self,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        mut va: u64,
+        len: u64,
+    ) -> NvStatus {
+        let Some(end) = va.checked_add(len) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let ranges = if space_pdb == 0 {
+            memory::GrRanges::default()
+        } else {
+            self.engine.native_gr_reserved(gpu, space_id)
+        };
+        // global_ctx_buffers_phys lists the buffers in ascending VA order.
+        for r in ranges.0.into_iter().flatten() {
+            if r.base >= end {
+                break;
+            }
+            if va < r.base {
+                let st = self.unmap_range_for_space(gpu, space_pdb, space_id, va, r.base - va, false);
+                if st != status::OK {
+                    return st;
+                }
+            }
+            va = va.max(r.last + 1);
+        }
+        self.unmap_range_for_space(gpu, space_pdb, space_id, va, end.saturating_sub(va), false)
+    }
+
     #[inline(never)]
     fn drain_pending_unmap_cleanup_at(&mut self, idx: usize) {
         let Some(rec) = self.classes.dma_maps[idx] else {
@@ -17939,14 +17973,18 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let can_release = if !self.engine.has_engine() && !rec.hw_mapped {
             true
         } else {
-            let st = self.unmap_range_for_space(
-                rec.gpu,
-                rec.space_pdb,
-                rec.space_id,
-                rec.va,
-                rec.size,
-                restore_sparse,
-            );
+            let st = if rec.memory == 0 && rec.dma == 0 && rec.phys_size == 0 {
+                self.clear_sparse_reservation(rec.gpu, rec.space_pdb, rec.space_id, rec.va, rec.size)
+            } else {
+                self.unmap_range_for_space(
+                    rec.gpu,
+                    rec.space_pdb,
+                    rec.space_id,
+                    rec.va,
+                    rec.size,
+                    restore_sparse,
+                )
+            };
             st == status::OK
                 || (!rec.mem_mapper
                     && self.engine.has_engine()
@@ -19552,7 +19590,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if self.engine.has_engine() {
             if let Some((gpu, ext, len, Some(space_pdb), space_id, None)) = sparse_cleanup_target {
                 let _ = self.classes.dma_maps.reserve_extra(1);
-                let st = self.unmap_range_for_space(gpu, space_pdb, space_id, ext.base, len, false);
+                let st = self.clear_sparse_reservation(gpu, space_pdb, space_id, ext.base, len);
                 let retired =
                     st == status::OK || !self.engine.space_active(gpu, space_pdb, space_id);
                 if !retired
