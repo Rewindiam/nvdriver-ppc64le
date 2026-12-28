@@ -6579,6 +6579,13 @@ impl LiveEngine {
         if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
             return status::INVALID_ARGUMENT;
         }
+        // A native per-space root keeps the three GR global buffers mapped for the golden GR
+        // context; a client map that would replace their leaf PTEs is refused before any
+        // table or PTE is touched (`uvm_map_global_ctx_in_pde3` writes through
+        // `map_ptes_in_pdb` directly and is not affected).
+        if self.gr_reserved_overlap(pde3, va_base, va_end) {
+            return status::INVALID_ARGUMENT;
+        }
         if start_page.checked_add(page_count).is_none() {
             return status::INVALID_ARGUMENT;
         }
@@ -7144,6 +7151,13 @@ impl LiveEngine {
             return status::INVALID_ARGUMENT;
         };
         if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
+            return status::INVALID_ARGUMENT;
+        }
+        // A native per-space root keeps the three GR global buffers mapped for the golden GR
+        // context: clearing their leaf PTEs would lose the golden translation, so the
+        // unmap is refused before any PTE is touched (`retire_native_space_pdb_tree`
+        // unlinks at the lower level and is not affected).
+        if self.gr_reserved_overlap(pde3, va_base, va_end) {
             return status::INVALID_ARGUMENT;
         }
         let prior_pte = |r: &FailedPteRestore| {
@@ -7754,6 +7768,13 @@ impl LiveEngine {
             return status::INVALID_ARGUMENT;
         };
         if va_end > nv_rs_core::mmu::v2_map::VA_LIMIT {
+            return status::INVALID_ARGUMENT;
+        }
+        // A native per-space root keeps the three GR global buffers mapped for the golden GR
+        // context; a client map that would replace their leaf PTEs is refused before any
+        // table or PTE is touched (`uvm_map_global_ctx_in_pde3` writes through
+        // `map_ptes_in_pdb` directly and is not affected).
+        if self.gr_reserved_overlap(pde3, va_base, va_end) {
             return status::INVALID_ARGUMENT;
         }
         if vram_phys
@@ -12039,6 +12060,71 @@ impl LiveEngine {
         (status::OK, false, true)
     }
 
+    /// Union extent of the GR global buffer ranges mapped into the native per-space root of
+    /// `space_id` (ready or quarantined), or `None` when the root does not exist, the root
+    /// was built without global-context mappings (`maps_globals`), or none of the three
+    /// physical buffers is set. Only the ranges whose physical buffer is non-zero are mapped
+    /// by `uvm_map_global_ctx_in_pde3`, so only they are reserved.
+    #[inline(never)]
+    pub fn native_gr_reserved_extent(&self, space_id: u64) -> Option<Extent> {
+        if space_id == 0
+            || !self
+                .native_space_pdbs
+                .as_slice()
+                .iter()
+                .chain(self.native_space_pdb_quarantine.as_slice().iter())
+                .any(|&(id, _)| id == space_id)
+        {
+            return None;
+        }
+        if !self.uses_mmu_v2() {
+            return None;
+        }
+        let mut reserved: Option<Extent> = None;
+        for (va, phys, size) in self.global_ctx_buffers_phys() {
+            if phys == 0 {
+                continue;
+            }
+            let Some(last) = va.checked_add(size - 1) else {
+                continue;
+            };
+            reserved = Some(match reserved {
+                Some(cur) => Extent {
+                    base: cur.base.min(va),
+                    last: cur.last.max(last),
+                },
+                None => Extent { base: va, last },
+            });
+        }
+        reserved
+    }
+
+    /// `native_gr_reserved_extent` for a root page directory, for the map/unmap writers that
+    /// receive only `pde3`.
+    pub fn native_gr_reserved_for_root(&self, pde3: u64) -> Option<Extent> {
+        if pde3 == 0 {
+            return None;
+        }
+        let space_id = self
+            .native_space_pdbs
+            .as_slice()
+            .iter()
+            .chain(self.native_space_pdb_quarantine.as_slice().iter())
+            .find(|&&(_, root)| root == pde3)
+            .map(|&(id, _)| id)?;
+        self.native_gr_reserved_extent(space_id)
+    }
+
+    /// `true` when the MMU v2 range `[va_base, va_end)` in root `pde3` meets the GR global
+    /// buffers that the native root maps for the golden GR context.
+    #[inline(never)]
+    pub fn gr_reserved_overlap(&self, pde3: u64, va_base: u64, va_end: u64) -> bool {
+        let Some(reserved) = self.native_gr_reserved_for_root(pde3) else {
+            return false;
+        };
+        va_base <= reserved.last && va_end > reserved.base
+    }
+
     fn append_single_runlist_channel(&mut self, gpu: u32, channel: nv_rs_core::fifo::RunlistChannel) -> NvStatus {
         let Ok(words) = nv_rs_core::fifo::single_channel_runlist(channel) else {
             return status::INVALID_ARGUMENT;
@@ -15743,6 +15829,10 @@ impl Engine for LiveEngine {
 
     fn release_native_space_pdb(&mut self, _gpu: u32, space_id: u64) {
         self.release_cached_native_space_pdb(space_id);
+    }
+
+    fn native_gr_reserved(&self, _gpu: u32, space_id: u64) -> Option<Extent> {
+        self.native_gr_reserved_extent(space_id)
     }
 
     fn map_default_sysmem(
@@ -20794,6 +20884,13 @@ impl Engine for LiveEnginePool {
                     .find(|&&(id, _)| id == space_id)
                     .map(|&(_, pdb)| pdb)
             })
+    }
+
+    fn native_gr_reserved(&self, gpu: u32, space_id: u64) -> Option<Extent> {
+        self.engines
+            .iter()
+            .find(|e| e.gpu_id == gpu)
+            .and_then(|e| e.native_gr_reserved_extent(space_id))
     }
 
     fn release_native_space_pdb(&mut self, gpu: u32, space_id: u64) {
@@ -27705,6 +27802,104 @@ mod tests {
             true,
         ) | nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE;
         assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
+        eng.clear_and_free();
+    }
+
+    /// The three GR global buffers are mapped into every native per-space root for the golden
+    /// GR context: while that root exists, the engine reports their VAs as reserved
+    /// (`native_gr_reserved`), a client map that would replace their leaf PTEs is refused, and
+    /// a client clear would lose the golden translation. The golden leaf itself is written
+    /// through `map_ptes_in_pdb` by `uvm_map_global_ctx_in_pde3` and stays mapped.
+    #[test]
+    fn native_gr_reservation_blocks_client_map_and_clear_in_native_root() {
+        let mock = MockPraminGuard::install();
+
+        // Only the bundle CB is initialised: the reservation covers exactly its range.
+        let mut eng = v2_native_test_engine(&mock);
+        eng.bundle_cb_phys = 0x40_0000;
+        let space_id = 21u64;
+        let root = eng.ensure_native_space_pdb(space_id).unwrap().unwrap();
+        let reserved = eng.native_gr_reserved_extent(space_id).unwrap();
+        assert_eq!(reserved.base, GOLDEN_BUNDLE_CB_VA);
+        assert_eq!(
+            reserved.last,
+            GOLDEN_BUNDLE_CB_VA + GOLDEN_BUNDLE_CB_SIZE as u64 - 1
+        );
+        assert_eq!(eng.native_gr_reserved_for_root(root), Some(reserved));
+        assert_eq!(eng.native_gr_reserved_for_root(0x1234_0000), None);
+        assert_eq!(eng.native_gr_reserved_extent(0), None);
+        assert_eq!(eng.native_gr_reserved_extent(space_id + 1), None);
+        assert!(eng
+            .gr_reserved_overlap(root, GOLDEN_BUNDLE_CB_VA, GOLDEN_BUNDLE_CB_VA + 0x1000));
+        assert!(!eng.gr_reserved_overlap(root, GOLDEN_BUNDLE_CB_VA + 0x5000, GOLDEN_BUNDLE_CB_VA + 0x6000));
+
+        // The golden context leaf survives: it is mapped, and neither a client map nor a
+        // client clear over its range touches it.
+        let (_, _, _, _, leaf_table) = v2_tree_of(&mock, root, GOLDEN_BUNDLE_CB_VA);
+        assert_ne!(leaf_table, 0);
+        let leaf_slot = leaf_table + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8;
+        let expected_pte = nv_rs_core::uvm::mmu_v2::make_pte_4k(
+            eng.bundle_cb_phys,
+            true,
+            nv_rs_core::uvm::va_space::Protection::ReadWriteAtomic,
+            true,
+        );
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
+        assert_eq!(
+            eng.map_vram_in_pdb_full(
+                root,
+                GOLDEN_BUNDLE_CB_VA,
+                0x50_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                false
+            ),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            eng.map_sysmem_in_pdb_full(
+                root,
+                GOLDEN_BUNDLE_CB_VA,
+                0x6000_0000,
+                0,
+                1,
+                0,
+                false,
+                false,
+                false
+            ),
+            status::INVALID_ARGUMENT,
+            "the sysmem writer is guarded by the same reservation"
+        );
+        assert_eq!(
+            eng.unmap_in_pdb_checked(root, GOLDEN_BUNDLE_CB_VA, 0x1000, false),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            eng.unmap_in_pdb_checked(root, GOLDEN_BUNDLE_CB_VA, 0x2000, false),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
+        assert_ne!(eng.map_vram_in_pdb_full(root, 0x2000_0000, 0x40_0000, 0x1000, 0, false, false, false), status::INVALID_ARGUMENT);
+        assert_eq!(eng.unmap_in_pdb_checked(root, 0x2000_0000, 0x1000, false), status::OK);
+
+        // Releasing the root removes the reservation; a different space's root is unaffected.
+        let mut eng2 = v2_native_test_engine(&mock);
+        eng2.bundle_cb_phys = 0x50_0000;
+        let root2 = eng2.ensure_native_space_pdb(22).unwrap().unwrap();
+        let reserved2 = eng2.native_gr_reserved_extent(22).unwrap();
+        assert_eq!(reserved2.base, GOLDEN_BUNDLE_CB_VA);
+        assert_eq!(
+            reserved2.last,
+            GOLDEN_BUNDLE_CB_VA + GOLDEN_BUNDLE_CB_SIZE as u64 - 1
+        );
+        eng.release_cached_native_space_pdb(space_id);
+        assert_eq!(eng.native_gr_reserved_extent(space_id), None);
+        assert_eq!(eng.native_gr_reserved_for_root(root), None);
+        assert_eq!(eng2.native_gr_reserved_extent(22), Some(reserved2));
+        eng2.clear_and_free();
         eng.clear_and_free();
     }
 

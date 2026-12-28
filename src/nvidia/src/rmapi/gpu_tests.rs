@@ -24433,6 +24433,8 @@ mod pr10_tests {
         fail_native_pdb: bool,
         /// Calls to `release_native_space_pdb`: `(gpu, space_id)`.
         released_native_pdbs: Vec<(u32, u64)>,
+        /// Extent the native per-space roots report as their GR global-buffer reservation.
+        native_gr: Option<memory::Extent>,
     }
 
     impl TestEngine {
@@ -24564,6 +24566,10 @@ mod pr10_tests {
         fn release_native_space_pdb(&mut self, gpu: u32, space_id: u64) {
             self.released_native_pdbs.push((gpu, space_id));
             self.native_pdbs.retain(|&(id, _)| id != space_id);
+        }
+        fn native_gr_reserved(&self, _: u32, space_id: u64) -> Option<memory::Extent> {
+            self.native_gr
+                .filter(|_| self.native_pdbs.iter().any(|&(id, _)| id == space_id))
         }
         fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
             RamfcPolicy {
@@ -25405,6 +25411,181 @@ mod pr10_tests {
             "device default space must keep the shared default root (pdb 0)"
         );
         assert_eq!(eng.native_pdb_calls.len(), 2);
+    }
+
+    /// Finding `6520874090` on #3138: a pre-GSP native per-space root maps the three GR global
+    /// buffers for the golden GR context; the GSP-only `[0x1_0000_0000, 0x1_1fff_ffff]`
+    /// reservation does not cover this non-GSP path, and the MMU writer replaces an existing
+    /// leaf without checking its ownership. A client fixed DMA map over a reserved GR range is
+    /// refused with INVALID_ARGUMENT, and a fixed `0x50a0` reservation that overlaps it is
+    /// refused with INSUFFICIENT_RESOURCES; both paths leave no DMA map or virtual object.
+    #[test]
+    fn map_memory_dma_and_virtual_refuse_native_gr_reservations() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1073u32;
+        let mut gpu = v100(0);
+        gpu.card.gpu_id = gpu_id;
+        gpu.card.pci_info.device_id = 0x15f8;
+        let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+        facts.bars = Some(PciBars {
+            bar0: 0xde00_0000,
+            bar0_size: 0x100_0000,
+            bar1: 0x40_0000_0000,
+            bar1_size: 0x3_0000_0000,
+            bar2: 0x43_0000_0000,
+            bar2_size: 0x200_0000,
+        });
+        facts.video = Some(VideoRegion {
+            base: 0x1000_0000,
+            last: 0x1_0fff_ffff,
+        });
+        facts.vram_total_bytes = 0x3_0000_0000;
+        gpu.facts = Some(facts);
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let who = caller(13, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        // The golden GR context buffers are initialised on the engine's golden instance; its
+        // native per-space root maps them at the fixed VAs (union of bundle CB and pagepool).
+        eng.native_gr = Some(memory::Extent {
+            base: 0x1_0000_6000,
+            last: 0x1_0021_ffff,
+        });
+        let cl = root(&mut node, &who);
+
+        let mut dev_p = device_block(cl);
+        dev_p[16..20].copy_from_slice(&0x4u32.to_le_bytes());
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+
+        let mut vas_p = [0u8; 56];
+        vas_p[4..8].copy_from_slice(&0x2u32.to_le_bytes());
+        vas_p[8..16].copy_from_slice(&0x0001_ffff_fff0_0000u64.to_le_bytes());
+        vas_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+        let vas = 0x9001u32;
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, vas, 0x90f1, &mut vas_p),
+            0
+        );
+        let space_id = node.classes.space_id_of(cl, vas);
+
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        dyn_p[16..20].copy_from_slice(&vas.to_le_bytes());
+        let dma = 0x7001u32;
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, dma, 0x70, &mut dyn_p),
+            0
+        );
+
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid_p[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        let mem = 0x4001u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                mem,
+                memory::CLASS_VIDEO,
+                &mut vid_p
+            ),
+            0
+        );
+
+        let map_fixed = |node: &mut Node,
+                         os: &mut TestOs,
+                         eng: &mut TestEngine,
+                         dma: u32,
+                         mem: u32,
+                         va: u64|
+         -> u32 {
+            let mut top = [0u8; 0x40];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&dev.to_le_bytes());
+            top[8..12].copy_from_slice(&dma.to_le_bytes());
+            top[12..16].copy_from_slice(&mem.to_le_bytes());
+            top[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+            top[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+            top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
+            run_escape(node, os, eng, who, 0x57, &mut top, &mut [])
+        };
+
+        // Fixed map over the reserved GR range: refused, no PTE written, no VA record kept.
+        assert_eq!(
+            map_fixed(&mut node, &mut os, &mut eng, dma, mem, 0x1_0000_6000),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            map_fixed(&mut node, &mut os, &mut eng, dma, mem, 0x1_0021_0000),
+            status::INVALID_ARGUMENT.0
+        );
+        assert!(eng.vram_maps.is_empty());
+        assert!(
+            node.classes.memory.dma_mappings.iter().flatten().count() == 0,
+            "the refused map must not keep a dma_mappings record"
+        );
+
+        // Fixed map just outside the reserved range still works through the native PDB.
+        assert_eq!(
+            map_fixed(&mut node, &mut os, &mut eng, dma, mem, 0x1_0022_0000),
+            0
+        );
+        assert_eq!(eng.vram_maps.len(), 1);
+        let pdb = 0x7_fdf7_0000u64 + space_id * 0x1000;
+        assert_eq!(
+            (eng.vram_maps[0].1, eng.vram_maps[0].2),
+            (pdb, 0x1_0022_0000)
+        );
+
+        // Fixed 0x50a0 reservation in the same native space: the reserved GR range refuses it.
+        let mut virt_p = [0u8; memory::PARAMS];
+        virt_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt_p[8..12].copy_from_slice(
+            &(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | memory::FLAG_SPARSE).to_le_bytes(),
+        );
+        virt_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        virt_p[80..88].copy_from_slice(&0x1_0000_6000u64.to_le_bytes());
+        virt_p[108..112].copy_from_slice(&vas.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x50a0,
+                memory::CLASS_VIRTUAL,
+                &mut virt_p
+            ),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        // The same reservation just outside the reserved range succeeds (the fixed DMA map
+        // above occupies 0x1_0022_0000, so the reservation takes a clear address).
+        virt_p[80..88].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x50a0,
+                memory::CLASS_VIRTUAL,
+                &mut virt_p
+            ),
+            0
+        );
     }
 
     /// P0-3: the CodeRabbit `gpu.rs:10479` collision scenario. A default-space (shared root,

@@ -12529,7 +12529,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         &mut self,
         reply: &mut [u8],
         heap: &memory::Heap,
-        gsp_reserved: Option<memory::Extent>,
+        reserved: Option<memory::Extent>,
         kernel_ctx_reserved: Option<memory::Extent>,
         turing_plus: bool,
         geom: memory::PageGeometry,
@@ -12555,7 +12555,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         memory.virtual_alloc_reserved_indexed_for_geom(
             reply,
             heap,
-            gsp_reserved,
+            reserved,
             kernel_ctx_reserved,
             turing_plus,
             geom,
@@ -12597,7 +12597,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         device: Entry,
         reply: &mut [u8],
         heap: &memory::Heap,
-        gsp_reserved: Option<memory::Extent>,
+        reserved: Option<memory::Extent>,
         kernel_ctx_reserved: Option<memory::Extent>,
         turing_plus: bool,
         geom: memory::PageGeometry,
@@ -12629,7 +12629,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         memory.virtual_alloc_reserved_matching_with_pending_for_geom(
             reply,
             heap,
-            gsp_reserved,
+            reserved,
             kernel_ctx_reserved,
             turing_plus,
             geom,
@@ -16980,13 +16980,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             Some((device.gpu_id, target_space_pdb, target_space_id))
         };
+        // A pre-GSP native per-space root maps the three GR global buffers for the golden GR
+        // context; reserve their VAs from the client virtual allocations of this space.
+        let native_gr_reserved = if target_hw_space.is_some() {
+            self.engine
+                .native_gr_reserved(device.gpu_id, target_space_id)
+        } else {
+            None
+        };
+        let reserved = gsp_reserved.or(native_gr_reserved);
         self.classes
             .flush_unstamped_virtual_roots(Some((object.client, device)));
         let range = if self.classes.memory.can_use_virt_root_index() {
             match self.classes.virtual_alloc_indexed(
                 &mut reply,
                 &heap,
-                gsp_reserved,
+                reserved,
                 kernel_ctx_reserved,
                 turing_plus,
                 geom,
@@ -17005,7 +17014,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 device,
                 &mut reply,
                 &heap,
-                gsp_reserved,
+                reserved,
                 kernel_ctx_reserved,
                 turing_plus,
                 geom,

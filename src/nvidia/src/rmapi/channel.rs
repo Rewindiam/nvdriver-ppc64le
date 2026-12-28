@@ -1135,6 +1135,16 @@ pub trait Engine {
     /// reference retired (pre-GSP per-space roots only; default no-op).
     fn release_native_space_pdb(&mut self, _gpu: u32, _space_id: u64) {}
 
+    /// Union extent of the native GR global buffer ranges (`BUNDLE_CB`, `PAGEPOOL`,
+    /// `ATTRIBUTE_CB`) that a pre-GSP per-space native root maps for the saved golden GR
+    /// context, or `None` when the engine has no such root for `space_id`, the root was not
+    /// built with global-context mappings, or none of the three physical buffers is set.
+    /// RMAPI must neither map nor clear a client range that meets them: the MMU writer does
+    /// not check leaf ownership, and an unmap would clear the golden translation.
+    fn native_gr_reserved(&self, _gpu: u32, _space_id: u64) -> Option<memory::Extent> {
+        None
+    }
+
     /// Maps a `0x3e` system-memory allocation (`os_token`, `page_count` 4 KiB pages) at GPU
     /// virtual address `va` in the GPU's RM-managed default VA space and flushes the MMU TLB.
     /// `read_only`: the PTEs get READ_ONLY (MMU v2 bit 6).
