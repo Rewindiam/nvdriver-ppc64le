@@ -615,7 +615,10 @@ pub struct GrRanges(pub [Option<Extent>; 3]);
 
 impl GrRanges {
     pub fn overlaps(&self, base: u64, last: u64) -> bool {
-        self.0.iter().flatten().any(|r| base <= r.last && last >= r.base)
+        self.0
+            .iter()
+            .flatten()
+            .any(|r| base <= r.last && last >= r.base)
     }
 }
 
@@ -8568,9 +8571,14 @@ impl<A: RmAlloc> Table<A> {
                 len
             }
         };
-        // the reserved ranges join them
+        // the reserved ranges join them; two loops instead of one `chain` over both: the
+        // chained iterator monomorphizes into a stack array that LLVM copies through a
+        // `memcpy` call, which the kernel-object gate refuses.
         let (mut valid, mut overlap) = (true, false);
-        for ext in reserved.into_iter().chain(extra_reserved) {
+        if let Some(ext) = reserved {
+            video_cache_insert_extent(&mut self.scratch, &mut len, &mut valid, &mut overlap, ext);
+        }
+        for ext in extra_reserved {
             video_cache_insert_extent(&mut self.scratch, &mut len, &mut valid, &mut overlap, ext);
         }
         if !valid {

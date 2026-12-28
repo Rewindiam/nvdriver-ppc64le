@@ -16857,6 +16857,71 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         Some(st)
     }
 
+    // The GR reservation lookup and the chained iterator built from it are the largest locals
+    // `virtual_memory` adds; the kernel-object stack gate counts that frame, so the allocation
+    // dispatch — and with it the iterator construction — lives in its own `#[inline(never)]`
+    // helper instead.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn virtual_alloc_with_gr(
+        &mut self,
+        client: u32,
+        device: Entry,
+        reply: &mut [u8],
+        heap: &memory::Heap,
+        gsp_reserved: Option<memory::Extent>,
+        kernel_ctx_reserved: Option<memory::Extent>,
+        is_gsp_rm: bool,
+        turing_plus: bool,
+        geom: memory::PageGeometry,
+        target_explicit_new: bool,
+        target_space_pdb: u64,
+        target_space_id: u64,
+        target_hw_space: Option<(u32, u64, u64)>,
+    ) -> Result<Option<memory::Extent>, NvStatus> {
+        // A pre-GSP native per-space root maps the three GR global buffers for the golden GR
+        // context; reserve their VAs from the client virtual allocations of this space.
+        let native_gr = if is_gsp_rm {
+            memory::GrRanges::default()
+        } else {
+            self.engine
+                .native_gr_reserved(device.gpu_id, target_space_id)
+        };
+        let extra_reserved = kernel_ctx_reserved
+            .into_iter()
+            .chain(native_gr.0.into_iter().flatten());
+        if self.classes.memory.can_use_virt_root_index() {
+            self.classes.virtual_alloc_indexed(
+                reply,
+                heap,
+                gsp_reserved,
+                extra_reserved,
+                turing_plus,
+                geom,
+                device.gpu_id,
+                target_explicit_new,
+                target_space_pdb,
+                target_space_id,
+                target_hw_space.is_some(),
+            )
+        } else {
+            self.classes.virtual_alloc_fallback(
+                client,
+                device,
+                reply,
+                heap,
+                gsp_reserved,
+                extra_reserved,
+                turing_plus,
+                geom,
+                target_explicit_new,
+                target_space_pdb,
+                target_space_id,
+                target_hw_space,
+            )
+        }
+    }
+
     /// 0x50a0 (`memory::virtual_memory`): a range of an RM-managed address space.
     fn virtual_memory(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
         let Some(device) = self.device_above(object) else {
@@ -16980,51 +17045,25 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             Some((device.gpu_id, target_space_pdb, target_space_id))
         };
-        // A pre-GSP native per-space root maps the three GR global buffers for the golden GR
-        // context; reserve their VAs from the client virtual allocations of this space.
-        let native_gr = if is_gsp_rm {
-            memory::GrRanges::default()
-        } else {
-            self.engine.native_gr_reserved(device.gpu_id, target_space_id)
-        };
-        let extra_reserved = kernel_ctx_reserved.into_iter().chain(native_gr.0.into_iter().flatten());
         self.classes
             .flush_unstamped_virtual_roots(Some((object.client, device)));
-        let range = if self.classes.memory.can_use_virt_root_index() {
-            match self.classes.virtual_alloc_indexed(
-                &mut reply,
-                &heap,
-                gsp_reserved,
-                extra_reserved,
-                turing_plus,
-                geom,
-                device.gpu_id,
-                target_explicit_new,
-                target_space_pdb,
-                target_space_id,
-                target_hw_space.is_some(),
-            ) {
-                Ok(range) => range,
-                Err(status) => return status,
-            }
-        } else {
-            match self.classes.virtual_alloc_fallback(
-                object.client,
-                device,
-                &mut reply,
-                &heap,
-                gsp_reserved,
-                extra_reserved,
-                turing_plus,
-                geom,
-                target_explicit_new,
-                target_space_pdb,
-                target_space_id,
-                target_hw_space,
-            ) {
-                Ok(range) => range,
-                Err(status) => return status,
-            }
+        let range = match self.virtual_alloc_with_gr(
+            object.client,
+            device,
+            &mut reply,
+            &heap,
+            gsp_reserved,
+            kernel_ctx_reserved,
+            is_gsp_rm,
+            turing_plus,
+            geom,
+            target_explicit_new,
+            target_space_pdb,
+            target_space_id,
+            target_hw_space,
+        ) {
+            Ok(range) => range,
+            Err(status) => return status,
         };
         let target_stamp = memory::VirtRootStamp::resolved(
             device.gpu_id,
@@ -17934,7 +17973,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 break;
             }
             if va < r.base {
-                let st = self.unmap_range_for_space(gpu, space_pdb, space_id, va, r.base - va, false);
+                let st =
+                    self.unmap_range_for_space(gpu, space_pdb, space_id, va, r.base - va, false);
                 if st != status::OK {
                     return st;
                 }
@@ -17974,7 +18014,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             true
         } else {
             let st = if rec.memory == 0 && rec.dma == 0 && rec.phys_size == 0 {
-                self.clear_sparse_reservation(rec.gpu, rec.space_pdb, rec.space_id, rec.va, rec.size)
+                self.clear_sparse_reservation(
+                    rec.gpu,
+                    rec.space_pdb,
+                    rec.space_id,
+                    rec.va,
+                    rec.size,
+                )
             } else {
                 self.unmap_range_for_space(
                     rec.gpu,

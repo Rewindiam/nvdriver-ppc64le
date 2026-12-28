@@ -25450,8 +25450,14 @@ mod pr10_tests {
         let mut os = TestOs::default();
         let mut eng = TestEngine::active();
         eng.native_gr = memory::GrRanges([
-            Some(memory::Extent { base: 0x1_0000_6000, last: 0x1_0000_9fff }),
-            Some(memory::Extent { base: 0x1_0020_0000, last: 0x1_0021_ffff }),
+            Some(memory::Extent {
+                base: 0x1_0000_6000,
+                last: 0x1_0000_9fff,
+            }),
+            Some(memory::Extent {
+                base: 0x1_0020_0000,
+                last: 0x1_0021_ffff,
+            }),
             None,
         ]);
         let cl = root(&mut node, &who);
@@ -25520,19 +25526,43 @@ mod pr10_tests {
             run_escape(node, os, eng, who, 0x57, &mut top, &mut [])
         };
 
-        let reserve = |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, handle: u32, va: u64, flags: u32| {
+        let reserve = |node: &mut Node,
+                       os: &mut TestOs,
+                       eng: &mut TestEngine,
+                       handle: u32,
+                       va: u64,
+                       flags: u32| {
             let mut params = [0u8; memory::PARAMS];
             params[0..4].copy_from_slice(&1u32.to_le_bytes());
-            params[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | flags).to_le_bytes());
+            params[8..12].copy_from_slice(
+                &(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | flags).to_le_bytes(),
+            );
             params[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
             params[80..88].copy_from_slice(&va.to_le_bytes());
             params[108..112].copy_from_slice(&vas.to_le_bytes());
-            alloc_with(node, os, eng, who, cl, dev, handle, memory::CLASS_VIRTUAL, &mut params)
+            alloc_with(
+                node,
+                os,
+                eng,
+                who,
+                cl,
+                dev,
+                handle,
+                memory::CLASS_VIRTUAL,
+                &mut params,
+            )
         };
 
         // Reserve the tail of the pagepool before the root exists.
         assert_eq!(
-            reserve(&mut node, &mut os, &mut eng, 0x50a1, 0x1_0021_0000, memory::FLAG_SPARSE),
+            reserve(
+                &mut node,
+                &mut os,
+                &mut eng,
+                0x50a1,
+                0x1_0021_0000,
+                memory::FLAG_SPARSE
+            ),
             0
         );
         // A channel can create the root before a DMA map publishes the directory.
@@ -25574,18 +25604,39 @@ mod pr10_tests {
         free_top[4..8].copy_from_slice(&dev.to_le_bytes());
         free_top[8..12].copy_from_slice(&0x50a1u32.to_le_bytes());
         assert_eq!(
-            run_escape(&mut node, &mut os, &mut eng, who, escape::RM_FREE, &mut free_top, &mut []),
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
             0
         );
         assert!(eng.unmap_sparse_log.is_empty());
         assert!(node.classes.memory.find(cl, 0x50a1).is_none());
 
         assert_eq!(
-            reserve(&mut node, &mut os, &mut eng, 0x50a0, 0x1_0000_6000, memory::FLAG_SPARSE),
+            reserve(
+                &mut node,
+                &mut os,
+                &mut eng,
+                0x50a0,
+                0x1_0000_6000,
+                memory::FLAG_SPARSE
+            ),
             status::INSUFFICIENT_RESOURCES.0
         );
-        assert_eq!(reserve(&mut node, &mut os, &mut eng, 0x50a0, 0x1_0010_0000, 0), 0);
-        assert_eq!(map_fixed(&mut node, &mut os, &mut eng, dma, mem, 0x1_0011_0000), 0);
+        assert_eq!(
+            reserve(&mut node, &mut os, &mut eng, 0x50a0, 0x1_0010_0000, 0),
+            0
+        );
+        assert_eq!(
+            map_fixed(&mut node, &mut os, &mut eng, dma, mem, 0x1_0011_0000),
+            0
+        );
     }
 
     /// P0-3: the CodeRabbit `gpu.rs:10479` collision scenario. A default-space (shared root,
