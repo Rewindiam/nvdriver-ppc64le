@@ -88,6 +88,9 @@ pub struct Gp100InfoRom {
     /// 32-bit word (`_nv037098rm` -> `_nv037256rm` -> `_nv057868rm`, `0x20800133` current);
     /// meaningful only when `een_valid`.
     pub een_ecc_enabled: bool,
+    /// What `0x208f1105` answers, from `checksums`: `Some(true)` the files pass stock's check, `Some(false)` one does
+    /// not, `None` unknown (stock divergence SD-207).
+    pub checksums_ok: Option<bool>,
     pub versions: [ObjectVersion; MAX_OBJECTS],
     pub version_count: u8,
 }
@@ -105,6 +108,7 @@ impl Gp100InfoRom {
         ecc_v41_valid: false,
         een_valid: false,
         een_ecc_enabled: false,
+        checksums_ok: None,
         versions: [ObjectVersion {
             tag: [0; 3],
             version: 0,
@@ -192,6 +196,7 @@ impl Gp100InfoRom {
         self.ecc_v41_valid = false;
         self.een_valid = false;
         self.een_ecc_enabled = false;
+        self.checksums_ok = None;
         for v in self.versions.iter_mut() {
             v.tag = [core::hint::black_box(0); 3];
             v.version = 0;
@@ -214,6 +219,7 @@ impl PartialEq for Gp100InfoRom {
             && self.ecc_v41_valid == other.ecc_v41_valid
             && self.een_valid == other.een_valid
             && self.een_ecc_enabled == other.een_ecc_enabled
+            && self.checksums_ok == other.checksums_ok
             && {
                 let mut ok = true;
                 let mut p = 0usize;
@@ -248,12 +254,14 @@ impl Default for Gp100InfoRom {
     }
 }
 
-// Zeroes a buffer byte by byte (no `memset` call in the kernel object).
-use crate::le::idx::zero;
+// Byte-wise zeroing, copying and storing (no `memset`/`memcpy` call in the kernel object).
+use crate::le::idx::{copy, put_u32, zero};
 
 /// A block header, as read.
 #[derive(Clone, Copy)]
 struct Header {
+    /// The first two dwords of the header, as read: `read_block` keeps them without reading them again.
+    words: [u32; 2],
     state: u8,
     tag: [u8; 3],
     offset: u16,
@@ -266,6 +274,7 @@ impl Header {
         let a = w0.to_le_bytes();
         let b = w1.to_le_bytes();
         Self {
+            words: [w0, w1],
             state: a[0],
             tag: [a[1], a[2], a[3]],
             offset: u16::from_le_bytes([b[0], b[1]]),
@@ -293,11 +302,22 @@ fn newer(new: u8, old: u8) -> bool {
     (new.wrapping_sub(old) as i8) > 0
 }
 
+/// `rd32` returns the 0xbad-prefixed sentinel for a read that failed. Every other value it
+/// returns is flash content.
 struct Prom<F: FnMut(u64) -> u32> {
     rd32: F,
+    /// The block that `read_block` read last.
+    block: [u8; BLOCK as usize],
 }
 
 impl<F: FnMut(u64) -> u32> Prom<F> {
+    fn new(rd32: F) -> Self {
+        Self {
+            rd32,
+            block: [0; BLOCK as usize],
+        }
+    }
+
     /// One dword of the PROM window; `None` on a priv error or a lost device.
     fn word(&mut self, off: u32) -> Option<u32> {
         if off >= PROM_WINDOW {
@@ -314,17 +334,27 @@ impl<F: FnMut(u64) -> u32> Prom<F> {
         Some(Header::from_words(self.word(block)?, self.word(block + 4)?))
     }
 
-    /// The 128 bytes of the block sum to 0 modulo 256.
-    fn block_sum_ok(&mut self, block: u32) -> Option<bool> {
-        let mut sum = 0u8;
-        let mut i = 0;
-        while i < BLOCK {
-            for b in self.word(block + i)?.to_le_bytes() {
-                sum = sum.wrapping_add(b);
-            }
-            i += 4;
+    /// Reads a block into `self.block`, except for the header words the caller picked it by. Returns
+    /// whether the block counts: header bytes 9..16 are zero (`_nv013778rm`), and its 128 bytes, those
+    /// `payload` returns included, sum to 0 modulo 256 or state bit 3 exempts it from the checksum
+    /// (`_nv013819rm`).
+    fn read_block(&mut self, block: u32, words: [u32; 2]) -> Option<bool> {
+        put_u32(&mut self.block, 0, words[0]);
+        put_u32(&mut self.block, 4, words[1]);
+        let mut at = 8;
+        while at < BLOCK {
+            let word = self.word(block + at)?;
+            put_u32(&mut self.block, at as usize, word);
+            at += 4;
         }
-        Some(sum == 0)
+        let sum = self.block.iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
+        let reserved_is_zero = self.block[9..16].iter().all(|&b| b == 0);
+        Some(reserved_is_zero && (words[0] & 0x08 != 0 || sum == 0))
+    }
+
+    /// The payload area of the block that `read_block` read last.
+    fn payload(&self) -> &[u8] {
+        &self.block[BLOCK_HEADER as usize..]
     }
 
     fn byte(&mut self, off: u32) -> Option<u8> {
@@ -398,7 +428,7 @@ fn pick_chunks_in_range<F: FnMut(u64) -> u32>(
                     Some(old) => newer(h.seq, old.seq),
                     None => true,
                 };
-                if replace && prom.block_sum_ok(block)? {
+                if replace && prom.read_block(block, h.words)? {
                     out[slot] = Some(chunk);
                 }
             }
@@ -472,7 +502,7 @@ fn collect_versions<F: FnMut(u64) -> u32>(
                 None => None,
             };
             if let Some(i) = slot {
-                if prom.block_sum_ok(block)?
+                if prom.read_block(block, h.words)?
                     && prom.byte(block + BLOCK_HEADER)? == h.tag[0]
                     && prom.byte(block + BLOCK_HEADER + 1)? == h.tag[1]
                     && prom.byte(block + BLOCK_HEADER + 2)? == h.tag[2]
@@ -520,7 +550,7 @@ fn pick_chunk_covering<F: FnMut(u64) -> u32>(
                 Some(old) => newer(h.seq, old.seq),
                 None => true,
             };
-            if replace && prom.block_sum_ok(block)? {
+            if replace && prom.read_block(block, h.words)? {
                 best = Some(Chunk {
                     offset: h.offset,
                     len: h.len,
@@ -545,7 +575,7 @@ pub fn read_object_into(
     tag: &[u8; 3],
     buf: &mut [u8],
 ) -> Option<usize> {
-    let mut prom = Prom { rd32 };
+    let mut prom = Prom::new(rd32);
     let (base, size) = prom.find_area()?;
     let mut fill_up_to = |buf: &mut [u8], pos: &mut usize, limit: usize| -> Option<()> {
         while *pos < limit {
@@ -576,7 +606,7 @@ pub fn read_object_into(
     }
     fill_up_to(buf, &mut pos, obj_len)?;
     // GP100/GV100 block-FS protects every 128-byte block with its own checksum
-    // (`prom.block_sum_ok` above) and does not maintain the inner InfoROM object
+    // (`prom.read_block` above) and does not maintain the inner InfoROM object
     // checksum byte, so do not reject objects on `inforom_verify_checksum`.
     Some(obj_len)
 }
@@ -597,7 +627,7 @@ pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Opti
 /// cleared and the result is false.
 pub fn read_into(rd32: impl FnMut(u64) -> u32, out: &mut Gp100InfoRom) -> bool {
     out.clear();
-    let mut prom = Prom { rd32 };
+    let mut prom = Prom::new(rd32);
     if read_area(&mut prom, out).is_none() {
         out.clear();
         return false;
@@ -621,7 +651,118 @@ fn read_area<F: FnMut(u64) -> u32>(prom: &mut Prom<F>, out: &mut Gp100InfoRom) -
     if !out.obd_valid {
         zero(&mut out.obd);
     }
-    collect_versions(prom, base, size, out)
+    collect_versions(prom, base, size, out)?;
+    // SD-207: what `0x208f1105` answers. stage5 runs this walk behind its `EEN` read (a failed
+    // `EEN` read ends the walk); this walk has no `EEN` step — `rmapi_node` reads `EEN` on its
+    // own — and a failed PROM read propagates as `None` from `checksums` itself. A second pass
+    // must agree before the InfoROM is called damaged: one bad PROM sample is not damage.
+    out.checksums_ok =
+        checksums(prom, base, size).filter(|&ok| ok || checksums(prom, base, size) == Some(false));
+    Some(())
+}
+
+/// Most files stock's mount takes (`_nv013778rm`).
+const MAX_FILES: usize = 20;
+/// Payload bytes of a block: a file's chunks start at multiples of this.
+const CHUNK: usize = (BLOCK - BLOCK_HEADER) as usize;
+
+/// What [`checksums`] keeps of one file.
+#[derive(Clone, Copy)]
+struct File {
+    tag: [u8; 3],
+    /// One bit for each chunk index seen: 128 chunks, 14 KB (the largest file seen, a V100 `ECC`, has 93).
+    chunks: [u64; 2],
+    /// The sum of the chunk lengths (stock's file size), the furthest byte covered, the size in the object header.
+    len: u32,
+    end: u32,
+    declared: u32,
+    bad_sum: bool,
+}
+
+/// Stock's `_nv013769rm` over its mount (`_nv013795rm`, `_nv013760rm`): every file that the `ROM` object lists exists,
+/// and every file's blocks have good checksums, join without a gap and fill the size in the object header. The object
+/// checksum byte is not looked at. `None` where that cannot be said: a failed read, a `ROM` object that is not intact
+/// (stock's mount then fails), or a layout this walk does not decide: two current blocks at one offset, a tag of zeros,
+/// a block without data or with an odd offset, over [`MAX_FILES`] files, or a file under 8 bytes.
+#[inline(never)]
+fn checksums<F: FnMut(u64) -> u32>(prom: &mut Prom<F>, base: u32, size: u32) -> Option<bool> {
+    let mut files = [File {
+        tag: [0; 3],
+        chunks: [0; 2],
+        len: 0,
+        end: 0,
+        declared: 0,
+        bad_sum: false,
+    }; MAX_FILES];
+    let mut count = 0;
+    let mut rom = [0u8; CHUNK];
+    let mut block = base + BLOCK;
+    while block < base + size {
+        let h = prom.header(block)?;
+        let at = block;
+        block += BLOCK;
+        if !h.current() {
+            continue;
+        }
+        // False for a wrong sum without state bit 3, and for a byte in 9..16.
+        let passes = prom.read_block(at, h.words)?;
+        // A block with such a byte is not part of any file (`_nv013778rm`).
+        if prom.block[9..16].iter().any(|&b| b != 0) {
+            continue;
+        }
+        let (offset, len) = (usize::from(h.offset), usize::from(h.len));
+        let index = offset / CHUNK;
+        if h.tag == [0; 3] || len == 0 || len > CHUNK || offset % CHUNK != 0 || index >= 128 {
+            return None;
+        }
+        let mut i = 0;
+        while i < count && !same_bytes(&files[i].tag, &h.tag) {
+            i += 1;
+        }
+        let file = files.get_mut(i)?;
+        if i == count {
+            count += 1;
+            file.tag = h.tag;
+        }
+        let bit = 1 << (index % 64);
+        if file.chunks[index / 64] & bit != 0 {
+            return None;
+        }
+        file.chunks[index / 64] |= bit;
+        file.len += len as u32;
+        file.end = file.end.max((offset + len) as u32);
+        file.bad_sum |= !passes;
+        if offset == 0 && len >= 8 {
+            file.declared = u32::from(crate::le::idx::u16(prom.payload(), 5));
+        }
+        if offset == 0 && same_bytes(&h.tag, b"ROM") {
+            copy(&mut rom[..len], &prom.payload()[..len]);
+        }
+    }
+    let files = files.get(..count)?;
+    let intact = |f: &File| !f.bad_sum && f.end == f.len && f.declared == f.len;
+    let listed = |tag: &[u8]| files.iter().find(|f| same_bytes(&f.tag, tag));
+    let directory = listed(b"ROM")?;
+    // `_nv013760rm`: the directory is 64 or 112 bytes, with a 5-byte entry from byte 14 on.
+    let entries = match directory.len {
+        0x40 => 10,
+        0x70 => 19,
+        _ => return None,
+    };
+    if !intact(directory) {
+        return None;
+    }
+    // Stock fails the control for a file too short for an object header.
+    if files.iter().any(|f| f.len < 8) {
+        return None;
+    }
+    let mut sound = files.iter().all(intact);
+    for i in 0..entries {
+        let tag = &rom[14 + i * 5..17 + i * 5];
+        let unused = tag.iter().all(|&b| b == 0) || tag.iter().all(|&b| b == 0xff);
+        sound &= unused || listed(tag).is_some();
+    }
+    Some(sound)
 }
 
 /// Decodes the ECC mode from a block-FS InfoROM `EEN` object (id 0xf, 112 bytes: 8-byte
@@ -712,6 +853,11 @@ mod tests {
             );
             out
         }
+
+        fn dword(&self, addr: u64) -> u32 {
+            let at = (addr - PROM_BASE) as usize;
+            u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap())
+        }
     }
 
     fn object(tag: &[u8; 3], version: u8, sub: u8, size: usize) -> Vec<u8> {
@@ -748,6 +894,135 @@ mod tests {
         im.block(0x06, b"ECC", 0, 0x3f, &object(b"ECC", 4, 1, 0x70)[..0x70]);
         im.block(0x0e, b"EEN", 0, 3, &object(b"EEN", 1, 0, 0x70)[..0x70]);
         im
+    }
+
+    /// An InfoROM with a `ROM` directory, `OBD` in two blocks, and `ECC` and `EEN` as stock updates them in place
+    /// (state bit 2, `EEN` exempt from the block checksum by bit 3). Returns the blocks of ROM, OBD, OBD, ECC, EEN.
+    fn listed() -> (Image, [usize; 5]) {
+        let mut rom = object(b"ROM", 1, 0, 0x40);
+        for (i, tag) in [b"IMG", b"OBD", b"ECC", b"EEN"].into_iter().enumerate() {
+            rom[14 + i * 5..17 + i * 5].copy_from_slice(tag);
+        }
+        let (mut im, o) = (Image::new(0x2_0000), obd());
+        let at = [
+            im.block(0x02, b"ROM", 0, 0, &rom),
+            im.block(0x02, b"OBD", 0, 0, &o[..0x70]),
+            im.block(0x02, b"OBD", 0x70, 0, &o[0x70..]),
+            im.block(0x06, b"ECC", 0, 0, &object(b"ECC", 4, 1, 0x70)),
+            im.block(0x0e, b"EEN", 0, 0, &object(b"EEN", 1, 0, 0x70)),
+        ];
+        im.block(0x02, b"IMG", 0, 0, &img());
+        (im, at)
+    }
+
+    enum Damage {
+        No,
+        /// Flips a bit of this byte of a block; with `true` the block checksum follows.
+        Flip(usize, usize, bool),
+        Gone(usize),
+        /// A further current block: state, tag, length.
+        Add(u8, &'static [u8; 3], usize),
+    }
+
+    /// The expected answers are stock 580.178.04's on these very images, run offline: `_nv022589rm` gives 2 for
+    /// `Some(true)` and 3 for `Some(false)`. `None` where stock has no file system (its mount fails on a `ROM` object
+    /// that is damaged or gone) or gives status 0x1f (a file of 4 bytes), and for two current blocks at one place,
+    /// where stock answers 3 (`OBD`) or 2 (`ECC`).
+    #[test]
+    fn checksums_answer_as_stock_on_the_same_images() {
+        use Damage::{Add, Flip, Gone, No};
+        for (case, damage, want) in [
+            (0, No, Some(true)),
+            (1, Flip(2, 20, false), Some(false)), // data of `OBD`
+            (2, Flip(3, 40, false), Some(false)), // data of `ECC`
+            (3, Flip(2, 20, true), Some(true)),   // the same data change with the block sum right
+            (4, Flip(4, 40, true), Some(true)),   // exempt block
+            (5, Flip(1, 21, true), Some(false)),  // size word of `OBD`
+            (6, Flip(3, 21, true), Some(false)),  // size word of `ECC`
+            (7, Flip(2, 12, false), Some(false)), // reserved header byte
+            (8, Gone(1), Some(false)),
+            (9, Gone(2), Some(false)),
+            (10, Gone(3), Some(false)),
+            (11, Flip(0, 40, false), None),
+            (12, Gone(0), None),
+            (13, Add(0x02, b"OBD", 0x70), None),
+            (14, Add(0x06, b"ECC", 0x70), None),
+            (15, Add(0x02, b"PWR", 4), None),
+        ] {
+            let (mut im, at) = listed();
+            match damage {
+                No => {}
+                Flip(block, byte, resum) => {
+                    let at = at[block];
+                    im.bytes[at + byte] ^= 1;
+                    let sum = |a: u8, &b: &u8| a.wrapping_add(b);
+                    if resum {
+                        let sum = im.bytes[at..at + 0x80].iter().fold(0, sum);
+                        im.bytes[at + 8] = im.bytes[at + 8].wrapping_sub(sum);
+                    }
+                }
+                Gone(block) => im.bytes[at[block]..at[block] + 0x80].fill(0xff),
+                Add(state, tag, len) => {
+                    im.block(state, tag, 0, 1, &object(tag, 1, 0, 0x70)[..len]);
+                }
+            }
+            let ir = im.read();
+            assert!(ir.found && ir.checksums_ok == want, "case {case}");
+        }
+    }
+
+    /// One wrong read is not damage, since the second walk must agree; a failed one leaves the answer unknown and
+    /// the rest of the InfoROM in place.
+    #[test]
+    fn one_bad_sample_or_a_failed_read_is_not_damage() {
+        let (im, at) = listed();
+        // The last read of this word is the one of the checksum walk.
+        let word = PROM_BASE + at[2] as u64 + 0x40;
+        let (mut total, mut out) = (0, Gp100InfoRom::EMPTY);
+        let count = |addr| {
+            total += u32::from(addr == word);
+            im.dword(addr)
+        };
+        assert!(read_into(count, &mut out) && out.checksums_ok == Some(true));
+        for failed in [false, true] {
+            let mut seen = 0;
+            let bad = |addr| {
+                seen += u32::from(addr == word);
+                let last = addr == word && seen == total;
+                if last && failed {
+                    0xbadf_1100
+                } else {
+                    im.dword(addr) ^ u32::from(last)
+                }
+            };
+            // This tree reads `EEN` on its own (rmapi_node), so a failed walk keeps the rest of
+            // the InfoROM and leaves `checksums_ok` unknown rather than flagging `een_valid`.
+            assert!(read_into(bad, &mut out) && out.found, "{failed}");
+            assert!(
+                out.obd().is_some() && out.checksums_ok.is_none(),
+                "{failed}"
+            );
+        }
+    }
+
+    /// Every reader takes a block with state bit 3 set without its checksum, and no other block.
+    #[test]
+    fn a_wrong_checksum_counts_unless_state_bit_3_is_set() {
+        for (state, read) in [(0x0e, true), (0x06, false), (0x02, false)] {
+            let mut im = standard(0x2_0000);
+            let mut image = img();
+            image[8] = b'X';
+            let (een, list) = (object(b"EEN", 7, 0, 0x70), object(b"PBL", 2, 1, 0x70));
+            for object in [&image, &een, &list] {
+                let at = im.block(state, object[..3].try_into().unwrap(), 0, 4, object);
+                im.bytes[at + 8] ^= 0xff;
+            }
+            let ir = im.read();
+            assert_eq!(ir.img().unwrap()[8] == b'X', read, "{state:#x}");
+            assert_eq!(ir.object_version(b"EEN").unwrap().0 == 7, read);
+            let list = read_pbl_into(|addr| im.dword(addr), &mut [0; 1536]);
+            assert_eq!(list.is_some(), read);
+        }
     }
 
     #[test]
@@ -1003,6 +1278,12 @@ mod tests {
         enabled[8..12].copy_from_slice(&0xffff_fffeu32.to_le_bytes()); // 03:00.0
         let mut disabled = enabled;
         disabled[8..12].copy_from_slice(&0xffff_fffcu32.to_le_bytes()); // 02:00.0
+                                                                        // An erased InfoROM (GPU0): every word all ones. render17 takes the parity of the first
+                                                                        // non-zero word like any other — 0xffffffff has an even popcount, so ECC off (Disabled).
+                                                                        // stock 580 reads an all-ones EEN as a failed read and answers NOT_SUPPORTED (SD-113, part 2).
+        let mut erased = enabled;
+        erased[8..].fill(0xff);
+        assert_eq!(een_ecc_enabled_from_object(&erased), Some(false));
         assert_eq!(een_ecc_enabled_from_object(&enabled), Some(true));
         assert_eq!(een_ecc_enabled_from_object(&disabled), Some(false));
         // All-zero words: parity 0; bad tag/size or short buffer: None.
