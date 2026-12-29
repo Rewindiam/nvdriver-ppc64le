@@ -1599,8 +1599,9 @@ pub fn gp100_inforom_image_version(
     status::OK
 }
 
-/// 0x2080014b `NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION` on a Tesla P100 PCIe 16 GB: the
-/// version in the object header in the flash file system. nvidia-smi's "OEM Object" is the
+/// 0x2080014b `NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION` on a Tesla P100 PCIe 16 GB:
+/// `NOT_SUPPORTED` when no flash file system was read, as stock answers without an InfoROM
+/// (`_nv057819rm`), else the version in the object header there. nvidia-smi's "OEM Object" is the
 /// OBD answer, "ECC Object" the ECC one. An object the InfoROM does not hold (stock prints
 /// "Power Management Object" N/A on these cards) answers `OBJECT_NOT_FOUND`, which
 /// nvidia-smi shows as N/A.
@@ -1612,8 +1613,11 @@ pub fn gp100_inforom_object_version(
     if params.len() < 5 {
         return status::INVALID_PARAM_STRUCT;
     }
+    let Some(inforom) = inforom else {
+        return status::NOT_SUPPORTED;
+    };
     let tag = [params[0], params[1], params[2]];
-    match inforom.and_then(|ir| ir.object_version(&tag)) {
+    match inforom.object_version(&tag) {
         Some((version, subversion)) => {
             params[3] = version;
             params[4] = subversion;
@@ -6443,6 +6447,53 @@ mod tests {
         assert_eq!(&params[0x04..0x0e], b"Tesla V100");
         assert_eq!(&params[0x1c..0x29], b"0322718017841");
         assert_eq!(&params[0x44..0x53], b"699-2G503-0201-");
+    }
+
+    /// The P100 flash-file-system InfoROM controls up close: short buffers are refused before
+    /// anything else, `0x2080014b` without a file system answers `NOT_SUPPORTED` as stock does
+    /// (`_nv057819rm`), and `OBJECT_NOT_FOUND` stays for a tag the file system does not hold.
+    #[test]
+    fn gp100_inforom_helpers_refuse_short_buffers_and_answer_without_a_file_system() {
+        let mut ir = crate::gpu::gp100_inforom::Gp100InfoRom::EMPTY;
+        ir.found = true;
+        ir.versions[0] = crate::gpu::gp100_inforom::ObjectVersion {
+            tag: *b"ECC",
+            version: 4,
+            subversion: 1,
+        };
+        ir.version_count = 1;
+        // Short buffers: INVALID_PARAM_STRUCT (4/15/135 bytes for 5/16/136).
+        assert_eq!(
+            gp100_inforom_object_version(Some(&ir), &mut [0u8; 4]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            gp100_inforom_image_version(Some(&ir), &mut [0u8; 15]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            gp100_oem_board_info(Some(&ir), &mut [0u8; 135]),
+            status::INVALID_PARAM_STRUCT
+        );
+        // No flash file system: NOT_SUPPORTED, and params are not written.
+        let mut params = [0xa5u8; 5];
+        assert_eq!(
+            gp100_inforom_object_version(None, &mut params),
+            status::NOT_SUPPORTED
+        );
+        assert!(params.iter().all(|&b| b == 0xa5));
+        // A tag the file system does not hold: OBJECT_NOT_FOUND; the one it holds: OK + version.
+        params[..3].copy_from_slice(b"PWR");
+        assert_eq!(
+            gp100_inforom_object_version(Some(&ir), &mut params),
+            status::OBJECT_NOT_FOUND
+        );
+        params[..3].copy_from_slice(b"ECC");
+        assert_eq!(
+            gp100_inforom_object_version(Some(&ir), &mut params),
+            status::OK
+        );
+        assert_eq!((params[3], params[4]), (4, 1));
     }
 
     #[test]

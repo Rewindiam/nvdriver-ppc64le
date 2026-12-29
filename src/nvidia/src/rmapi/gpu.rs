@@ -16177,6 +16177,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     Err(st) => st,
                 }
             }
+            // `_nv022589rm` -> `_nv037399rm` (`0x208f1105`, 8 bytes): word 0 is 2 for a sound InfoROM and 3 for a
+            // damaged one, word 1 is 0. Unknown keeps the fixed refusal (stock divergence SD-207).
+            ctrl_ext8::CMD_DIAG_1105
+                if params.len() >= 8
+                    && gpu
+                        .gp100_pcie_16gb_inforom()
+                        .is_some_and(|ir| ir.checksums_ok.is_some()) =>
+            {
+                let ok = gpu.gp100_pcie_16gb_inforom().and_then(|ir| ir.checksums_ok) == Some(true);
+                put(params, 0, if ok { 2 } else { 3 });
+                put(params, 4, 0);
+                status::OK
+            }
             _ => super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED),
         }
     }
