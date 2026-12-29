@@ -9060,6 +9060,37 @@ mod tests {
         );
     }
 
+    /// The C code `src` without its comments, so what is found in it runs. String and character
+    /// literals stay as they are.
+    fn c_code(src: &str) -> std::string::String {
+        let mut code = std::string::String::with_capacity(src.len());
+        let mut rest = src;
+        while let Some(at) = rest.find(['"', '\'', '/']) {
+            code.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let bytes = rest.as_bytes();
+            let end = match (bytes[0], bytes.get(1)) {
+                (b'/', Some(b'/')) => rest.find('\n').unwrap_or(rest.len()),
+                (b'/', Some(b'*')) => rest[2..].find("*/").map_or(rest.len(), |end| end + 4),
+                (b'/', _) => {
+                    code.push('/');
+                    1
+                }
+                (quote, _) => {
+                    let mut end = 1;
+                    while bytes.get(end).is_some_and(|&byte| byte != quote) {
+                        end += if bytes[end] == b'\\' { 2 } else { 1 };
+                    }
+                    let end = (end + 1).min(rest.len());
+                    code.push_str(&rest[..end]);
+                    end
+                }
+            };
+            rest = &rest[end..];
+        }
+        code + rest
+    }
+
     /// A runtime suspend also forgets the heap zero, so each runtime resume would zero the
     /// whole client heap again (~95 GiB on GB202). That is free only while runtime PM never
     /// fires: the PCI core forbids it at enumeration and probe keeps the usage count
@@ -9085,16 +9116,103 @@ mod tests {
             "pm_runtime_mark_last_busy(",
             "pm_runtime_put_noidle(",
         ];
-        const ALLOWED: [(&str, &str, usize); 3] = [
+        // Verify opt-in RTD3 remains disabled by default so unopted GPUs (e.g. GB202)
+        // never re-zero the client heap on idle runtime suspend.
+        let pci_driver_src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../kernel-open/nvidia/pci_driver.c"),
+        )
+        .unwrap();
+        assert!(
+            pci_driver_src.contains("static bool rtd3_enable = false;"),
+            "rtd3_enable must remain opt-in (default false) while runtime suspend forgets heap zero"
+        );
+        // The guard needs the opt-in, and probe lets the GPU suspend only behind the guard.
+        let guard = c_code(glue_fn(
+            &pci_driver_src,
+            "static inline bool nv_rs_rtd3_active(",
+        ));
+        assert!(
+            guard.contains("return rtd3_enable && rtd3_delay_ms <= (unsigned int)INT_MAX;"),
+            "nv_rs_rtd3_active() must require rtd3_enable"
+        );
+        let probe = c_code(glue_fn(&pci_driver_src, "static int nv_rs_probe("));
+        let (before, rest) = probe
+            .split_once("\n    if (nv_rs_rtd3_active()) {\n")
+            .unwrap();
+        let (enabled, after) = rest.split_once("\n    }").unwrap();
+        for call in [
+            "pm_runtime_set_autosuspend_delay(",
+            "pm_runtime_use_autosuspend(",
+            "pm_runtime_allow(",
+            "pm_runtime_put_autosuspend(",
+            "nv_rs_rmapi_set_rtd3_enabled(",
+        ] {
+            assert!(
+                enabled.contains(call),
+                "probe does not call {call} with RTD3 on"
+            );
+            assert!(
+                !before.contains(call) && !after.contains(call),
+                "probe calls {call} with RTD3 off"
+            );
+        }
+        const ALLOWED: [(&str, &str, usize); 12] = [
+            (
+                // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver.
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_put_noidle(",
+                1,
+            ),
             (
                 "kernel-open/nvidia/pci_adapter.c",
                 "pm_runtime_put_noidle(",
                 2,
             ),
             (
+                // Opt-in RTD3 helper; probe only drops its initial usage ref when rtd3_enable=1.
+                "kernel-open/nvidia/pci_adapter.c",
+                "pm_runtime_mark_last_busy(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_adapter.c",
+                "pm_runtime_put_autosuspend(",
+                1,
+            ),
+            (
+                // Guarded by `nv_rs_rtd3_active()` (default false) in nv_rs_probe.
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_set_autosuspend_delay(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_use_autosuspend(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_mark_last_busy(",
+                1,
+            ),
+            ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow(", 1),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_put_autosuspend(",
+                1,
+            ),
+            (
                 "kernel-open/nvidia/platform_driver.c",
                 "pm_runtime_put_sync(",
                 2,
+            ),
+            (
+                // Child `"hdaudio"` codec devices of the function-1 HDA sibling,
+                // never the GPU PCI function, balancing pm_runtime_resume_and_get around ELD writes.
+                "kernel-open/nvidia/modeset_iface_exports.c",
+                "pm_runtime_put_autosuspend(",
+                1,
             ),
             (
                 // Function-1 sibling HDA audio controller (PCI_CLASS_MULTIMEDIA_HD_AUDIO),
