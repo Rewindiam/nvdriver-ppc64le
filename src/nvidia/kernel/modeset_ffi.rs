@@ -7,7 +7,7 @@
 //! colliding on Linux's global `EXPORT_SYMBOL(nvidia_get_rm_ops)` namespace.
 
 use crate::rmapi_node::RmapiNodeLockGuard;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::{ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::display::display_channels::{
@@ -40,25 +40,16 @@ struct Nvos61VblankCb {
     active: bool,
     h_client: u32,
     h_vblank: u32,
-    /// The callback object's ancestors below the client root (parent first, 0 past the last), recorded at allocation:
-    /// a free of one of them acknowledges this registration even after the tree is gone.
-    ancestors: [u32; VBLANK_CB_ANCESTORS],
     gpu_id: u32,
     head: u32,
-    /// The head's vblank edges this callback has been notified for (`ga10x_events::vblank_edges`): the count when
-    /// it was installed, then the count each notification of it read. It is notified only when the count has moved
-    /// past this, so an edge queued before it existed is never its own, and a later dispatch whose edges an earlier
-    /// notification already covered does not notify it again.
-    seen_edge: u64,
     p_proc: usize,
     p_parm1: usize,
     p_parm2: usize,
 }
 
-pub(crate) const MAX_NVOS61_VBLANK_CBS: usize = 16;
 /// Ancestors kept per callback: its parent is a device or a subdevice (`resource_list.h`), so at most subdevice and
 /// device lie between it and the client root.
-const VBLANK_CB_ANCESTORS: usize = 3;
+pub(crate) const MAX_NVOS61_VBLANK_CBS: usize = 16;
 
 /// Compact dispatch record for `NVOS61` vblank callbacks (24 bytes each, keeping
 /// `[VblankDispatchItem; MAX_NVOS61_VBLANK_CBS]` at 384 bytes on the kernel stack).
@@ -84,46 +75,12 @@ struct IrqDispatchItem {
 static IRQ_SLOT_INFLIGHT: [AtomicU32; MAX_DISP_IRQ_CALLBACKS] =
     [const { AtomicU32::new(0) }; MAX_DISP_IRQ_CALLBACKS];
 
-/// Per-slot in-flight state for `NVOS61_VBLANK_CBS`: the registration generation in the high 32 bits, the number of
-/// running invocations of that registration in the low 32 bits. The count is incremented under `nv_rs_rm_api_lock`
-/// when `nv_rs_modeset_dispatch_irq` collects an entry and decremented (`Release`) after its callback returns, so a
-/// free can release `nv_rs_rm_api_lock` and wait (`Acquire`) for that registration's invocations. A new registration
-/// takes a slot only at count 0 and bumps the generation (under `nv_rs_rm_api_lock`), so a waiter tells the retired
-/// registration's completion apart from a successor's work in the same slot.
-static NVOS61_VBLANK_INFLIGHT: [AtomicU64; MAX_NVOS61_VBLANK_CBS] =
-    [const { AtomicU64::new(0) }; MAX_NVOS61_VBLANK_CBS];
-
-/// Running invocations in an `NVOS61_VBLANK_INFLIGHT` value.
-#[inline(always)]
-fn vblank_inflight_count(v: u64) -> u32 {
-    v as u32
-}
-
-/// Registration generation in an `NVOS61_VBLANK_INFLIGHT` value.
-#[inline(always)]
-fn vblank_inflight_gen(v: u64) -> u32 {
-    (v >> 32) as u32
-}
-
-/// Retired registrations a free waits for: the slots in `mask`, each with the generation it had when retired.
-#[derive(Clone, Copy)]
-struct VblankDrain {
-    mask: u32,
-    gens: [u32; MAX_NVOS61_VBLANK_CBS],
-}
-/// `NV9010_VBLANK_CALLBACK` (`cl9010.h`).
-const NV9010_VBLANK_CALLBACK: u32 = 0x9010;
-/// VBLANK events dispatched to modeset (diagnostic for `vblank_trace`).
-static VBLANK_DISPATCHES: AtomicU32 = AtomicU32::new(0);
-
-/// Route trace (`gsp_route_trace=1`) for the VBLANK path; the EDU guest has no GSP route.
-#[inline(always)]
-fn vblank_trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
-    #[cfg(not(nv_rs_edu_guest))]
-    crate::gsp_route::trace(what, a, b, c, d);
-    #[cfg(nv_rs_edu_guest)]
-    let _ = (what, a, b, c, d);
-}
+/// Per-slot in-flight callback counters for `NVOS61_VBLANK_CBS`.
+/// Incremented under `nv_rs_rm_api_lock` when `nv_rs_modeset_dispatch_irq` collects an entry
+/// and decremented (`Release`) after its callback returns, so `NVOS61` removal can release
+/// `nv_rs_rm_api_lock` and wait (`Acquire`) before returning `NV_OK` or allowing slot reuse.
+static NVOS61_VBLANK_INFLIGHT: [AtomicU32; MAX_NVOS61_VBLANK_CBS] =
+    [const { AtomicU32::new(0) }; MAX_NVOS61_VBLANK_CBS];
 
 #[inline(always)]
 fn arch_family_from_boot0(boot0: u32) -> nv_rs_core::gpu::chip_arch::ArchFamily {
@@ -142,10 +99,8 @@ static mut NVOS61_VBLANK_CBS: [Nvos61VblankCb; MAX_NVOS61_VBLANK_CBS] = [Nvos61V
     active: false,
     h_client: 0,
     h_vblank: 0,
-    ancestors: [0; VBLANK_CB_ANCESTORS],
     gpu_id: 0,
     head: 0,
-    seen_edge: 0,
     p_proc: 0,
     p_parm1: 0,
     p_parm2: 0,
@@ -227,286 +182,13 @@ unsafe fn any_vblank_listener(gpu_id: u32, head: u32) -> bool {
     }
 }
 
-/// Allocates the `NV9010_VBLANK_CALLBACK` object `(h_client, h_handle)` under `h_parent` (a device or subdevice):
-/// `p_proc(p_parm1, p_parm2)` runs on each VBLANK of `head`. As stock, the resource server first allocates the handle
-/// (handle, duplicate, parent and owner checks), then the constructor registers the callback and turns on the head's
-/// VBLANK interrupt (615 `vblcbConstruct_IMPL`), and a refused constructor leaves no object. Here the handle is
-/// reserved in the RM namespace, so generic allocations, duplications and frees see it, and a free of the parent or
-/// the client removes it (`vblank_cb_reconcile`). Caller holds `nv_rs_rm_api_lock`, not `nv_rs_rmapi_lock`.
-#[inline(never)]
-unsafe fn vblank_cb_alloc(
-    h_client: u32,
-    h_parent: u32,
-    h_handle: u32,
-    head: u32,
-    p_proc: usize,
-    p_parm1: usize,
-    p_parm2: usize,
-) -> u32 {
-    unsafe {
-        let mut ancestors = [0u32; VBLANK_CB_ANCESTORS];
-        let reserved = {
-            let _node_guard = RmapiNodeLockGuard::acquire();
-            let r = crate::rmapi_node::reserve_modeset_object(h_client, h_parent, h_handle, NV9010_VBLANK_CALLBACK);
-            if r.is_ok() {
-                crate::rmapi_node::object_ancestors(h_client, h_handle, &mut ancestors);
-            }
-            r
-        };
-        let gpu_id = match reserved {
-            Ok(gpu_id) => gpu_id,
-            Err(st) => {
-                vblank_trace(b"vblank cb alloc refused by RM (client, parent, handle, status)\0", h_client, h_parent, h_handle, st);
-                return st;
-            }
-        };
-        let st = vblank_cb_add(h_client, h_handle, ancestors, gpu_id, head, p_proc, p_parm1, p_parm2);
-        if st != NV_OK {
-            // The reservation took the room its release needs, so this frees it; a failure is reported, not dropped.
-            let released = {
-                let _node_guard = RmapiNodeLockGuard::acquire();
-                crate::rmapi_node::release_modeset_object(h_client, h_handle)
-            };
-            if released != NV_OK {
-                vblank_trace(
-                    b"vblank cb alloc rollback: reservation not released (client, handle, add status, free status)\0",
-                    h_client,
-                    h_handle,
-                    st,
-                    released,
-                );
-            }
-        }
-        st
-    }
-}
-
-/// The constructor half of [`vblank_cb_alloc`]: registers the callback for `head` of `gpu_id` and turns on that head's
-/// VBLANK interrupt. Statuses as 615 `vblcbConstruct_IMPL`: no display on the GPU is `NV_ERR_NOT_SUPPORTED`, a head
-/// the display does not have is `NV_ERR_INVALID_ARGUMENT`, and a VBLANK setup that fails is reported and leaves no
-/// registration (`kdispSetupVBlank` status, then `kheadDeleteVblankCallback`). Here the display is the GA10x event
-/// path, the only one that dispatches VBLANK callbacks; a GPU without it (`ga10x_gsp=0`, other families) has none.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn vblank_cb_add(
-    h_client: u32,
-    h_handle: u32,
-    ancestors: [u32; VBLANK_CB_ANCESTORS],
-    gpu_id: u32,
-    head: u32,
-    p_proc: usize,
-    p_parm1: usize,
-    p_parm2: usize,
-) -> u32 {
-    unsafe {
-        #[cfg(nv_rs_edu_guest)]
-        {
-            let _ = (h_handle, ancestors, gpu_id, p_proc, p_parm1, p_parm2);
-            vblank_trace(b"vblank cb add refused: no VBLANK provider (client, head)\0", h_client, head, 0, 0);
-            nv_rs_core::rmapi::status::NOT_SUPPORTED.0
-        }
-        #[cfg(not(nv_rs_edu_guest))]
-        {
-            let _node_guard = RmapiNodeLockGuard::acquire();
-            let Some(g) = crate::ga10x::get(gpu_id) else {
-                vblank_trace(b"vblank cb add refused: no VBLANK provider (client, GPU, head)\0", h_client, gpu_id, head, 0);
-                return nv_rs_core::rmapi::status::NOT_SUPPORTED.0;
-            };
-            if p_proc == 0 || head >= crate::ga10x_events::MAX_DISP_HEADS {
-                vblank_trace(b"vblank cb add refused (client, head, proc set)\0", h_client, head, u32::from(p_proc != 0), 0);
-                return nv_rs_core::rmapi::status::INVALID_ARGUMENT.0;
-            }
-            // The GPU's vblank edge entry is claimed here and the head's count noted: without an entry the edges of
-            // the GPU are not counted, so the registration is refused rather than notified unfiltered.
-            let Some(seen_edge) = crate::ga10x_events::vblank_edges_arm(gpu_id, head) else {
-                vblank_trace(b"vblank cb add refused: no vblank edge entry (client, GPU, head)\0", h_client, gpu_id, head, 0);
-                return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
-            };
-            let cbs = vblank_cbs_mut();
-            let mut slot = None;
-            for (i, cb) in cbs.iter().enumerate() {
-                if !cb.active && vblank_inflight_count(NVOS61_VBLANK_INFLIGHT[i].load(Ordering::Acquire)) == 0 {
-                    slot = Some(i);
-                    break;
-                }
-            }
-            let Some(idx) = slot else {
-                crate::ga10x_events::vblank_edges_unhold(gpu_id);
-                vblank_trace(b"vblank cb add refused: no slot (client, head)\0", h_client, head, 0, 0);
-                return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
-            };
-            // A new registration: the count is 0 and only dispatch under the held `nv_rs_rm_api_lock` raises it.
-            let prev = NVOS61_VBLANK_INFLIGHT[idx].load(Ordering::Acquire);
-            NVOS61_VBLANK_INFLIGHT[idx]
-                .store(u64::from(vblank_inflight_gen(prev).wrapping_add(1)) << 32, Ordering::Release);
-            cbs[idx] = Nvos61VblankCb {
-                active: true,
-                h_client,
-                h_vblank: h_handle,
-                ancestors,
-                gpu_id,
-                head,
-                seen_edge,
-                p_proc,
-                p_parm1,
-                p_parm2,
-            };
-            let intr_on = crate::ga10x_events::set_vblank_intr(g, head, true);
-            if !intr_on || !crate::ga10x_events::arm(g) {
-                // No dispatch can have collected the slot: it runs under `nv_rs_rm_api_lock`, which is held.
-                cbs[idx].active = false;
-                cbs[idx].p_proc = 0;
-                if intr_on && !any_vblank_listener(gpu_id, head) {
-                    crate::ga10x_events::set_vblank_intr(g, head, false);
-                }
-                crate::ga10x_events::vblank_edges_unhold(gpu_id);
-                vblank_trace(
-                    b"vblank cb add refused: VBLANK setup failed (client, head, intr on, armed)\0",
-                    h_client,
-                    head,
-                    u32::from(intr_on),
-                    0,
-                );
-                return nv_rs_core::rmapi::status::NOT_SUPPORTED.0;
-            }
-            vblank_trace(b"vblank cb add (client, handle, head, slot)\0", h_client, h_handle, head, idx as u32);
-            NV_OK
-        }
-    }
-}
-
-/// Retires the callback in slot `idx`: dispatch no longer collects it, and its head's VBLANK interrupt goes off when no
-/// listener is left (615 `vblcbDestruct_IMPL`). A dispatch that already copied it may still be running; see
-/// [`vblank_cb_drain_mask`]. Caller holds `nv_rs_rm_api_lock`, not `nv_rs_rmapi_lock`.
-#[inline(never)]
-unsafe fn vblank_cb_retire(idx: usize) {
-    unsafe {
-        let cb = &mut vblank_cbs_mut()[idx];
-        if !cb.active {
-            return;
-        }
-        cb.active = false;
-        cb.p_proc = 0;
-        let (h_client, h_vblank, gpu_id, head) = (cb.h_client, cb.h_vblank, cb.gpu_id, cb.head);
-        vblank_trace(
-            b"vblank cb remove (client, handle, head, dispatches)\0",
-            h_client,
-            h_vblank,
-            head,
-            VBLANK_DISPATCHES.load(Ordering::Relaxed),
-        );
-        #[cfg(not(nv_rs_edu_guest))]
-        {
-            let _node_guard = RmapiNodeLockGuard::acquire();
-            if !any_vblank_listener(gpu_id, head)
-                && let Some(g) = crate::ga10x::get(gpu_id)
-            {
-                crate::ga10x_events::set_vblank_intr(g, head, false);
-            }
-            // the registration's hold on its GPU's vblank edge entry (`vblank_edges_arm` in `vblank_cb_add`)
-            crate::ga10x_events::vblank_edges_unhold(gpu_id);
-        }
-        #[cfg(nv_rs_edu_guest)]
-        let _ = (gpu_id, head);
-    }
-}
-
-/// The retired registrations a free of `(h_client, target)` acknowledges that still have a dispatch running their
-/// callback, each with its generation: those of the callback object `target`, and with `subtree` (a generic free) also
-/// those below `target` (by the ancestors recorded at allocation) or every one of the client when `target` is its
-/// root. A registration retired by an overlapping free of the same object or subtree is included; one retired for
-/// another object of the client is not, and handle 0 names none. Taken under `nv_rs_rm_api_lock`: dispatch only collects active slots under it, so after a slot is retired its
-/// registration's in-flight count only falls, and the slot is reused (new generation) only at count 0.
-unsafe fn vblank_cb_drain_mask(h_client: u32, target: u32, subtree: bool) -> VblankDrain {
-    unsafe {
-        let mut drain = VblankDrain {
-            mask: 0,
-            gens: [0; MAX_NVOS61_VBLANK_CBS],
-        };
-        for (i, cb) in vblank_cbs_mut().iter().enumerate() {
-            let v = NVOS61_VBLANK_INFLIGHT[i].load(Ordering::Acquire);
-            let acknowledged =
-                nv_rs_core::gpu::display::vblank_drain_selects(h_client, target, subtree, cb.h_vblank, &cb.ancestors);
-            if !cb.active && cb.h_client == h_client && acknowledged && vblank_inflight_count(v) != 0 {
-                drain.mask |= 1 << i;
-                drain.gens[i] = vblank_inflight_gen(v);
-            }
-        }
-        drain
-    }
-}
-
-/// Waits, without any RM lock, until the retired registrations in `drain` have no callback running. A slot whose
-/// generation moved on was reused, which needs the retired registration's count at 0, so a successor's invocations in
-/// that slot do not delay the wait. Stock frees a `VblankCallback` under the GPU lock its VBLANK handling holds, so a
-/// free that has returned has no callback of that object running and the caller may release the callback's arguments.
-fn vblank_cb_drain(drain: VblankDrain) {
-    for (i, inflight) in NVOS61_VBLANK_INFLIGHT.iter().enumerate() {
-        if drain.mask & (1 << i) != 0 {
-            loop {
-                let v = inflight.load(Ordering::Acquire);
-                if vblank_inflight_gen(v) != drain.gens[i] || vblank_inflight_count(v) == 0 {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
-        }
-    }
-}
-
-/// Free of a registered callback object (615 `vblcbDestruct_IMPL`, then the object is gone): retires the slot, removes
-/// the handle from the RM namespace, and returns only after the client's retired callbacks stopped running. Consumes
-/// `guard` to drain without `nv_rs_rm_api_lock`.
-#[inline(never)]
-unsafe fn vblank_cb_free(h_client: u32, h_handle: u32, guard: LockGuard) -> u32 {
-    unsafe {
-        if let Some(idx) =
-            vblank_cbs_mut().iter().position(|cb| cb.active && cb.h_client == h_client && cb.h_vblank == h_handle)
-        {
-            vblank_cb_retire(idx);
-        }
-        let st = {
-            let _node_guard = RmapiNodeLockGuard::acquire();
-            crate::rmapi_node::release_modeset_object(h_client, h_handle)
-        };
-        let mask = vblank_cb_drain_mask(h_client, h_handle, false);
-        drop(guard);
-        vblank_cb_drain(mask);
-        st
-    }
-}
-
-/// After a generic free by `h_client`: retires each callback of the client whose object the free removed from the RM
-/// namespace (its parent device or subdevice, or the client root), and keeps those it left (a refused free leaves the
-/// object and its callback). Caller holds `nv_rs_rm_api_lock`, not `nv_rs_rmapi_lock`.
-#[inline(never)]
-unsafe fn vblank_cb_reconcile(h_client: u32) {
-    unsafe {
-        let mut gone = 0u32;
-        {
-            let _node_guard = RmapiNodeLockGuard::acquire();
-            for (i, cb) in vblank_cbs_mut().iter().enumerate() {
-                if cb.active && cb.h_client == h_client && !crate::rmapi_node::object_exists(h_client, cb.h_vblank) {
-                    gone |= 1 << i;
-                }
-            }
-        }
-        for i in 0..MAX_NVOS61_VBLANK_CBS {
-            if gone & (1 << i) != 0 {
-                vblank_cb_retire(i);
-            }
-        }
-    }
-}
-
-/// Handles `NVOS61_PARAMETERS` (`op = 0x3d`, `Nv04AddVblankCallbackKernel`, verified at `0x134ee0`). Stock 615 turns it
-/// into an allocation of `NV9010_VBLANK_CALLBACK` under `hDevice` or a free of `hVblank`
-/// (`RmDeprecatedAddVblankCallback`, `rmapi_deprecated_misc.c`). The allocation is the same here; the free is limited
-/// to callback objects (see the remove branch).
+/// Handles `NVOS61_PARAMETERS` (`op = 0x3d`, `Nv04AddVblankCallbackKernel`, verified at `0x134ee0`).
 ///
 /// Layout at `nvos61` (`ops_cmd + 8`):
 /// `+0x00 hClient`, `+0x04 hDevice`, `+0x08 hVblank`, `+0x10 pProc`, `+0x18 LogicalHead`,
 /// `+0x20 pParm1`, `+0x28 pParm2`, `+0x30 bAdd`, `+0x34 status`.
+/// Takes ownership of `LockGuard` so the removal path can release `nv_rs_rm_api_lock` and wait
+/// for any in-flight vblank callback on the removed slot before returning `NV_OK`.
 #[inline(never)]
 unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
     unsafe {
@@ -519,59 +201,85 @@ unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
         let p_parm2 = ptr::read_unaligned(nvos61.add(0x28) as *const u64) as usize;
         let b_add = ptr::read_unaligned(nvos61.add(0x30) as *const u32);
         let status_ptr = nvos61.add(0x34) as *mut u32;
-        let status = if b_add != 0 {
-            let st = vblank_cb_alloc(h_client, h_device, h_vblank, head, p_proc, p_parm1, p_parm2);
-            drop(guard);
-            st
-        } else if vblank_cb_registered(h_client, h_vblank) {
-            vblank_cb_free(h_client, h_vblank, guard)
-        } else {
-            // Stock frees `hVblank` whatever its class. Here a remove frees only a callback object: a repeated remove
-            // of a handle the client has since reused for another object must not free that object and its subtree.
-            // It changes nothing, as before, and returns once no retired registration of `hVblank` (an overlapping
-            // remove of the same callback) still runs.
-            let mask = vblank_cb_drain_mask(h_client, h_vblank, false);
-            drop(guard);
-            vblank_cb_drain(mask);
-            NV_OK
+
+        let gpu_id_opt = {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::query_object_gpu_id(h_client, h_device)
         };
-        ptr::write_unaligned(status_ptr, status);
-    }
-}
 
-/// `NV9010_VBLANK_CALLBACK` (`cl9010.h`): stock CPU-RM constructs the object itself and calls `pProc` from its VBLANK
-/// handling (615 `vblank_callback.c`); GSP-RM never calls a kernel function pointer, so the allocation is handled
-/// here for both GSP-RM and non-GSP GPUs. Stock `nvidia-modeset.ko` registers every VBLANK callback this way
-/// (`nvRmAddVBlankCallback`, `nvkms-rm.c`). Params (32 bytes): `pProc` +0x00, `LogicalHead` +0x08, `pParm1` +0x10,
-/// `pParm2` +0x18. `nvos64` is `NVOS64_PARAMETERS`: `hRoot` +0x00, `hObjectParent` +0x04, `hObjectNew` +0x08,
-/// `pAllocParms` +0x10. Its `paramsSize` is not read: stock takes the size from the class (`rmapiParamsCopyInit`,
-/// 615 `alloc_free.c:138`), and `nvRmApiAlloc` leaves it 0 (`nvkms-rmapi-dgpu.c:37-45`).
-#[inline(never)]
-unsafe fn alloc_vblank_callback(nvos64: *const u8) -> u32 {
-    unsafe {
-        let h_client = ptr::read_unaligned(nvos64 as *const u32);
-        let h_parent = ptr::read_unaligned(nvos64.add(0x04) as *const u32);
-        let h_object = ptr::read_unaligned(nvos64.add(0x08) as *const u32);
-        let params = ptr::read_unaligned(nvos64.add(0x10) as *const u64) as *const u8;
-        if params.is_null() {
-            vblank_trace(b"vblank cb alloc refused: no params (client, handle)\0", h_client, h_object, 0, 0);
-            return nv_rs_core::rmapi::status::INVALID_ARGUMENT.0;
+        if b_add != 0 {
+            let Some(gpu_id) = gpu_id_opt else {
+                ptr::write_unaligned(
+                    status_ptr,
+                    nv_rs_core::rmapi::status::INVALID_OBJECT_PARENT.0,
+                );
+                return;
+            };
+            if p_proc == 0 || head >= 8 {
+                ptr::write_unaligned(status_ptr, 0x1f); // NV_ERR_INVALID_ARGUMENT
+                return;
+            }
+            let cbs = vblank_cbs_mut();
+            let mut slot = None;
+            for (i, cb) in cbs.iter().enumerate() {
+                if !cb.active && NVOS61_VBLANK_INFLIGHT[i].load(Ordering::Acquire) == 0 {
+                    slot = Some(i);
+                    break;
+                }
+            }
+            let Some(idx) = slot else {
+                ptr::write_unaligned(status_ptr, 0x26); // NV_ERR_INSUFFICIENT_RESOURCES
+                return;
+            };
+            cbs[idx] = Nvos61VblankCb {
+                active: true,
+                h_client,
+                h_vblank,
+                gpu_id,
+                head,
+                p_proc,
+                p_parm1,
+                p_parm2,
+            };
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                if let Some(g) = crate::ga10x::get(gpu_id) {
+                    crate::ga10x_events::set_vblank_intr(g, head, true);
+                    crate::ga10x_events::arm(g);
+                }
+            }
+            ptr::write_unaligned(status_ptr, NV_OK);
+        } else {
+            let cbs = vblank_cbs_mut();
+            let mut removed: Option<(usize, u32, u32)> = None;
+            for (i, cb) in cbs.iter_mut().enumerate() {
+                if cb.active && cb.h_client == h_client && cb.h_vblank == h_vblank {
+                    removed = Some((i, cb.gpu_id, cb.head));
+                    cb.active = false;
+                    cb.p_proc = 0;
+                    break;
+                }
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Some((_, rem_gpu, rem_head)) = removed {
+                if !any_vblank_listener(rem_gpu, rem_head) {
+                    let _node_guard = RmapiNodeLockGuard::acquire();
+                    if let Some(g) = crate::ga10x::get(rem_gpu) {
+                        crate::ga10x_events::set_vblank_intr(g, rem_head, false);
+                    }
+                }
+            }
+            drop(guard);
+            if let Some((idx, _, _)) = removed {
+                let inflight = &NVOS61_VBLANK_INFLIGHT[idx];
+                while inflight.load(Ordering::Acquire) != 0 {
+                    core::hint::spin_loop();
+                }
+            }
+            ptr::write_unaligned(status_ptr, NV_OK);
         }
-        vblank_cb_alloc(
-            h_client,
-            h_parent,
-            h_object,
-            ptr::read_unaligned(params.add(0x08) as *const u32),
-            ptr::read_unaligned(params as *const u64) as usize,
-            ptr::read_unaligned(params.add(0x10) as *const u64) as usize,
-            ptr::read_unaligned(params.add(0x18) as *const u64) as usize,
-        )
     }
-}
-
-/// Whether `(h_client, h_handle)` names a registered VBLANK callback.
-unsafe fn vblank_cb_registered(h_client: u32, h_handle: u32) -> bool {
-    unsafe { vblank_cbs_mut().iter().any(|cb| cb.active && cb.h_client == h_client && cb.h_vblank == h_handle) }
 }
 
 #[inline(always)]
@@ -744,6 +452,9 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     callback_fn: usize,
     user_data: usize,
 ) -> i32 {
+    // SAFETY: the C callers (`nvidia_rs_modeset.c`, `modeset_iface_exports.c`) pass a callback pointer and user data
+    // that outlive the registration; the registries are reached under `nv_rs_rm_api_lock` and the GPU context also
+    // under `nv_rs_rmapi_lock`.
     unsafe {
         let Some(ev) = DispIrqEventKind::from_u32(kind) else {
             return -22;
@@ -830,6 +541,10 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
 
 /// [`nv_rs_modeset_dispatch_irq`] for a taken batch: `vblank_edges` is the head's edge count the batch carries
 /// (`ga10x_events::PendingModeset::vblank_edges`, 0: none counted); `None` reads the head's current count.
+///
+/// The count is not consulted on the VBLANK path: the `NVOS61` registrations this file keeps are plain callback
+/// slots (no per-registration edge bookkeeping, no `ga10x_events::vblank_edges_arm` hold), so every dispatch
+/// notifies each active registration of the head. The parameter stays because the batch carrier passes it.
 pub(crate) fn dispatch_irq(
     ev: DispIrqEventKind,
     gpu_id: u32,
@@ -837,6 +552,7 @@ pub(crate) fn dispatch_irq(
     extra_unplug_mask: u32,
     vblank_edges: Option<u64>,
 ) -> u32 {
+    let _ = vblank_edges;
     unsafe {
         dispatch_irq_locked(
             LockGuard::acquire(),
@@ -844,7 +560,6 @@ pub(crate) fn dispatch_irq(
             gpu_id,
             head_or_dpy,
             extra_unplug_mask,
-            vblank_edges,
         )
     }
 }
@@ -857,11 +572,12 @@ pub(crate) fn try_dispatch_irq(
     extra_unplug_mask: u32,
     vblank_edges: Option<u64>,
 ) -> bool {
+    let _ = vblank_edges;
     unsafe {
         let Some(guard) = LockGuard::try_acquire() else {
             return false;
         };
-        dispatch_irq_locked(guard, ev, gpu_id, head_or_dpy, extra_unplug_mask, vblank_edges);
+        dispatch_irq_locked(guard, ev, gpu_id, head_or_dpy, extra_unplug_mask);
         true
     }
 }
@@ -873,7 +589,6 @@ unsafe fn dispatch_irq_locked(
     gpu_id: u32,
     head_or_dpy: u32,
     extra_unplug_mask: u32,
-    vblank_edges: Option<u64>,
 ) -> u32 {
     unsafe {
         let mut batch = [IrqDispatchItem::default(); 4];
@@ -889,39 +604,12 @@ unsafe fn dispatch_irq_locked(
                 }
                 DispIrqEventKind::Vblank => {
                     let _ = irqs_mut().increment_vblank(head_or_dpy);
-                    // Only the registrations with an edge of the head counted after the last one they were notified
-                    // for (or installed at): an edge counted before a registration existed is not delivered to it,
-                    // and each notification consumes the edges counted up to the count used here: the one the taken
-                    // batch carries (a later edge is its own batch's), or the current one without a batch. A GPU
-                    // without an edge entry has no registration (`vblank_edges_arm` refuses one), so nobody is
-                    // notified. One callback can stand for several edges (`vblank_edge_reaches`): the head's pending
-                    // bit coalesces them, and an older batch that a newer one overtook (the worker held it while the
-                    // IRQ thread dispatched the newer) notifies nobody, since the newer count already covered it.
-                    #[cfg(not(nv_rs_edu_guest))]
-                    let edges = match vblank_edges {
-                        Some(0) => None,
-                        Some(edges) => Some(edges),
-                        None => crate::ga10x_events::vblank_edges(gpu_id, head_or_dpy),
-                    };
-                    #[cfg(nv_rs_edu_guest)]
-                    let edges: Option<u64> = {
-                        let _ = vblank_edges;
-                        None
-                    };
-                    let mut listeners = 0u32;
-                    for (slot, cb) in vblank_cbs_mut().iter_mut().enumerate() {
-                        if cb.active {
-                            listeners += 1;
-                        }
+                    for (slot, cb) in vblank_cbs_mut().iter().enumerate() {
                         if cb.active
                             && cb.gpu_id == gpu_id
                             && cb.head == head_or_dpy
-                            && nv_rs_core::gpu::display::vblank_dispatch_reaches(edges, cb.seen_edge)
                             && vb_count < vb_batch.len()
                         {
-                            if let Some(edges) = edges {
-                                cb.seen_edge = edges;
-                            }
                             NVOS61_VBLANK_INFLIGHT[slot].fetch_add(1, Ordering::AcqRel);
                             vb_slots[vb_count] = slot as u8;
                             vb_batch[vb_count].write(VblankDispatchItem {
@@ -931,16 +619,6 @@ unsafe fn dispatch_irq_locked(
                             });
                             vb_count += 1;
                         }
-                    }
-                    let n = VBLANK_DISPATCHES.fetch_add(1, Ordering::Relaxed);
-                    if n < 8 || n % 1024 == 0 {
-                        vblank_trace(
-                            b"vblank dispatch (head, count, matched cbs, active cbs)\0",
-                            head_or_dpy,
-                            n,
-                            vb_count as u32,
-                            listeners,
-                        );
                     }
                 }
                 DispIrqEventKind::RgLine => {}
@@ -1438,20 +1116,23 @@ fn has_live_gsp_display() -> bool {
     }
 }
 
-/// Queries live display, class, BAR, and tiling capabilities for `gpu_id`.
-/// Returns `0` on success, `-19` (`-ENODEV`) if `gpu_id` is unknown, or `-22` (`-EINVAL`).
-#[unsafe(no_mangle)]
+/// Fills `*out` from the live hardware facts of `gpu_id`. Caller holds `nv_rs_rm_api_lock`, so the registration
+/// lookup and the caps lookup are one step.
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock`; `out` is null or a valid writable `NvRsKmsGpuCaps`.
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
+unsafe fn query_gpu_caps_locked(
     gpu_id: u32,
     out: *mut NvRsKmsGpuCaps,
 ) -> i32 {
+    // SAFETY: the caller holds `nv_rs_rm_api_lock`, and `out` is checked non-null before it is written.
     unsafe {
         if out.is_null() {
             return -22;
         }
-        let _guard = LockGuard::acquire();
-        let Some(info) = reg_mut().gpu_info(gpu_id) else {
+        let info = reg_mut().gpu_info(gpu_id);
+        let Some(info) = info else {
             return -19;
         };
         let hw_facts = {
@@ -1518,15 +1199,37 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
     }
 }
 
+/// Queries live display, class, BAR, and tiling capabilities for `gpu_id`.
+/// Returns `0` on success, `-19` (`-ENODEV`) if `gpu_id` is unknown, or `-22` (`-EINVAL`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
+    gpu_id: u32,
+    out: *mut NvRsKmsGpuCaps,
+) -> i32 {
+    // SAFETY: the C caller passes null or a pointer to a writable `NvRsKmsGpuCaps`, and this takes the core lock
+    // before reading the registry and hardware facts.
+    unsafe {
+        let _guard = LockGuard::acquire();
+        query_gpu_caps_locked(gpu_id, out)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_op(
     sp: *mut core::ffi::c_void,
     ops_cmd: *mut core::ffi::c_void,
 ) {
+    if ops_cmd.is_null() {
+        return;
+    }
     unsafe {
-        if ops_cmd.is_null() {
-            return;
-        }
+        modeset_op(sp, ops_cmd);
+    }
+}
+
+unsafe fn modeset_op(sp: *mut core::ffi::c_void, ops_cmd: *mut core::ffi::c_void) {
+    unsafe {
         // Lock-decoupled `0x00da` SemaphoreSurface fast path (stock OGKM 620.73.04
         // `RMCTRL_FLAGS_NO_API_LOCK | RMCTRL_FLAGS_NO_GPUS_LOCK`): handle
         // `REGISTER_WAITER` (`0x00da0003`), `SET_VALUE` (`0x00da0004`), and
@@ -1574,39 +1277,6 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         if op_raw == RmKernelOp::Nvos61 as u32 {
             handle_nvos61_vblank_cb((ops_cmd as *mut u8).add(8), guard);
             return;
-        }
-        modeset_op_locked(ops_cmd, op_raw, guard);
-    }
-}
-
-/// [`nv_rs_modeset_op`] once `nv_rs_rm_api_lock` is held (`guard`), for every op but `NVOS61`.
-#[inline(never)]
-unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard: LockGuard) {
-    unsafe {
-        // The client and object of a generic free, to reconcile with its callbacks (`vblank_cb_reconcile`).
-        let mut free_client = None;
-        // `NV9010_VBLANK_CALLBACK` objects are implemented here, with their handle reserved in RM
-        // (`vblank_cb_alloc`); GSP-RM never sees them.
-        match RmKernelOp::from_u32(op_raw) {
-            Some(RmKernelOp::Alloc) => {
-                let nvos64 = (ops_cmd as *mut u8).add(8);
-                if ptr::read_unaligned(nvos64.add(0x0c) as *const u32) == NV9010_VBLANK_CALLBACK {
-                    ptr::write_unaligned(nvos64.add(0x28) as *mut u32, alloc_vblank_callback(nvos64));
-                    return;
-                }
-            }
-            Some(RmKernelOp::Free) => {
-                let nvos00 = (ops_cmd as *mut u8).add(8);
-                let h_client = ptr::read_unaligned(nvos00 as *const u32);
-                let h_object_old = ptr::read_unaligned(nvos00.add(0x08) as *const u32);
-                if h_object_old != h_client && vblank_cb_registered(h_client, h_object_old) {
-                    let st = vblank_cb_free(h_client, h_object_old, guard);
-                    ptr::write_unaligned(nvos00.add(0x0c) as *mut u32, st);
-                    return;
-                }
-                free_client = Some((h_client, h_object_old));
-            }
-            _ => {}
         }
         let _guard = guard;
         // Set when this op frees the RM client root; the client's local display
@@ -1716,11 +1386,6 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
         }
         crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
         drop(_node_guard);
-        if let Some((h_client, _)) = free_client {
-            // As stock, a free that removed a callback's object (its parent, or the client) destroyed the
-            // callback with it, and one that was refused left both.
-            vblank_cb_reconcile(h_client);
-        }
         if retire_client != 0
             && ptr::read_unaligned((ops_cmd as *const u8).add(0x14) as *const u32) == NV_OK
         {
@@ -1741,13 +1406,6 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
                     i += 1;
                 }
             }
-        }
-        if let Some((h_client, h_object)) = free_client {
-            // Whatever the status, return only once no retired callback of the freed object or subtree still runs:
-            // this free's and those of an overlapping free of the same object or subtree that is still draining.
-            let mask = vblank_cb_drain_mask(h_client, h_object, true);
-            drop(_guard);
-            vblank_cb_drain(mask);
         }
     }
 }
@@ -1962,6 +1620,8 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
     out_size: *mut u64,
     out_pin_token: *mut u64,
 ) -> i32 {
+    // SAFETY: C callers pass writable out pointers or we return -EINVAL; the RM API
+    // and node locks serialize the acquire for the duration of this call.
     unsafe {
         if out_pages.is_null()
             || out_page_count.is_null()
@@ -2007,6 +1667,8 @@ pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
     index: u64,
     out_value: *mut u64,
 ) -> i32 {
+    // SAFETY: the C caller passes a writable `out_value` or we return -EINVAL; the RM API and node locks
+    // serialize the read for its duration.
     unsafe {
         if out_value.is_null() {
             return -22;
