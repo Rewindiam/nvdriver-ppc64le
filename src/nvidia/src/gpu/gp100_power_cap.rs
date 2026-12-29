@@ -3,8 +3,9 @@
 //!
 //! NVIDIA's own power policies (PMGR class 0x29) halt the PMU firmware under our plan (report 37
 //! addendum B), so the cap is kept by the host: from the board power NVIDIA's firmware measures
-//! (the 1 s PMGR status reading, `gp100_pmgr`), the governor lowers a ceiling over the plan's
-//! rungs one rung at a time, and the application clock limit's own checked moves
+//! (the 1 s PMGR status reading, `gp100_pmgr`, or the INA3221 readings over `gp100_pmu_i2c`),
+//! the governor lowers a ceiling over the plan's rungs one rung at a time, and the application
+//! clock limit's own checked moves
 //! (`gp100_app_clock::target_rung`, `Rtos::follow_limit`) take the card there. Nothing here
 //! writes a register or asks for a voltage: the governor only ever lowers the rung the limit
 //! moves aim at, never below the floor rung (`gp100_app_clock::floor_rung`, 797 MHz) and never

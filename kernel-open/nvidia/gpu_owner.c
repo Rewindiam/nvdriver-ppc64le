@@ -325,7 +325,7 @@ unsigned int nv_rs_gp100_pmu_i2c(void) { return gp100_pmu_i2c; }
 
 static unsigned int gp100_pwr_cap;
 module_param(gp100_pwr_cap, uint, 0400);
-MODULE_PARM_DESC(gp100_pwr_cap, "Tesla P100 with the card's built-in clock plan and gp100_pmgr's power reading only: 1 = keep the power limit nvidia-smi -pl sets (when below the 250 W default) on the host, through the application clock limit's own checked moves: the mean of the last 5 one-second readings above the limit lowers the highest clock point one point at a time (at most once per 5 s after the card arrived), never below 797 MHz (held there with one warning if the limit cannot be met) and never above the point -ac or the plan allows; 10 W below the limit for 20 s (120 s back into the point last left for being over) raises it one point; no reading for 3 s holds the point (never raised, one warning); -pl back to 250 W releases it. No register, voltage or power limit is written for it. 0 = the limit is stored and reported only (default: 0)");
+MODULE_PARM_DESC(gp100_pwr_cap, "Tesla P100 with the card's built-in clock plan and a board power reading only (NVIDIA's PMGR status with gp100_pmgr, or the two INA3221 monitors with gp100_pmu_i2c): 1 = keep the power limit nvidia-smi -pl sets (when below the 250 W default) on the host, through the application clock limit's own checked moves: the mean of the last 5 one-second readings above the limit lowers the highest clock point one point at a time (at most once per 5 s after the card arrived), never below 797 MHz (held there with one warning if the limit cannot be met) and never above the point -ac or the plan allows; 10 W below the limit for 20 s (120 s back into the point last left for being over) raises it one point; no reading for 3 s holds the point (never raised, one warning); -pl back to 250 W releases it. No register, voltage or power limit is written for it. 0 = the limit is stored and reported only (default: 0)");
 unsigned int nv_rs_gp100_pwr_cap(void) { return gp100_pwr_cap; }
 
 static unsigned int gp100_util;
@@ -3043,10 +3043,10 @@ void nv_rs_gp100_cap_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
         break;
     case 5:
         if (c)
-            dev_warn(device, "GP100 power cap: no board power reading for 3 s (gp100_pmgr stopped or not answering); the %u W limit is not kept, the highest point stays at %u MHz and is not raised\n",
+            dev_warn(device, "GP100 power cap: no board power reading for 3 s (gp100_pmgr or gp100_pmu_i2c stopped or not answering); the %u W limit is not kept, the highest point stays at %u MHz and is not raised\n",
                      a / 1000, c);
         else
-            dev_warn(device, "GP100 power cap: no board power reading for 3 s (gp100_pmgr off, stopped or not answering); the %u W limit is not kept\n",
+            dev_warn(device, "GP100 power cap: no board power reading for 3 s (gp100_pmgr and gp100_pmu_i2c off, stopped or not answering); the %u W limit is not kept\n",
                      a / 1000);
         break;
     default:

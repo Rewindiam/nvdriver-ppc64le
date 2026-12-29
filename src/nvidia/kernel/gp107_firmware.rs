@@ -2329,9 +2329,10 @@ impl Gp100Hold<'_, '_> {
 }
 
 impl Gp100Hold<'_, '_> {
-    /// Board power (mW) from NVIDIA's firmware (`gp100_pmgr`: one status GET under the register
-    /// lock and the PRAMIN window, `Rtos::pmgr_power`); None when not holding, PMGR is not
-    /// loaded, or the reading is outside 0..=300 W.
+    /// Board power (mW) from NVIDIA's firmware: the PMGR status reading when `gp100_pmgr` is on
+    /// (one status GET under the register lock and the PRAMIN window, `Rtos::pmgr_power`),
+    /// otherwise the two INA3221 monitors over `gp100_pmu_i2c` (`Rtos::i2c_power`). None when
+    /// not holding or neither source is loaded (a PMGR reading outside 0..=300 W is refused).
     /// With `gp100_pwr_cap`, the reading then goes to the power cap governor with `cap_mw`
     /// (`Rtos::cap_tick`; the limit `nvidia-smi -pl` set, None at the default).
     pub(crate) fn power(&mut self, cap_mw: Option<u32>) -> Option<u32> {
