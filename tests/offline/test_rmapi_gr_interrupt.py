@@ -35,6 +35,20 @@ struct Pci {
     accesses: Vec<(char, u64, u32)>,
 }
 
+// The engine's arch mode, as the production enum declares it; the fixture only
+// ever runs the GP100 branch of the service loop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChipId {
+    Gp100,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EngineArchMode {
+    Maxwell(ChipId),
+    Pascal(ChipId),
+    VoltaGv100,
+}
+
 unsafe fn nv_rs_pci_read32(pci: *mut Pci, reg: u64, out: *mut u32) -> i32 {
     let pci = unsafe { &mut *pci };
     let value = match reg {
@@ -60,6 +74,7 @@ struct LiveEngine {
     pci: *mut Pci,
     gpu_id: u32,
     runtime_gen: u64,
+    arch_mode: EngineArchMode,
 }
 
 #[derive(Default)]
@@ -101,12 +116,30 @@ impl LiveEngine {
         panic!("fixture has no PFIFO interrupt");
     }
 
+    // The GP100 polled-fault helpers log Xid-like lines through the bring-up note
+    // sink; the fixture records the MMIO accesses only, so they stay no-ops and
+    // the CILP clear keeps its early-return answer.
+    fn log_gp100_fifo_faults(&self, _fifo: u32) {}
+
+    fn clear_gp100_cilp_intr1(&mut self, gr_intr: u32) -> u32 {
+        gr_intr
+    }
+
+    fn log_gp100_gr_fault(&self, _gr_intr: u32) {}
+
     /* ENGINE_METHODS */
 }
 
 fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
     let mut pci = Pci { status: [status, Some(0)].into(), accesses: Vec::new() };
-    LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }.service_interrupts();
+    LiveEngine {
+        active: true,
+        pci: &mut pci,
+        gpu_id: 0,
+        runtime_gen: 1,
+        arch_mode: EngineArchMode::Pascal(ChipId::Gp100),
+    }
+    .service_interrupts();
     pci.accesses
 }
 
