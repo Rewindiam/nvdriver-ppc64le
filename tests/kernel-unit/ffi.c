@@ -708,3 +708,20 @@ bool nv_rs_pci_relaxed_ordering_active(void *pci)
     (void)pci;
     return false;
 }
+
+/* The optional-file request has the same loader answer as the plain one here. */
+int nv_rs_firmware_request_nowarn(void *pci, const uint8_t *name, const uint8_t **data, size_t *size, void **handle)
+{
+    return nv_rs_firmware_request(pci, name, data, size, handle);
+}
+/* Diagnostic notes only; no device and no log sink in the host harness. */
+void nv_rs_rmapi_close_note(u32 code, u32 value)
+{
+    (void)code;
+    (void)value;
+}
+/* Leaking backing pages on failed L2 eviction has no meaning for host page tokens. */
+void nv_rs_rmapi_os_retain_unevicted_pages(u64 token)
+{
+    (void)token;
+}
