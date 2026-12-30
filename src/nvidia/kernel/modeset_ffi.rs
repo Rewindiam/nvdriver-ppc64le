@@ -422,7 +422,9 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
     }
 }
 
-/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback.
+/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback. A vblank registration succeeds
+/// also on a GPU that cannot raise the interrupt, so that a device open does not depend on it; `out_armed` (may be
+/// null) tells the caller whether the GPU raises it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     kind: u32,
@@ -431,10 +433,10 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     rg_line_num: u32,
     callback_fn: usize,
     user_data: usize,
+    out_armed: *mut bool,
 ) -> i32 {
-    // SAFETY: the C callers (`nvidia_rs_modeset.c`, `modeset_iface_exports.c`) pass a callback pointer and user data
-    // that outlive the registration; the registries are reached under `nv_rs_rm_api_lock` and the GPU context also
-    // under `nv_rs_rmapi_lock`.
+    // SAFETY: the C callers pass null or a pointer to a `bool` that outlives the call; the registries are reached
+    // under `nv_rs_rm_api_lock` and the GPU context also under `nv_rs_rmapi_lock`.
     unsafe {
         let Some(ev) = DispIrqEventKind::from_u32(kind) else {
             return -22;
@@ -451,16 +453,20 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             Ok(slot) => slot as i32,
             Err(_) => return -22,
         };
+        #[cfg(nv_rs_edu_guest)]
+        let armed = false;
         #[cfg(not(nv_rs_edu_guest))]
-        if matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) {
+        let armed = matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) && {
             // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
             let _node_guard = RmapiNodeLockGuard::acquire();
-            if let Some(g) = crate::ga10x::get(gpu_id) {
-                if ev == DispIrqEventKind::Vblank {
-                    crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
-                }
-                crate::ga10x_events::arm(g);
-            }
+            crate::ga10x::get(gpu_id).is_some_and(|g| {
+                let intr_on = ev != DispIrqEventKind::Vblank
+                    || crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
+                crate::ga10x_events::arm(g) && intr_on
+            })
+        };
+        if !out_armed.is_null() {
+            out_armed.write(armed);
         }
         slot
     }
@@ -499,6 +505,22 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> boo
             }
         }
         removed
+    }
+}
+
+/// Strictly spinlock/IRQ-safe per-head VBLANK interrupt verification and re-arm:
+/// acquires NO sleeping mutexes (`nv_rs_rm_api_lock`, `nv_rs_rmapi_lock`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_modeset_rearm_vblank_intr(gpu_id: u32, head: u32) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::ga10x::rearm_vblank_intr_irqsafe(gpu_id, head)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, head);
+        -95 // -EOPNOTSUPP in EDU guest
     }
 }
 
@@ -855,8 +877,9 @@ fn has_live_gsp_display() -> bool {
     }
 }
 
-/// Fills `*out` from the live hardware facts of `gpu_id`. Caller holds `nv_rs_rm_api_lock`, so the registration
-/// lookup and the caps lookup are one step.
+/// Fills `*out` from the live hardware facts of `gpu_id`. With `bound_only`, the registration must also be bound:
+/// neither unknown nor being removed. Caller holds `nv_rs_rm_api_lock`, so the removal check and the caps lookup are
+/// one step.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rm_api_lock`; `out` is null or a valid writable `NvRsKmsGpuCaps`.
@@ -864,13 +887,18 @@ fn has_live_gsp_display() -> bool {
 unsafe fn query_gpu_caps_locked(
     gpu_id: u32,
     out: *mut NvRsKmsGpuCaps,
+    bound_only: bool,
 ) -> i32 {
     // SAFETY: the caller holds `nv_rs_rm_api_lock`, and `out` is checked non-null before it is written.
     unsafe {
         if out.is_null() {
             return -22;
         }
-        let info = reg_mut().gpu_info(gpu_id);
+        let info = if bound_only {
+            reg_mut().bound_gpu_info(gpu_id)
+        } else {
+            reg_mut().gpu_info(gpu_id)
+        };
         let Some(info) = info else {
             return -19;
         };
@@ -950,7 +978,24 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
     // before reading the registry and hardware facts.
     unsafe {
         let _guard = LockGuard::acquire();
-        query_gpu_caps_locked(gpu_id, out)
+        query_gpu_caps_locked(gpu_id, out, false)
+    }
+}
+
+/// Queries the capabilities of `gpu_id` only if `nvidia_rs` has bound it and its removal has not begun, checking both
+/// under `nv_rs_rm_api_lock` with the caps lookup. Returns `0` on success, or `-19` (`-ENODEV`) when it is not bound
+/// or `-22` (`-EINVAL`) on a null output.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_query_bound_gpu_caps(
+    gpu_id: u32,
+    out: *mut NvRsKmsGpuCaps,
+) -> i32 {
+    // SAFETY: the C caller passes null or a pointer to a writable `NvRsKmsGpuCaps`, and this takes the core lock
+    // before checking the removal flag and reading the hardware facts.
+    unsafe {
+        let _guard = LockGuard::acquire();
+        query_gpu_caps_locked(gpu_id, out, true)
     }
 }
 
@@ -964,6 +1009,8 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
     }
     unsafe {
         modeset_op(sp, ops_cmd);
+        // After the locks: every path, including the display ops answered here, has its status.
+        crate::rmapi_node::note_kernel_op_status(ops_cmd);
     }
 }
 
@@ -1314,6 +1361,39 @@ pub unsafe extern "C" fn nv_rs_modeset_bar1_unmap(gpu_id: u32, cookie: u64) {
     let _ = (gpu_id, cookie);
 }
 
+/// Imports a retained RM export `struct file *` into modeset client `h_client` without
+/// installing a temporary userspace descriptor. `h_object` is updated on success.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_import_rm_file(
+    h_client: u32,
+    filp: *mut core::ffi::c_void,
+    h_parent: u32,
+    h_object: *mut u32,
+) -> i32 {
+    // SAFETY: C callers pass a live retained `struct file *` and a writable `h_object`,
+    // or we return -EINVAL; the RM API and node locks serialize the import.
+    unsafe {
+        if h_object.is_null() {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::import_modeset_rm_file(h_client, filp, h_parent, &mut *h_object)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (h_client, filp, h_parent);
+            *h_object = 0;
+            -19
+        }
+    }
+}
+
 /// Queries backing VRAM/BAR1/pte_kind metadata for an RM memory handle owned by `h_client`
 /// (e.g. imported via `0x00003d06` or allocated via `0x0040`) so `nvidia_rs_modeset.ko` can
 /// bind host-side `NV01_CONTEXT_DMA` descriptors on Ada/Ampere display channels.
@@ -1351,12 +1431,13 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` -> `nv_rs_rmapi_alloc_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
+pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages_v2(
     h_client: u32,
     h_memory: u32,
     out_pages: *mut *mut core::ffi::c_void,
     out_page_count: *mut u32,
     out_size: *mut u64,
+    out_cache: *mut u32,
     out_pin_token: *mut u64,
 ) -> i32 {
     // SAFETY: C callers pass writable out pointers or we return -EINVAL; the RM API
@@ -1365,6 +1446,7 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
         if out_pages.is_null()
             || out_page_count.is_null()
             || out_size.is_null()
+            || out_cache.is_null()
             || out_pin_token.is_null()
         {
             return -22;
@@ -1379,6 +1461,7 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
                 out_pages,
                 out_page_count,
                 out_size,
+                out_cache,
                 out_pin_token,
             )
         }
@@ -1388,6 +1471,7 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
             *out_pages = ptr::null_mut();
             *out_page_count = 0;
             *out_size = 0;
+            *out_cache = 0;
             *out_pin_token = 0;
             -19
         }
@@ -1396,6 +1480,9 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
 
 /// Reads slot `index` of a `0x00da` `NV_SEMAPHORE_SURFACE` handle owned by modeset client
 /// `h_client` directly from its retained RM backing.
+///
+/// Best-effort: both RM locks are taken with trylock. Returns `-EBUSY` (`-16`) when
+/// either lock is held, so a timeout worker never waits on RM progress.
 ///
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
@@ -1406,16 +1493,20 @@ pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
     index: u64,
     out_value: *mut u64,
 ) -> i32 {
-    // SAFETY: the C caller passes a writable `out_value` or we return -EINVAL; the RM API and node locks
-    // serialize the read for its duration.
     unsafe {
         if out_value.is_null() {
             return -22;
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            let _guard = LockGuard::acquire();
-            let _node_guard = RmapiNodeLockGuard::acquire();
+            // SAFETY: trylock of `nv_rs_rm_api_lock`; None means another holder has it.
+            let Some(_guard) = LockGuard::try_acquire() else {
+                return -16;
+            };
+            // SAFETY: trylock of the node mutex after rm_api, matching the blocking order.
+            let Some(_node_guard) = RmapiNodeLockGuard::try_acquire() else {
+                return -16;
+            };
             crate::rmapi_node::read_modeset_semsurf_value(h_client, h_semsurf, index, &mut *out_value)
         }
         #[cfg(nv_rs_edu_guest)]
@@ -1705,6 +1796,32 @@ pub extern "C" fn nv_rs_nvkms_param_size_580(cmd: u32) -> u32 {
     nv_rs_core::nvkms::param_size_580(cmd)
 }
 
+/// FFI entry point for `nvidia_rs_modeset.ko`: the `paramsSize` of SET_MODE or FLIP (580's `cmd`) for a client of the
+/// release `abi` (`NV_RS_KMS_CLIENT_*`), 0 for another command ([`nv_rs_core::nvkms::ClientRelease::param_size`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_param_size(cmd: u32, abi: u32) -> u32 {
+    nv_rs_core::nvkms::ClientRelease::from_abi(abi).param_size(cmd)
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: the 580 command serving a 615, 620 or 621 command, or `-EINVAL`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_cmd_from_615(cmd: u32) -> i32 {
+    nv_rs_core::nvkms::cmd_from_615(cmd).map_or_else(|e| e, |c| c as i32)
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: whether a command of a client whose release is not known yet is one of
+/// 615 or later ([`nv_rs_core::nvkms::cmd_size_since_615`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_cmd_size_since_615(cmd: u32, size: u32) -> bool {
+    nv_rs_core::nvkms::cmd_size_since_615(cmd, size)
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: the 580 number of a dpy attribute of a 615, 620 or 621 client.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_dpy_attr_from_615(attr: u32) -> u32 {
+    nv_rs_core::nvkms::dpy_attr_from_615(attr)
+}
+
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_DEVICE`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_validate_alloc_device(
@@ -1733,6 +1850,7 @@ pub extern "C" fn nv_rs_nvkms_validate_event_interest(address: u64, size: u32, m
 pub unsafe extern "C" fn nv_rs_nvkms_validate_alloc_swap_group(
     address: u64,
     size: u32,
+    since_615: bool,
     head_masks: *const u32,
 ) -> i32 {
     if head_masks.is_null() {
@@ -1744,7 +1862,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_validate_alloc_swap_group(
         masks[i] = unsafe { *head_masks.add(i) };
         i += 1;
     }
-    match nv_rs_core::nvkms::validate_alloc_swap_group(address, size, &masks) {
+    match nv_rs_core::nvkms::validate_alloc_swap_group(address, size, since_615, &masks) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -1851,29 +1969,20 @@ pub extern "C" fn nv_rs_nvkms_validate_idle_base_channel(
 pub extern "C" fn nv_rs_nvkms_validate_declare_dynamic_dpy_interest(
     address: u64,
     size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    dpy_id: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_declare_dynamic_dpy_interest(
-        address,
-        size,
-        device_handle,
-        disp_handle,
-        dpy_id,
-    )
-    .map_or_else(|e| e, |()| 0)
+    nv_rs_core::nvkms::validate_declare_dynamic_dpy_interest(address, size).map_or_else(|e| e, |()| 0)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_validate_grant_permissions(
     address: u64,
     size: u32,
+    since_615: bool,
     device_handle: u32,
     fd: i32,
     perm_type: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_grant_permissions(address, size, device_handle, fd, perm_type)
+    nv_rs_core::nvkms::validate_grant_permissions(address, size, since_615, device_handle, fd, perm_type)
         .map_or_else(|e| e, |()| 0)
 }
 
@@ -1881,10 +1990,11 @@ pub extern "C" fn nv_rs_nvkms_validate_grant_permissions(
 pub extern "C" fn nv_rs_nvkms_validate_acquire_permissions(
     address: u64,
     size: u32,
+    since_615: bool,
     device_handle: u32,
     fd: i32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_acquire_permissions(address, size, device_handle, fd)
+    nv_rs_core::nvkms::validate_acquire_permissions(address, size, since_615, device_handle, fd)
         .map_or_else(|e| e, |()| 0)
 }
 
@@ -1892,10 +2002,11 @@ pub extern "C" fn nv_rs_nvkms_validate_acquire_permissions(
 pub extern "C" fn nv_rs_nvkms_validate_revoke_permissions(
     address: u64,
     size: u32,
+    since_615: bool,
     device_handle: u32,
     perm_type: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_revoke_permissions(address, size, device_handle, perm_type)
+    nv_rs_core::nvkms::validate_revoke_permissions(address, size, since_615, device_handle, perm_type)
         .map_or_else(|e| e, |()| 0)
 }
 
@@ -2039,6 +2150,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_connector_dynamic_data(
 pub extern "C" fn nv_rs_nvkms_validate_query_dpy_static_data(
     address: u64,
     size: u32,
+    since_615: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
@@ -2046,6 +2158,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_static_data(
     nv_rs_core::nvkms::validate_query_dpy_static_data(
         address,
         size,
+        since_615,
         device_handle,
         disp_handle,
         dpy_id,
@@ -2057,6 +2170,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_static_data(
 pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
     address: u64,
     size: u32,
+    since_615: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
@@ -2064,6 +2178,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
     nv_rs_core::nvkms::validate_query_dpy_dynamic_data(
         address,
         size,
+        since_615,
         device_handle,
         disp_handle,
         dpy_id,
@@ -2075,11 +2190,12 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
 pub extern "C" fn nv_rs_nvkms_validate_mode_index(
     address: u64,
     size: u32,
+    since_615: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_mode_index(address, size, device_handle, disp_handle, dpy_id)
+    nv_rs_core::nvkms::validate_mode_index(address, size, since_615, device_handle, disp_handle, dpy_id)
         .map_or_else(|e| e, |()| 0)
 }
 
@@ -2087,11 +2203,13 @@ pub extern "C" fn nv_rs_nvkms_validate_mode_index(
 pub extern "C" fn nv_rs_nvkms_validate_mode(
     address: u64,
     size: u32,
+    abi: u32,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_mode(address, size, device_handle, disp_handle, dpy_id)
+    let release = nv_rs_core::nvkms::ClientRelease::from_abi(abi);
+    nv_rs_core::nvkms::validate_mode(address, size, release, device_handle, disp_handle, dpy_id)
         .map_or_else(|e| e, |()| 0)
 }
 
@@ -2099,10 +2217,12 @@ pub extern "C" fn nv_rs_nvkms_validate_mode(
 pub extern "C" fn nv_rs_nvkms_validate_set_mode(
     address: u64,
     size: u32,
+    abi: u32,
     device_handle: u32,
     requested_disps_bitmask: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_set_mode(address, size, device_handle, requested_disps_bitmask)
+    let release = nv_rs_core::nvkms::ClientRelease::from_abi(abi);
+    nv_rs_core::nvkms::validate_set_mode(address, size, release, device_handle, requested_disps_bitmask)
         .map_or_else(|e| e, |()| 0)
 }
 
@@ -2110,11 +2230,20 @@ pub extern "C" fn nv_rs_nvkms_validate_set_mode(
 pub extern "C" fn nv_rs_nvkms_validate_flip(
     address: u64,
     size: u32,
+    abi: u32,
     device_handle: u32,
-    disp_handle: u32,
+    p_flip_head: u64,
+    num_flip_heads: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_flip(address, size, device_handle, disp_handle)
-        .map_or_else(|e| e, |()| 0)
+    nv_rs_core::nvkms::validate_flip(
+        address,
+        size,
+        nv_rs_core::nvkms::ClientRelease::from_abi(abi),
+        device_handle,
+        p_flip_head,
+        num_flip_heads,
+    )
+    .map_or_else(|e| e, |entry_size| entry_size as i32)
 }
 
 #[unsafe(no_mangle)]
@@ -2365,6 +2494,50 @@ pub extern "C" fn nv_rs_nvkms_validate_get_mux_state(
     disp_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_get_mux_state(address, size, device_handle, disp_handle)
+        .map_or_else(|e| e, |()| 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_vblank_sem_control(
+    address: u64,
+    size: u32,
+    cmd: u32,
+    device_handle: u32,
+    disp_handle: u32,
+) -> i32 {
+    nv_rs_core::nvkms::validate_vblank_sem_control(address, size, cmd, device_handle, disp_handle)
+        .map_or_else(|e| e, |()| 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_vblank_sem_offset_ok(offset: u64, surface_size: u64) -> u8 {
+    u8::from(nv_rs_core::nvkms::vblank_sem_offset_ok(offset, surface_size))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_vblank_sem_action(
+    request_counter: u32,
+    previous_request_counter: u32,
+    flags: u32,
+    vblank_count: u64,
+    previous_vblank_count: u64,
+) -> u32 {
+    nv_rs_core::nvkms::vblank_sem_action(
+        request_counter,
+        previous_request_counter,
+        flags,
+        vblank_count,
+        previous_vblank_count,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_vrr_semaphore_request(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+) -> i32 {
+    nv_rs_core::nvkms::validate_vrr_semaphore_request(address, size, device_handle)
         .map_or_else(|e| e, |()| 0)
 }
 
@@ -2961,6 +3134,36 @@ pub extern "C" fn nv_rs_drm_validate_gem_prime_fence_attach(
     }
 }
 
+/// FFI entry point for `nvidia_rs_drm.ko`: validates
+/// `DRM_IOCTL_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_semsurf_export_to_syncobj_point(
+    modeset_enabled: u8,
+    ctx_type: u32,
+    syncobj_found: u8,
+) -> i32 {
+    match nv_rs_core::drm::validate_semsurf_export_to_syncobj_point(
+        modeset_enabled != 0,
+        gem_type_from_u32(ctx_type),
+        syncobj_found != 0,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SYNCOBJ_GET_SYNCFD`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_syncobj_get_syncfd(
+    modeset_enabled: u8,
+    syncobj_found: u8,
+) -> i32 {
+    match nv_rs_core::drm::validate_syncobj_get_syncfd(modeset_enabled != 0, syncobj_found != 0) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
 // =========================================================================
 // Stage 2 Standalone NVKMS Stateful Backend FFI Exports
 // (All mutations serialized under `nv_rs_modeset_owner_lock` in C.)
@@ -2974,6 +3177,36 @@ static mut NVKMS_SWAP_GROUPS: nv_rs_core::nvkms::state::SwapGroupRegistry =
     nv_rs_core::nvkms::state::SwapGroupRegistry::new();
 static mut NVKMS_DISP_CTRL: nv_rs_core::nvkms::state::DisplayControlState =
     nv_rs_core::nvkms::state::DisplayControlState::new();
+
+///
+/// # Safety
+/// `edid` is null or readable for `edid_len` bytes, which nothing writes while the result lives.
+unsafe fn edid_bytes<'a>(edid: *const u8, edid_len: u32) -> &'a [u8] {
+    if edid.is_null() || edid_len == 0 {
+        return &[];
+    }
+    // SAFETY: the caller's contract; the length is not more than `edid_len`.
+    unsafe { core::slice::from_raw_parts(edid, (edid_len as usize).min(2048)) }
+}
+
+/// The output depth that a 615 or later client asks for when it validates a mode
+/// ([`nv_rs_core::nvkms::modes::requested_output_bpc`]): 8 or 10, 0 when it names none, or a negative errno when the
+/// output cannot have the color it names. `dp`: the display's signal is DisplayPort.
+///
+/// # Safety
+/// `edid` is null or readable for `edid_len` bytes, and `color` for the 16 bytes of `NvKmsDpyOutputColorParams`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_output_bpc(
+    edid: *const u8,
+    edid_len: u32,
+    dp: bool,
+    color: *const [u8; 16],
+) -> i32 {
+    // SAFETY: the caller's contract; bytes need no alignment.
+    let (edid, color) = unsafe { (edid_bytes(edid, edid_len), &*color) };
+    nv_rs_core::nvkms::modes::requested_output_bpc(edid, dp, color)
+        .map_or_else(|errno| errno, |bpc| bpc.unwrap_or(0) as i32)
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_mode_from_edid(
@@ -3027,6 +3260,19 @@ pub unsafe extern "C" fn nv_rs_nvkms_edid_name(
     nv_rs_core::nvkms::modes::extract_edid_monitor_name(slice, dst) as u32
 }
 
+/// The backing token of a live owned or acquired surface, or 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_backing(
+    file_id: u64,
+    device_handle: u32,
+    surface_handle: u32,
+) -> u64 {
+    // SAFETY: NVKMS_SURFACES is the process-wide registry; ioctl dispatch serializes
+    // access for the duration of this lookup.
+    let reg = unsafe { &*core::ptr::addr_of!(NVKMS_SURFACES) };
+    reg.backing(file_id, device_handle, surface_handle).unwrap_or(0)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_surface_exists(
     file_id: u64,
@@ -3062,8 +3308,8 @@ pub extern "C" fn nv_rs_nvkms_validate_flip_580(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_event_interest_ok(address: u64, size: u32, mask: u32) -> i32 {
-    match nv_rs_core::nvkms::state::validate_event_interest_mask(address, size, mask) {
+pub extern "C" fn nv_rs_nvkms_event_interest_ok(address: u64, size: u32, since_615: bool, mask: u32) -> i32 {
+    match nv_rs_core::nvkms::state::validate_event_interest_mask(address, size, since_615, mask) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -3077,19 +3323,21 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_grant(
     grant_file_id: u64,
     perm_type: u32,
     payload: *const u8,
+    from_sub_owner: u8,
 ) -> i32 {
     if payload.is_null() {
         return nv_rs_core::nvkms::EINVAL;
     }
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
     let pay = unsafe { &*(payload as *const [u8; nv_rs_core::nvkms::state::PERM_PAYLOAD_BYTES]) };
-    match tbl.grant(
+    match tbl.grant_with_authority(
         owner_file_id,
         owner_device_handle,
         rm_device_id,
         grant_file_id,
         perm_type,
         pay,
+        from_sub_owner != 0,
     ) {
         Ok(()) => 0,
         Err(e) => e,
@@ -3211,6 +3459,32 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_has(
 ) -> u8 {
     let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) };
     if tbl.has_permission(file_id, rm_device_id, perm_type) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_perm_has_head(
+    file_id: u64,
+    rm_device_id: u32,
+    disp_idx: u32,
+    head: u32,
+    head_dpy_mask: u32,
+    required_layers: u8,
+) -> u8 {
+    // SAFETY: Caller holds `nv_rs_modeset_owner_lock`, which serializes all
+    // accesses to `NVKMS_PERMS`.
+    let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) };
+    if tbl.has_head_layer_permission(
+        file_id,
+        rm_device_id,
+        disp_idx,
+        head,
+        head_dpy_mask,
+        required_layers,
+    ) {
         1
     } else {
         0

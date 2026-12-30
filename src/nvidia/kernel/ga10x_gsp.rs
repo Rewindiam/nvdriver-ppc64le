@@ -30,6 +30,7 @@ use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
 use nv_rs_core::gpu::{gsp_gmc, gsp_xid, msgq_gmc};
+use nv_rs_core::gpu::timer::init as timer_init;
 
 unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -54,6 +55,7 @@ unsafe extern "C" {
         out_lvl0: *mut u64,
         out_handle: *mut *mut c_void,
     ) -> i32;
+    fn nv_rs_gsp_radix3_page(handle: *const c_void, index: usize) -> u64;
     fn nv_rs_gsp_radix3_free(handle: *mut c_void);
     fn nv_rs_gsp_radix3_abandon_pci(handle: *mut c_void);
     fn nv_rs_ga10x_note(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
@@ -140,6 +142,16 @@ impl nv_rs_core::gpu::registers::RegisterIo for PciRegIo<'_> {
         if self.write(offset, value) != 0 {
             return Err(nv_rs_abi::NvStatus(0x40));
         }
+        Ok(())
+    }
+}
+
+impl timer_init::Io for PciRegIo<'_> {
+    fn system_time(&mut self) -> Result<timer_init::SystemTime, nv_rs_abi::NvStatus> {
+        Ok(crate::clock::LinuxClock.system_time())
+    }
+    /// The status says the same, and the caller logs it.
+    fn diagnostic(&mut self, _: timer_init::Diagnostic) -> Result<(), nv_rs_abi::NvStatus> {
         Ok(())
     }
 }
@@ -549,6 +561,9 @@ impl Drop for Bytes {
     }
 }
 
+mod sleep;
+pub(crate) use sleep::HeapRequest;
+
 // ---- radix3 tables ----
 
 /// The GSP-RM image under a LibOS radix3 table (`kgspCreateRadix3`): the table pages and one host page
@@ -612,6 +627,42 @@ impl Radix3 {
         self.handle = ptr::null_mut();
         self.addr = 0;
         self.bytes = 0;
+    }
+}
+
+fn family_of(boot0: u32, boot42: u32) -> GspFirmwareChipFamily {
+    GspFirmwareChipFamily::from_boot_id(&BootId::from_pmc_boot(boot0, boot42))
+}
+
+/// The five BAR0 registers `nv_rs_gsp_after_reset` judges, to be read in this order. False: no rule for this GPU.
+/// # Safety
+/// `out` points to five writable words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gsp_after_reset_regs(
+    boot0: u32,
+    boot42: u32,
+    out: *mut [u32; 5],
+) -> bool {
+    let Some(regs) = fw::gsp_after_reset_regs(family_of(boot0, boot42)) else {
+        return false;
+    };
+    unsafe { *out = regs };
+    true
+}
+
+/// 0: no sign of GSP-RM. `-EAGAIN`: the GPU still boots or the GSP falcon has not halted. `-EIO`: WPR2 or the core state say it may still run.
+/// # Safety
+/// `values` points to five readable words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gsp_after_reset(
+    boot0: u32,
+    boot42: u32,
+    values: *const [u32; 5],
+) -> i32 {
+    match fw::gsp_after_reset(family_of(boot0, boot42), unsafe { *values }) {
+        fw::GspAfterReset::Stopped => 0,
+        fw::GspAfterReset::Booting => -11,
+        fw::GspAfterReset::NotStopped => -5,
     }
 }
 
@@ -1021,6 +1072,12 @@ pub(crate) struct Ga10xGsp {
     /// 615: `ucodes_ga10x.bin` under its radix3 table (`GSP_ARGUMENTS_CACHED.bindataArgs`).
     ucodes_radix3: Radix3,
     ucodes_len: u64,
+    /// Where GSP-RM saves itself for a sleep.
+    save: sleep::SaveArea,
+    /// 615: GSP-RM sent `GMCAPI_CMD_GSP_RESUME_DONE` since [`Ga10xGsp::sleep_resume`] started it.
+    resume_done: bool,
+    /// `fwWprLayoutOffset` of the static info: where the boot firmware put the non-WPR heap and FRTS.
+    pub(crate) wpr_offsets: [u64; 2],
     /// 615: the RM task queue pair (`msgq.c` state; head and tail live in GSP registers).
     mq: msgq_gmc::Msgq,
     /// 615: status-queue reads since the last record read that left the head record queued (a failed shared-memory
@@ -1201,7 +1258,7 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    fn turing(&self) -> bool {
+    pub(crate) fn turing(&self) -> bool {
         fw::is_turing(self.fw_family)
     }
 
@@ -1768,6 +1825,17 @@ impl Ga10xGsp {
         let fw = unsafe { crate::firmware_pack::request_bytes(self.pci, raw) }
             .map_err(crate::firmware_pack::RequestError::errno)?;
         Ok((fw.data.as_ptr().cast_const(), fw.size, fw.handle.as_ptr()))
+    }
+
+    /// The firmware the active GMCAPI profile names (`name`, NUL-terminated), or `r580`, the 580 file, when the
+    /// profile names none.
+    fn request_profile_fw(
+        &mut self,
+        name: &'static [u8],
+        r580: &str,
+    ) -> Result<(*const u8, usize, *mut c_void), i32> {
+        let name = profile_fw(name);
+        self.request_fw_bytes(if name.is_empty() { r580.as_bytes() } else { name })
     }
 
     /// Builds an unpatched Booter image into an empty slot.
@@ -2442,6 +2510,25 @@ impl Ga10xGsp {
             return Ok(());
         }
         self.shm.read(&mut self.dma, off, dst)
+    }
+
+    /// The GPU is removed or its DMA is revoked (lost during a suspend, AER): GSP-RM cannot answer any more (stock
+    /// divergence SD-180).
+    fn gpu_gone(&self) -> bool {
+        // SAFETY: a non-null `self.pci` is the live PCI adapter handle of this transport.
+        !self.pci.is_null() && unsafe { crate::ga10x_mem::pci_gone(self.pci) }
+    }
+
+    /// `_kgspRpcSanityCheck` (580.178.04 `kernel_gsp.c:281`): GSP-RM is marked fatal or the GPU is gone. Nothing is
+    /// sent then. A wait for GSP-RM ends too, but only after a read of the status queue that did not find what it waits
+    /// for (`_kgspRpcRecvPoll`, `:2458`): a reply that is already there is taken.
+    fn lost(&self) -> bool {
+        self.fatal || self.gpu_gone()
+    }
+
+    /// [`Self::lost`], or GSP-RM does not run (the boot queues requests before it does).
+    fn rpc_refused(&self) -> bool {
+        !self.running || self.lost()
     }
 
     #[inline(never)]
@@ -4095,6 +4182,15 @@ impl Ga10xGsp {
         Ok(())
     }
 
+    /// GSP-RM was booted, has reported no fatal error, and its core is active. A register that cannot be read counts as
+    /// stopped.
+    pub(crate) fn still_runs(&self) -> bool {
+        let (reg, active) = fw::riscv_active_stat(self.fw_family);
+        self.running
+            && !self.fatal
+            && self.regs.try_rd(GSP + RV + reg).is_ok_and(|v| v != u32::MAX && v & active != 0)
+    }
+
     /// `kflcnIsRiscvActive_HAL`: `NV_PRISCV_RISCV_CORE_SWITCH_RISCV_STATUS.ACTIVE_STAT` on Turing, `RISCV_CPUCTL` bit 7
     /// on GA10x.
     fn riscv_active(&self) -> bool {
@@ -4682,7 +4778,7 @@ impl Ga10xGsp {
     /// `kgspBootstrap_GH100` on `GB20x` (FSP) and `GB20y` (`GB20B`/`GB20C`, SEC2 `COTv2`):
     /// the COT peer authenticates the GSP-FMC and starts it, and the FMC starts GSP-RM.
     #[inline(never)]
-    fn fsp_boot(&mut self, wpr_meta_dma: u64) -> Result<(), i32> {
+    fn fsp_boot(&mut self, wpr_meta_dma: u64, resume: bool) -> Result<(), i32> {
         let ch = fsp::cot_channel_for_family(self.fw_family).ok_or(EOPNOTSUPP)?;
         let mut io = PciRegIo(self.pci, None);
         // kfspWaitForSecureBoot_GB202 / ksec2WaitForSecureBoot_GB20B
@@ -4691,15 +4787,25 @@ impl Ga10xGsp {
             return Err(ETIMEDOUT);
         }
         let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
-        let pmu =
-            nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false).pmu_reserved_size;
+        let pmu = if self.gmc {
+            nv_rs_core::gpu::gsp_boot::wpr_params_for_profile_gmc(&profile, false).pmu_reserved_size
+        } else {
+            nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false).pmu_reserved_size
+        };
         let mut packet = Bytes::zeroed(fsp::COT_PACKET_BYTES)?;
-        let path = nv_rs_core::gpu::gsp_ucode::fmc_firmware_name(self.fw_family).ok_or(EOPNOTSUPP)?;
-        let (data, size, handle) = self.request_fw_path(path)?;
+        let r580 = nv_rs_core::gpu::gsp_ucode::fmc_firmware_name(self.fw_family).ok_or(EOPNOTSUPP)?;
+        let (data, size, handle) = if self.gmc {
+            self.request_profile_fw(nv_rs_core::profile::current().firmware.gsp_fmc_gb20x, r580)?
+        } else {
+            self.request_fw_path(r580)?
+        };
         let file = unsafe { core::slice::from_raw_parts(data, size) };
         let r = self.fsp_message(file, wpr_meta_dma, pmu, packet.get());
         unsafe { nv_rs_firmware_release(handle) };
         r?;
+        if resume {
+            fsp::cot_packet_for_resume(packet.get()).map_err(fw_errno)?;
+        }
 
         if !poll_sleep(1_000_000, || ch.can_send(&mut io) == Ok(true)) {
             self.fsp_dump(&ch, b"COT: message queue busy\0", 0, 0);
@@ -4814,6 +4920,185 @@ impl Ga10xGsp {
                 0,
             );
         }
+    }
+
+    /// `kmemsysProgramSysmemFlushBuffer_HAL`: the registers of [`Self::setup_sysmem_flush`].
+    fn program_sysmem_flush(&mut self, addr: u64) -> Result<(), i32> {
+        if fsp::boots_through_cot(self.fw_family) {
+            return fsp::program_sysmem_flush(&mut PciRegIo(self.pci, None), addr).map_err(|_| EIO);
+        }
+        if !self.turing() {
+            self.wr(0x10_0c40, (addr >> 40) as u32);
+        }
+        self.wr(0x10_0c10, (addr >> 8) as u32);
+        Ok(())
+    }
+
+    /// What stock does before it starts GSP-RM on a GPU without FSP, at a boot (`kgspInitRm_IMPL`) and at a resume
+    /// (`gpuPowerManagementResume`): it waits until the GPU's own boot is over (`kgspWaitForGfwBootOk_TU102`) and then
+    /// sets the GPU's clock, which GSP-RM reads, to the system's time (`tmrSetCurrentTime_GV100`).
+    #[inline(never)]
+    fn wait_gfw_boot_and_set_time(&mut self) -> Result<(), i32> {
+        const TIMEOUT_US: u64 = 2_050_000; // `GPU_GFW_BOOT_COMPLETION_TIMEOUT_US`
+        let Some(regs) = fw::gsp_after_reset_regs(self.fw_family) else {
+            return Ok(());
+        };
+        let t0 = now_ns();
+        let mut seen = [0u32; 5];
+        let done = poll_sleep(TIMEOUT_US, || {
+            for (value, reg) in seen.iter_mut().zip(regs) {
+                *value = self.rd(reg);
+            }
+            fw::gsp_after_reset(self.fw_family, seen) != fw::GspAfterReset::Booting
+        });
+        let [cpuctl, plm, progress, ..] = seen.map(u64::from);
+        if !done {
+            self.error(b"GFW boot did not complete (GSP CPUCTL, mask, progress)\0", cpuctl, plm, progress, 0);
+            return Err(ETIMEDOUT);
+        }
+        // as in stock, a clock that may not be written does not stop the boot
+        let set = timer_init::program_time(&mut PciRegIo(self.pci, None)).map_or_else(|e| e.0, |s| s.status().0);
+        self.note(
+            b"GFW boot complete, GPU clock set (ms, status, GSP CPUCTL, progress)\0",
+            (now_ns() - t0) / 1_000_000,
+            u64::from(set),
+            cpuctl,
+            progress,
+        );
+        Ok(())
+    }
+
+    /// Loads the scrubber's image into slot 3 (`frts`), which is free except during a boot. Nothing if it is there.
+    #[inline(never)]
+    fn scrubber_load(&mut self) -> Result<(), i32> {
+        if self.fw_family != GspFirmwareChipFamily::Ad10x || self.frts.buf.live {
+            return Ok(());
+        }
+        let primary = nv_rs_core::gpu::gsp_ucode::scrubber_firmware_name(self.fw_family)
+            .unwrap_or("nvidia/ad102/gsp/scrubber-580.bin");
+        let (data, size, handle) = match self
+            .request_fw_path(primary)
+            .or_else(|_| self.request_fw_path("nvidia/ad102/sec2/scrubber-580.bin"))
+        {
+            Ok(fw) => fw,
+            Err(e) => {
+                self.error(
+                    b"ad10x cold-boot scrubber missing (run tools/extract_gsp_boot_ucode.py --chip ad102)\0",
+                    e as u64,
+                    u64::from(self.rd(0x11_80fc)),
+                    0,
+                    0,
+                );
+                return Err(e);
+            }
+        };
+        // SAFETY: the firmware's `size` bytes at `data` stay until its release below.
+        let blob = unsafe { core::slice::from_raw_parts(data, size) };
+        let built = self.booter_build_from_blob(3, blob, true);
+        // SAFETY: `handle` came from the request above, and `blob` is not used any more.
+        unsafe { nv_rs_firmware_release(handle) };
+        if built.is_err() {
+            self.frts.buf.free(&mut self.dma);
+        }
+        built
+    }
+
+    /// The part of `kgspBootstrap_TU102` that a boot and a resume share: Booter Load with the address of `GspFwWprMeta`
+    /// or `GspFwSRMeta`, then the check that GSP-RM runs.
+    #[inline(never)]
+    fn booter_load(&mut self, meta: u64) -> Result<(), i32> {
+        let (m0, m1) = self.run(0, SEC2, meta as u32, Some((meta >> 32) as u32))?;
+        if m0 != 0 {
+            self.error(
+                b"booter-load: mailbox (mbox0, mbox1)\0",
+                u64::from(m0),
+                u64::from(m1),
+                0,
+                0,
+            );
+            self.dump(b"booter-load failed\0");
+            return Err(EIO);
+        }
+        self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
+        // Running, or already suspended waiting for us (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED; 615 tests the bit of
+        // MAILBOX0, through the checked read so a failed read (all-ones) is none; the 580 path the whole value)
+        let suspended = if self.gmc {
+            self.gsp_suspended()
+        } else {
+            self.frd(GSP, 0x040) == 0x8000_0000
+        };
+        if !self.riscv_active() && !suspended {
+            self.dump(b"RISC-V not active after booter-load\0");
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
+    /// `kgspTeardown_TU102` once GSP-RM has stopped: GSP reset, FWSEC-SB, Booter Unload with `mbox`. Returns whether
+    /// Booter Unload succeeded and WPR2 is down.
+    #[inline(never)]
+    fn wpr2_down(&mut self, mbox: [u32; 2]) -> bool {
+        let mut clean = true;
+        self.running = false; // also when a step below fails: the teardown has nobody to ask for a stop
+        let _ = self.reset(GSP);
+        if self.fwsec_sb.buf.live {
+            let r = self.run(2, GSP, 0, None);
+            self.note(
+                b"fwsec-sb: result, status\0",
+                r.err().unwrap_or(0) as u64,
+                u64::from(self.rd(0x1400 + 0x15 * 4) & 0xffff),
+                0,
+                0,
+            );
+        }
+        let r = self.run(1, SEC2, mbox[0], Some(mbox[1]));
+        let wpr2_lo = self.rd(0x1f_a824);
+        let wpr2_hi = self.rd(0x1f_a828);
+        // kgspExecuteBooterUnloadIfNeeded_TU102: mailbox 0 is 0 and WPR2 is down.
+        match r {
+            Err(e) => {
+                clean = false;
+                self.error(
+                    b"booter-unload: transport failed (errno, WPR2 lo, hi)\0",
+                    e as u64,
+                    u64::from(wpr2_lo),
+                    u64::from(wpr2_hi),
+                    0,
+                );
+            }
+            Ok((m0, m1)) => match fw::classify_booter_unload(m0, wpr2_lo, wpr2_hi) {
+                fw::BooterUnloadOutcome::Clean => {
+                    self.note(
+                        b"booter-unload: result, WPR2 lo, hi\0",
+                        0,
+                        u64::from(wpr2_lo),
+                        u64::from(wpr2_hi),
+                        0,
+                    );
+                }
+                fw::BooterUnloadOutcome::MailboxError(code) => {
+                    clean = false;
+                    self.error(
+                        b"booter-unload: failed (mbox0, mbox1, WPR2 lo, hi)\0",
+                        u64::from(code),
+                        u64::from(m1),
+                        u64::from(wpr2_lo),
+                        u64::from(wpr2_hi),
+                    );
+                }
+                fw::BooterUnloadOutcome::Wpr2StillUp { lo, hi } => {
+                    clean = false;
+                    self.error(
+                        b"booter-unload: WPR2 still up after unload (lo, hi)\0",
+                        u64::from(lo),
+                        u64::from(hi),
+                        0,
+                        0,
+                    );
+                }
+            },
+        }
+        clean
     }
 
     #[inline(never)]
@@ -5017,7 +5302,7 @@ impl Ga10xGsp {
         }
         // each branch sets launch_reached at its first step that can start firmware on a falcon
         if fsp::boots_through_cot(self.fw_family) {
-            self.fsp_boot(meta_dma)?;
+            self.fsp_boot(meta_dma, false)?;
         } else if self.is_fmc_boot() {
             // Hopper (GH100) & Blackwell (GB10x/GB20x): FMC BootROM handshake (`_nv041419rm` / `_nv041222rm`).
             let mut io = PciRegIo(self.pci, None);
@@ -5295,7 +5580,7 @@ impl Ga10xGsp {
             }
         }
         if self.running && self.gmc {
-            self.suspend_gmc();
+            self.suspend_gmc(0); // the teardown goes on either way
             self.running = false;
         }
         if self.running {
@@ -6110,6 +6395,10 @@ impl Ga10xGsp {
                     }
                 }
             }
+            // `gmcapiGspResumeDone`; its flag tells D3hot from D3cold, for a report nvdriver does not make
+            Ok(gsp_gmc::GmcEvent::Kernel(e)) if e.id == nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_RESUME_DONE => {
+                self.resume_done = true;
+            }
             Ok(gsp_gmc::GmcEvent::Kernel(e)) => self.note(
                 b"gmc: GMCAPI event not handled in boot-only mode (command, size)\0",
                 u64::from(e.id),
@@ -6579,14 +6868,17 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `kgspUnloadRm_IMPL`, normal unload: GMCAPI `GSP_SUSPEND` (flags 0, fire-and-forget), then
+    /// `kgspUnloadRm_IMPL`: GMCAPI `GSP_SUSPEND` with `flags` (`nvkv::suspend_flags`, 0 for a normal unload;
+    /// fire-and-forget), then
     /// `kgspWaitForProcessorSuspend(TRUE)`: GSP-RM's events are handled until `MAILBOX0 & 0x80000000`. With GSP-RM
-    /// marked fatal the request is not sent ([`Self::send_gmc_until`]) and the wait ends after one drain
+    /// marked fatal or the GPU gone the request is not sent ([`Self::lost`]) and the wait ends after one drain
     /// (`kgspRecvPoll`: `_kgspRpcDrainEvents`, then `_kgspRpcSanityCheck`; 615.71.09 kernel_gsp.c:3366-3402).
+    /// Returns whether GSP-RM got the request and suspended.
     #[inline(never)]
-    fn suspend_gmc(&mut self) {
+    fn suspend_gmc(&mut self, flags: u64) -> bool {
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-        fw::zero(&mut elem[ELEM_GMC_DATA..ELEM_GMC_DATA + 8]); // GmcApiGspSuspendParams.flags
+        nv_rs_core::le::idx::put_u64(elem, ELEM_GMC_DATA, flags); // GmcApiGspSuspendParams.flags
+        let mut sent = false;
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         match gsp_gmc::stage_gmc_request(
@@ -6597,13 +6889,13 @@ impl Ga10xGsp {
             0,
         ) {
             Ok(n) => {
-                if self.fatal {
-                    self.note(b"gmc: GSP-RM fatal: GSP_SUSPEND not sent\0", 0, 0, 0, 0);
-                } else if self
-                    .send_gmc(nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_GMCAPI, n)
-                    .is_err()
-                {
-                    self.error(b"gmc: GSP_SUSPEND not sent\0", 0, 0, 0, 0);
+                if self.rpc_refused() {
+                    self.note(b"gmc: GSP-RM fatal or GPU gone: GSP_SUSPEND not sent\0", 0, 0, 0, 0);
+                } else {
+                    sent = self.send_gmc(nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_GMCAPI, n).is_ok();
+                    if !sent {
+                        self.error(b"gmc: GSP_SUSPEND not sent\0", 0, 0, 0, 0);
+                    }
                 }
             }
             Err(s) => self.error(
@@ -6634,9 +6926,22 @@ impl Ga10xGsp {
                         0,
                         0,
                     );
-                    break;
+                    return false;
                 }
             };
+            // GSP-RM marked fatal, before this pass or by a record it drained, or the GPU gone, also after the mailbox
+            // was read: no reply-dependent wait, and no suspend that a save can follow. Stock's `_kgspRpcDrainEvents`
+            // takes the condition before `_kgspRpcSanityCheck` looks (stock divergence SD-311)
+            if self.rpc_refused() {
+                self.note(
+                    b"gmc: GSP-RM fatal or GPU gone: suspend not waited for (mailbox0)\0",
+                    u64::from(self.frd(GSP, 0x040)),
+                    0,
+                    0,
+                    0,
+                );
+                return false;
+            }
             if suspended && out.records == 0 && out.empty {
                 self.note(
                     b"gmc: GSP-RM suspended (mailbox0)\0",
@@ -6645,18 +6950,7 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
-                break;
-            }
-            // GSP-RM marked fatal, before this pass or by a record it drained: no reply-dependent wait
-            if self.fatal {
-                self.note(
-                    b"gmc: GSP-RM fatal: suspend not waited for (mailbox0)\0",
-                    u64::from(self.frd(GSP, 0x040)),
-                    0,
-                    0,
-                    0,
-                );
-                break;
+                return sent;
             }
             if now_ns() > end {
                 self.error(
@@ -6666,7 +6960,7 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
-                break;
+                return false;
             }
             sleep_us(100);
         }
@@ -7035,11 +7329,21 @@ fn rpc_wait_reads_its_reply_when_the_full_ring_has_no_overflow_slot() {
 /// published in it one element each, and the posted ring full.
 #[cfg(test)]
 fn with_test_gmc_status<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    with_test_gmc_pci(records, |gsp| {
+        gsp.pci = ptr::null_mut();
+        run(gsp)
+    })
+}
+
+/// [`with_test_gmc_status`] with the PCI handle of the DMA fixture as `gsp.pci`: it reaches the register fixture too.
+#[cfg(test)]
+fn with_test_gmc_pci<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
     use nv_rs_core::gpu::gsp_rpc::{MCTP_MAGIC, MCTP_MSG_HEADER_VENDOR_ID_NV};
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
         fn fixture_gsp_regs(on: bool);
+        fn fixture_gsp_regs_of(pci: *mut c_void);
     }
     struct RegsOff;
     impl Drop for RegsOff {
@@ -7108,12 +7412,55 @@ fn with_test_gmc_status<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xG
         gsp.test_post_event(1, event);
     }
 
-    let result = run(gsp);
+    // SAFETY: a switch of the single-threaded test adapter; nothing reads a register once `pci` is closed below
+    unsafe { fixture_gsp_regs_of(pci) };
+    gsp.pci = pci;
+    // A failing `run` still gives back the queue memory and the handle: a DMA allocation left live makes every later
+    // `fixture_pci_close` of the test binary fail, and so every later test that closes one.
+    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| run(gsp)));
+    gsp.pci = ptr::null_mut();
     gsp.shm.free(&mut gsp.dma);
-    assert!(gsp.dma.close_in_place().is_ok());
+    let dma_closed = gsp.dma.close_in_place().is_ok();
     drop(state);
-    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    let pci_closed = unsafe { fixture_pci_close(pci) };
+    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert!(dma_closed);
+    assert_eq!(pci_closed, 0);
     result
+}
+
+/// While this lives, the DMA of every PCI handle of the test adapter is revoked, at once or from `after_ms` on. The
+/// time is that of the test clock, which the waits of the code under test advance without sleeping
+/// (tests/kernel-unit/ffi.c).
+#[cfg(test)]
+struct TestDmaRevoked;
+#[cfg(test)]
+unsafe extern "C" {
+    fn fixture_suspend_dma_revoke(revoked: bool);
+    fn fixture_clock_revoke_dma_at(at_ns: u64);
+}
+#[cfg(test)]
+impl TestDmaRevoked {
+    fn now() -> Self {
+        // SAFETY: an atomic switch of the test adapter
+        unsafe { fixture_suspend_dma_revoke(true) };
+        Self
+    }
+    fn from(after_ms: u64) -> Self {
+        // SAFETY: a store of the single-threaded test clock
+        unsafe { fixture_clock_revoke_dma_at(now_ns() + after_ms * 1_000_000) };
+        Self
+    }
+}
+#[cfg(test)]
+impl Drop for TestDmaRevoked {
+    fn drop(&mut self) {
+        // SAFETY: as in `from` and `now`
+        unsafe {
+            fixture_clock_revoke_dma_at(0);
+            fixture_suspend_dma_revoke(false);
+        }
+    }
 }
 
 /// An RM RPC header (`rpc_message_header_v`) for a 615 status record: `function` at 12, `sequence` at 24.

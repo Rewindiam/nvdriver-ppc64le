@@ -19,6 +19,8 @@ use crate::ga10x_objects::{self as objs, SysPool};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gv100_ce_scrub::{self as ce, MAX_PUSH_DWORDS};
 
+pub(crate) mod sleep_copy;
+
 const STATE_UNINIT: u8 = 0;
 const STATE_ACTIVE: u8 = 1;
 const STATE_FAILED: u8 = 2;
@@ -40,6 +42,9 @@ const GPFIFO_OFF: u64 = 0x0000;
 const PB_OFF: u64 = 0x1000;
 const GPFIFO_ENTRIES: u32 = 512;
 const PB_SLOT_BYTES: u64 = (ce::MAX_PUSH_DWORDS * 4) as u64;
+/// Dwords of the longest push [`slot_scratch`] holds: a video-memory copy push (a sleep save or restore).
+const PB_SLOT_DWORDS: usize = ce::LONGEST_COPY_PUSH_DWORDS;
+const _: () = assert!(PB_SLOT_DWORDS <= MAX_PUSH_DWORDS);
 const PB_BYTES: u64 = PB_SLOT_BYTES * (GPFIFO_ENTRIES as u64);
 const SEM_OFF: u64 = PB_OFF + PB_BYTES;
 const RING_BYTES: u64 = SEM_OFF + 0x1000;
@@ -50,7 +55,7 @@ const SCRUB_SEM_VA: u64 = SCRUB_GPFIFO_VA + SEM_OFF;
 /// shared across Turing through Blackwell (`kfifoUpdateUsermodeDoorbell_{TU102,GA100}`).
 pub(crate) const VF_DOORBELL: u32 = 0x00bb_0090;
 /// `GPPut` dword offset inside `USERD` (`Nv*Control.GPPut`).
-const USERD_GPPUT_OFF: u64 = 0x8c;
+pub(crate) const USERD_GPPUT_OFF: u64 = 0x8c;
 
 const INIT_TIMEOUT_US: u64 = 500_000;
 const SCRUB_TIMEOUT_US: u64 = 2_000_000;
@@ -62,6 +67,15 @@ const VAS_RETRY_COOLDOWN_NS: u64 = 1_000_000_000;
 /// Off-stack pushbuffer scratch (all callers hold `nv_rs_rmapi_node_lock`).
 static mut SCRUB_PB_WORDS: [u32; MAX_PUSH_DWORDS] = [0; MAX_PUSH_DWORDS];
 static mut SCRUB_PB_BYTES: [u8; MAX_PUSH_DWORDS * 4] = [0; MAX_PUSH_DWORDS * 4];
+
+/// The part of the scratch that a push for a slot is encoded in, so that no encoder can write more than a slot holds.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and keeps no other reference to the scratch.
+unsafe fn slot_scratch() -> &'static mut [u32] {
+    // SAFETY: the lock serializes every user of the scratch.
+    unsafe { &mut (&mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS))[..PB_SLOT_DWORDS] }
+}
 
 /// Chunks of the last successful [`submit_range`]. Consumed by the caller before the next
 /// submit. 128 entries is 128 GiB at [`ce::MAX_PUSH_BYTES`]. Heaps above that fail the submit
@@ -127,6 +141,10 @@ pub(crate) struct CeScrubber {
 }
 
 impl CeScrubber {
+    /// The instance block and USERD.
+    pub(crate) fn sleep_pages(&self) -> (u64, u64) {
+        (self.inst_pa, self.userd_pa)
+    }
     /// Releases the coherent ring DMA buffer after `gsp.fini()` confirms GSP-RM and falcons
     /// are stopped (covers the rare case where an earlier `rm_free` failed during runtime).
     #[inline(never)]
@@ -377,9 +395,10 @@ fn inflight(g: &Ga10xGpu) -> Result<u32, i32> {
     Ok(g.scrub.last_submit.wrapping_sub(done))
 }
 
-/// Waits until `chunks` more pushes fit under [`GPFIFO_ROOM`]. A failed semaphore read fails closed.
-fn drain_for(g: &mut Ga10xGpu, chunks: u32) -> Result<(), i32> {
-    let room = GPFIFO_ROOM.saturating_sub(chunks);
+/// Waits until `chunks` more pushes make no more than `limit` in flight ([`GPFIFO_ROOM`] or less). A failed semaphore
+/// read fails closed.
+fn drain_for(g: &mut Ga10xGpu, chunks: u32, limit: u32) -> Result<(), i32> {
+    let room = limit.saturating_sub(chunks);
     if inflight(g)? <= room {
         return Ok(());
     }
@@ -602,7 +621,7 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
         if dwords == 0 || covered == 0 {
             return g.mem.zero(cur, rem);
         }
-        if let Err(e) = drain_for(g, 1) {
+        if let Err(e) = drain_for(g, 1, GPFIFO_ROOM) {
             let _ = retire(g);
             return if !g.scrub.client_live {
                 g.mem.zero(cur, rem)
@@ -788,7 +807,7 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
     let chunks = ((bytes + ce::MAX_PUSH_BYTES - 1) / ce::MAX_PUSH_BYTES) as u32;
     // Nothing of this range is pushed yet, so the caller sync-zeros it and the CE
     // keeps the earlier spans.
-    if let Err(e) = drain_for(g, chunks) {
+    if let Err(e) = drain_for(g, chunks, GPFIFO_ROOM) {
         if e != ETIMEDOUT {
             let _ = retire(g);
         }
@@ -815,7 +834,7 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         }
         // A short chunk makes more pushes than `bytes / MAX_PUSH_BYTES`. Drain again so
         // the 512-entry GPFIFO is not overrun. The PMA spec does not describe this ring.
-        if let Err(e) = drain_for(g, 1) {
+        if let Err(e) = drain_for(g, 1, GPFIFO_ROOM) {
             unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
             let _ = retire(g);
             return Err(e);

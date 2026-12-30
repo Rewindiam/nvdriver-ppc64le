@@ -24,7 +24,10 @@ use super::gsp_rpc::{
     MCTP_HEADER_VERSION_1, MCTP_MAGIC, MCTP_MSG_HEADER_VENDOR_ID_NV, MSG_ELEM_HDR_620_NO_ENC,
     NVDM_TYPE_RM_RPC,
 };
-use crate::gpu::gsp_boot::{GspFirmwareChipFamily, GspFwWprMeta};
+use crate::gpu::gr_golden::is_pri_error;
+use crate::gpu::gsp_boot::{riscv_reg, GspFirmwareChipFamily, GspFwWprMeta};
+use crate::gpu::gsp_hs_falcon::{flcn_off, FalconRegs};
+use crate::gpu::msix::{GFW_BOOT, GFW_BOOT_PLM};
 
 pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
     matches!(
@@ -38,6 +41,72 @@ pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
 /// carveout (`gsp_tu10x.bin`), and its VBIOS carries a `FALCON_UCODE_DESC_V2` FWSEC.
 pub const fn uses_tu_falcons(family: GspFirmwareChipFamily) -> bool {
     is_turing(family) || matches!(family, GspFirmwareChipFamily::Ga100)
+}
+
+/// `kflcnIsRiscvActive_HAL`: the register, from the RISC-V base of a falcon, and its ACTIVE_STAT bit.
+/// `NV_PRISCV_RISCV_CORE_SWITCH_RISCV_STATUS` bit 0 (`_TU102`), `NV_PRISCV_RISCV_CPUCTL` bit 7 (`_GA102`).
+pub const fn riscv_active_stat(family: GspFirmwareChipFamily) -> (u32, u32) {
+    if uses_tu_falcons(family) {
+        (0x240, 1)
+    } else {
+        (flcn_off::RISCV_CPUCTL, flcn_off::RISCV_CPUCTL_ACTIVE_STAT)
+    }
+}
+
+/// What a GPU shows about its GSP-RM after a function-level reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspAfterReset {
+    /// The GPU's own boot has not completed, or the GSP falcon that ran it has not halted: the other registers mean
+    /// nothing yet.
+    Booting,
+    /// WPR2 is still set, the GSP RISC-V core is active, or one of them cannot be read.
+    NotStopped,
+    /// WPR2 is clear and the core is not active. Proof of the reset only if WPR2 was set before it.
+    Stopped,
+}
+
+/// The registers `gsp_after_reset` judges, to be read in this order: `NV_PFALCON_FALCON_CPUCTL` of the GSP, then GFW
+/// boot mask and progress (stock waits after an FLR for the falcon to halt, then checks the progress,
+/// `gpuWaitForGfwBootComplete_TU102`; the progress alone may still be the one from before the reset), WPR2 end (`kgspIsWpr2Up_TU102`), GSP RISC-V status. `None` for a
+/// family without a known rule: before Turing, and Hopper and later, which boot GSP-RM through the FSP.
+pub const fn gsp_after_reset_regs(family: GspFirmwareChipFamily) -> Option<[u32; 5]> {
+    if !uses_tu_falcons(family)
+        && !matches!(
+            family,
+            GspFirmwareChipFamily::Ga10x | GspFirmwareChipFamily::Ad10x
+        )
+    {
+        return None;
+    }
+    Some([
+        FalconRegs::GA102_GSP.reg_base + flcn_off::CPUCTL,
+        GFW_BOOT_PLM,
+        GFW_BOOT,
+        riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI,
+        FalconRegs::GA102_GSP.reg_base2 + riscv_active_stat(family).0,
+    ])
+}
+
+/// Judges the values of [`gsp_after_reset_regs`]. An unreadable register never counts as stopped.
+pub const fn gsp_after_reset(family: GspFirmwareChipFamily, v: [u32; 5]) -> GspAfterReset {
+    let [cpuctl, plm, progress, wpr2_hi, riscv] = v;
+    if is_pri_error(cpuctl)
+        || cpuctl & flcn_off::CPUCTL_HALTED == 0
+        || is_pri_error(plm)
+        || plm & 1 == 0
+        || is_pri_error(progress)
+        || progress & 0xff != 0xff
+    {
+        GspAfterReset::Booting
+    } else if is_pri_error(wpr2_hi)
+        || wpr2_hi >> 4 != 0
+        || is_pri_error(riscv)
+        || riscv & riscv_active_stat(family).1 != 0
+    {
+        GspAfterReset::NotStopped
+    } else {
+        GspAfterReset::Stopped
+    }
 }
 
 /// `kgspIsDebugModeEnabled_HAL`: `NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS` bit 0 clear means GSP debug mode,
@@ -3896,10 +3965,16 @@ pub mod static_info {
     pub const GC6_RTD3: usize = 0x675;
     pub const GCOFF_RTD3: usize = 0x677;
     pub const GCOFF_LEGACY: usize = 0x678;
+    /// `bIsMigSupported`, the next field of the 580.178.04 header (its compiled `offsetof` is 0x679, with `bIsMobile`
+    /// 0x674 and `bSplitVasBetweenServerClientRm` 0x69d as above).
+    pub const MIG_SUPPORTED: usize = 0x679;
     pub const SPLIT_VAS: usize = 0x69d;
     pub const INTERNAL_CLIENT: usize = 0x6c0;
     pub const INTERNAL_DEVICE: usize = 0x6c4;
     pub const INTERNAL_SUBDEVICE: usize = 0x6c8;
+    /// `fwWprLayoutOffset`: `nonWprHeapOffset`, then `frtsOffset`.
+    pub const NON_WPR_HEAP_OFFSET: usize = 0x6e8;
+    pub const FRTS_OFFSET: usize = 0x6f0;
 }
 
 /// What the kernel side keeps from `GET_GSP_STATIC_INFO`.
@@ -8922,20 +8997,43 @@ mod tests {
         );
     }
 
+    /// The runtime-suspend decision reads the parked-worker flag after the references, and the
+    /// C side hands the flag over: `nv_rs_gpu_owner_runtime_pm_parked(owner)` inside
+    /// `nv_rs_pmops_runtime_suspend`.
     #[test]
-    fn gsp_dynamic_bar1_teardown_avoids_lost_gpu_mmio_and_releases_on_all_pm_paths() {
-        let hw_live = glue_fn(
-            include_str!("../../kernel/ga10x_mem.rs"),
-            "pub fn bar1_hw_live(",
-        );
+    fn runtime_suspend_reads_the_parked_worker_flag() {
+        let pci = include_str!("../../../../kernel-open/nvidia/pci_driver.c");
+        let suspend = glue_fn(pci, "static int nv_rs_pmops_runtime_suspend(");
+        assert!(suspend.contains("nv_rs_gpu_owner_runtime_pm_parked(owner)"));
+        // The parked flag is read after the references, so a worker that retires in between
+        // cannot have an external lease discounted in its place.
+        let gpu = include_str!("../../kernel/gpu.rs");
+        let decide = glue_fn(gpu, "fn nv_rs_gpu_pm_runtime_suspend(");
         assert_glue_order(
-            hw_live,
+            decide,
             [
-                "nv_rs_pci_is_removed(self.regs.0)",
-                "nv_rs_pci_is_suspend_dma_revoked(self.regs.0)",
+                "(*storage).lifetime",
+                "(*worker_parked).load(",
+                "effective_runtime_suspend_refs(",
             ],
             1,
         );
+    }
+
+    #[test]
+    fn gsp_dynamic_bar1_teardown_avoids_lost_gpu_mmio_and_releases_on_all_pm_paths() {
+        let mem = include_str!("../../kernel/ga10x_mem.rs");
+        let gone = glue_fn(mem, "unsafe fn pci_gone(");
+        assert_glue_order(
+            gone,
+            [
+                "nv_rs_pci_is_removed(pci)",
+                "nv_rs_pci_is_suspend_dma_revoked(pci)",
+            ],
+            1,
+        );
+        let hw_live = glue_fn(mem, "pub fn bar1_hw_live(");
+        assert_glue_order(hw_live, ["!self.hw_gone()", "pci_gone(self.regs.0)"], 1);
         let open_body = glue_fn(include_str!("../../kernel/ga10x.rs"), "pub(crate) fn open(");
         let (lost_arm, live_arm) = open_body
             .split_once("} else {")

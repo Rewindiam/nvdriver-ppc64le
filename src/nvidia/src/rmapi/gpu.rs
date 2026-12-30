@@ -5148,6 +5148,8 @@ fn pre_gsp_gr_caps(
         Some(ChipId::Gp100) => &[(1, 0x40), (12, 0x01), (20, 0xe0)],
         Some(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106) => &[(1, 0x40), (12, 0x01), (21, 0x03)],
         Some(ChipId::Gp107 | ChipId::Gp108) => &[(1, 0x40), (12, 0x01), (21, 0x02)],
+        // Kepler caps are 470-derived and not ported; never borrow Maxwell/Pascal bits.
+        Some(ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107) => &[],
         None => &[(1, 0x0c), (12, 0x01), (18, 0x80)],
     };
     let mut caps = GR_CAPS_PRE_GSP;

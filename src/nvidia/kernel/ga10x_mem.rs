@@ -267,6 +267,15 @@ impl PtWindow {
     }
 }
 
+/// The GPU behind `pci` is removed or its DMA was revoked (lost during a suspend, AER); null counts as removed.
+///
+/// # Safety
+/// `pci` is null or a live PCI adapter handle.
+pub(crate) unsafe fn pci_gone(pci: *mut c_void) -> bool {
+    // SAFETY: the caller's contract; both accept null
+    unsafe { nv_rs_pci_is_removed(pci) || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci) }
+}
+
 impl Ga10xMem {
     /// The stock CPU-RM's `HEAP_SIZE` (CUDA's total memory); 0 when no modeled region table is available.
     /// On the 580 Turing path the region table is not decoded: derive the total from the static-info heap
@@ -705,12 +714,13 @@ impl Ga10xMem {
     /// True when the GPU's PCI lease is live and neither removed nor suspend-DMA-revoked,
     /// so BAR1/BAR0 page-table updates and TLB invalidations are safe to issue.
     pub fn bar1_hw_live(&self) -> bool {
-        // SAFETY: `self.regs.0` is verified non-null and points to the live PCI adapter lease.
-        !self.regs.0.is_null()
-            && !unsafe {
-                nv_rs_pci_is_removed(self.regs.0)
-                    || crate::pci::nv_rs_pci_is_suspend_dma_revoked(self.regs.0)
-            }
+        !self.regs.0.is_null() && !self.hw_gone()
+    }
+
+    /// The GPU is removed or its DMA was revoked (lost during a suspend, AER): no register or video memory access.
+    pub fn hw_gone(&self) -> bool {
+        // SAFETY: a non-null `self.regs.0` points to the live PCI adapter lease.
+        !self.regs.0.is_null() && unsafe { pci_gone(self.regs.0) }
     }
 
     /// Checked 64-bit VRAM page-table read using `pt_wc` when mapped, else BAR0/PRAMIN;
@@ -1145,6 +1155,40 @@ impl Ga10xMem {
             || self.invalidate_wait(),
             |reg, value| self.regs.wr(reg, value),
         )
+    }
+
+    /// The address of the first page of the area in use at or after `from`.
+    pub fn used_page_from(&self, from: u64) -> Option<u64> {
+        if self.map.is_null() {
+            return None;
+        }
+        let first = (from.max(self.int_floor) - self.int_floor).div_ceil(0x1000) as usize;
+        (first..self.int_pages)
+            .find(|&i| self.bit(i))
+            .map(|i| self.int_floor + ((i as u64) << 12))
+    }
+
+    /// Writes one 4 KiB page through the BAR0 window, which works without anything in video memory. [`Self::wr32_words`]
+    /// may go through BAR1, whose page tables are in this area.
+    pub fn window_write_page(&self, fb: u64, words: &[u32]) -> Result<(), i32> {
+        let a = self.try_window(fb)?;
+        for (i, &w) in words.iter().enumerate() {
+            self.regs.try_wr(a + (i as u32) * 4, w)?;
+        }
+        Ok(())
+    }
+
+    pub fn window_read_page(&self, fb: u64, words: &mut [u32]) -> Result<(), i32> {
+        let a = self.try_window(fb)?;
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = self.regs.try_rd(a + (i as u32) * 4)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a chunk of the client heap is lent out of the area. This tree has no lent chunks: always false.
+    pub fn any_lent(&self) -> bool {
+        false
     }
 
     // ---- page-table entries ----

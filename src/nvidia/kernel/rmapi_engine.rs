@@ -1601,7 +1601,7 @@ const PRAMIN_BASE: u64 = 0x70_0000;
 const BUS_FLUSH_REG: u64 = 0x7_0000;
 const TIMER_LO_REG: u64 = 0x9400;
 const TIMER_HI_REG: u64 = 0x9410;
-const CCSR_BASE: u64 = 0x80_0000;
+pub(crate) const CCSR_BASE: u64 = 0x80_0000;
 const RUNLIST_BASE_REG: u64 = 0x2270;
 const RUNLIST_SUBMIT_REG: u64 = 0x2274;
 const SCHED_DISABLE_REG: u64 = 0x2630;
@@ -13067,6 +13067,13 @@ impl LiveEnginePool {
         self.engines
             .iter()
             .any(|e| e.active && e.fault_ring.enabled)
+    }
+
+    /// Whether a cancelled MMU fault of any ring still waits for its delivery to RC recovery.
+    pub(crate) fn has_ready_cancelled(&self) -> bool {
+        self.engines
+            .iter()
+            .any(|e| e.active && e.fault_ring.enabled && e.fault_ring.has_ready_cancelled())
     }
 
     pub fn gpu_fault_buffer_enabled(&self, gpu_id: u32) -> bool {

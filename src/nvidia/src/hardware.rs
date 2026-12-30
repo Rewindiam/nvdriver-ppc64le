@@ -286,6 +286,167 @@ pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static P
         .chain(POST_580_PRODUCTS.iter())
         .find(|p| p.device == device)
 }
+
+/// Kepler GK10x (`GK104`/`GK106`/`GK107`) products and chip tuples sourced from the
+/// NVIDIA 470.256.02 oracle rather than the pinned 580.178.04 fixtures.
+///
+/// The 580 product matrix starts at Maxwell, and its legacy blacklist marks the
+/// 470-era Kepler branch unsupported (`branch: 8`), so these entries are admitted
+/// explicitly as an overlay. Chip tuples (`arch 0x0e`, impls 4/6/7) match the
+/// 470 82-row chip table in `analysis/closed-driver-470/chip-tuples.json`
+/// (indices 17..19). PCI IDs and names are from the host `pci.ids`
+/// (sha256 6537dd81c73e63a39897a50be13ba2b177ba25b3e49c71ac92e667bbda179f39).
+/// The pinned tables in `abi/hardware/` remain byte-identical.
+#[rustfmt::skip]
+pub const KEPLER_PRODUCTS: &[Product] = &[
+    Product { device: 0x0fc0, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 640 OEM", route: Route::Proprietary }, // GK107 [GeForce GT 640 OEM]
+    Product { device: 0x0fc1, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 640", route: Route::Proprietary }, // GK107 [GeForce GT 640]
+    Product { device: 0x0fc2, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 630 OEM", route: Route::Proprietary }, // GK107 [GeForce GT 630 OEM]
+    Product { device: 0x0fc4, subvendor: None, subdevice: None, name: "NVIDIA D14P1-15", route: Route::Proprietary }, // GK107 [D14P1-15]
+    Product { device: 0x0fc5, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 1030", route: Route::Proprietary }, // GK107 [GeForce GT 1030]
+    Product { device: 0x0fc6, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 650", route: Route::Proprietary }, // GK107 [GeForce GTX 650]
+    Product { device: 0x0fc8, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 740", route: Route::Proprietary }, // GK107 [GeForce GT 740]
+    Product { device: 0x0fc9, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 730", route: Route::Proprietary }, // GK107 [GeForce GT 730]
+    Product { device: 0x0fcb, subvendor: None, subdevice: None, name: "NVIDIA EXK107", route: Route::Proprietary }, // GK107 [EXK107]
+    Product { device: 0x0fcc, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 720", route: Route::Proprietary }, // GK107 [GeForce GT 720]
+    Product { device: 0x0fcd, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 755M", route: Route::Proprietary }, // GK107M [GeForce GT 755M]
+    Product { device: 0x0fce, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 640M LE", route: Route::Proprietary }, // GK107M [GeForce GT 640M LE]
+    Product { device: 0x0fcf, subvendor: None, subdevice: None, name: "NVIDIA GEN3 ESI", route: Route::Proprietary }, // GK107 [GEN3 ESI]
+    Product { device: 0x0fd0, subvendor: None, subdevice: None, name: "NVIDIA NB1G", route: Route::Proprietary }, // GK107 [NB1G]
+    Product { device: 0x0fd1, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 650M", route: Route::Proprietary }, // GK107M [GeForce GT 650M]
+    Product { device: 0x0fd2, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 640M", route: Route::Proprietary }, // GK107M [GeForce GT 640M]
+    Product { device: 0x0fd3, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 640M LE", route: Route::Proprietary }, // GK107M [GeForce GT 640M LE]
+    Product { device: 0x0fd4, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660M", route: Route::Proprietary }, // GK107M [GeForce GTX 660M]
+    Product { device: 0x0fd5, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 650M Mac Edition", route: Route::Proprietary }, // GK107M [GeForce GT 650M Mac Edition]
+    Product { device: 0x0fd6, subvendor: None, subdevice: None, name: "NVIDIA N13P-GS-W", route: Route::Proprietary }, // GK107M [N13P-GS-W]
+    Product { device: 0x0fd7, subvendor: None, subdevice: None, name: "NVIDIA GK107-GTX", route: Route::Proprietary }, // GK107 [GK107-GTX]
+    Product { device: 0x0fd8, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 640M Mac Edition", route: Route::Proprietary }, // GK107M [GeForce GT 640M Mac Edition]
+    Product { device: 0x0fd9, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 645M", route: Route::Proprietary }, // GK107M [GeForce GT 645M]
+    Product { device: 0x0fda, subvendor: None, subdevice: None, name: "NVIDIA GK107-ES-A1", route: Route::Proprietary }, // GK107 [GK107-ES-A1]
+    Product { device: 0x0fdb, subvendor: None, subdevice: None, name: "NVIDIA GK107-ESP-A1", route: Route::Proprietary }, // GK107 [GK107-ESP-A1]
+    Product { device: 0x0fdc, subvendor: None, subdevice: None, name: "NVIDIA GK107-INT22-A1", route: Route::Proprietary }, // GK107 [GK107-INT22-A1]
+    Product { device: 0x0fdd, subvendor: None, subdevice: None, name: "NVIDIA GK107-INT11-A1", route: Route::Proprietary }, // GK107 [GK107-INT11-A1]
+    Product { device: 0x0fde, subvendor: None, subdevice: None, name: "NVIDIA GK107-ES-KA-E1", route: Route::Proprietary }, // GK107 [GK107-ES-KA-E1]
+    Product { device: 0x0fdf, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 740M", route: Route::Proprietary }, // GK107M [GeForce GT 740M]
+    Product { device: 0x0fe0, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660M Mac Edition", route: Route::Proprietary }, // GK107M [GeForce GTX 660M Mac Edition]
+    Product { device: 0x0fe1, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 730M", route: Route::Proprietary }, // GK107M [GeForce GT 730M]
+    Product { device: 0x0fe2, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 745M", route: Route::Proprietary }, // GK107M [GeForce GT 745M]
+    Product { device: 0x0fe3, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 745M", route: Route::Proprietary }, // GK107M [GeForce GT 745M]
+    Product { device: 0x0fe4, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 750M", route: Route::Proprietary }, // GK107M [GeForce GT 750M]
+    Product { device: 0x0fe5, subvendor: None, subdevice: None, name: "NVIDIA GeForce K340 USM", route: Route::Proprietary }, // GK107 [GeForce K340 USM]
+    Product { device: 0x0fe6, subvendor: None, subdevice: None, name: "NVIDIA GRID K1 NVS USM", route: Route::Proprietary }, // GK107 [GRID K1 NVS USM]
+    Product { device: 0x0fe7, subvendor: None, subdevice: None, name: "NVIDIA GRID K100 vGPU", route: Route::Proprietary }, // GK107GL [GRID K100 vGPU]
+    Product { device: 0x0fe8, subvendor: None, subdevice: None, name: "NVIDIA N14P-GS", route: Route::Proprietary }, // GK107M [N14P-GS]
+    Product { device: 0x0fe9, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 750M Mac Edition", route: Route::Proprietary }, // GK107M [GeForce GT 750M Mac Edition]
+    Product { device: 0x0fea, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 755M Mac Edition", route: Route::Proprietary }, // GK107M [GeForce GT 755M Mac Edition]
+    Product { device: 0x0fec, subvendor: None, subdevice: None, name: "NVIDIA GeForce 710A", route: Route::Proprietary }, // GK107M [GeForce 710A]
+    Product { device: 0x0fed, subvendor: None, subdevice: None, name: "NVIDIA GeForce 820M", route: Route::Proprietary }, // GK107M [GeForce 820M]
+    Product { device: 0x0fee, subvendor: None, subdevice: None, name: "NVIDIA GeForce 810M", route: Route::Proprietary }, // GK107M [GeForce 810M]
+    Product { device: 0x0fef, subvendor: None, subdevice: None, name: "NVIDIA GRID K340", route: Route::Proprietary }, // GK107GL [GRID K340]
+    Product { device: 0x0ff0, subvendor: None, subdevice: None, name: "NVIDIA NB1Q", route: Route::Proprietary }, // GK107 [NB1Q]
+    Product { device: 0x0ff1, subvendor: None, subdevice: None, name: "NVIDIA NVS 1000", route: Route::Proprietary }, // GK107 [NVS 1000]
+    Product { device: 0x0ff2, subvendor: None, subdevice: None, name: "NVIDIA GRID K1", route: Route::Proprietary }, // GK107GL [GRID K1]
+    Product { device: 0x0ff3, subvendor: None, subdevice: None, name: "NVIDIA Quadro K420", route: Route::Proprietary }, // GK107GL [Quadro K420]
+    Product { device: 0x0ff5, subvendor: None, subdevice: None, name: "NVIDIA GRID K1 Tesla USM", route: Route::Proprietary }, // GK107GL [GRID K1 Tesla USM]
+    Product { device: 0x0ff6, subvendor: None, subdevice: None, name: "NVIDIA Quadro K1100M", route: Route::Proprietary }, // GK107GLM [Quadro K1100M]
+    Product { device: 0x0ff7, subvendor: None, subdevice: None, name: "NVIDIA GRID K140Q vGPU", route: Route::Proprietary }, // GK107GL [GRID K140Q vGPU]
+    Product { device: 0x0ff8, subvendor: None, subdevice: None, name: "NVIDIA Quadro K500M", route: Route::Proprietary }, // GK107GLM [Quadro K500M]
+    Product { device: 0x0ff9, subvendor: None, subdevice: None, name: "NVIDIA Quadro K2000D", route: Route::Proprietary }, // GK107GL [Quadro K2000D]
+    Product { device: 0x0ffa, subvendor: None, subdevice: None, name: "NVIDIA Quadro K600", route: Route::Proprietary }, // GK107GL [Quadro K600]
+    Product { device: 0x0ffb, subvendor: None, subdevice: None, name: "NVIDIA Quadro K2000M", route: Route::Proprietary }, // GK107GLM [Quadro K2000M]
+    Product { device: 0x0ffc, subvendor: None, subdevice: None, name: "NVIDIA Quadro K1000M", route: Route::Proprietary }, // GK107GLM [Quadro K1000M]
+    Product { device: 0x0ffd, subvendor: None, subdevice: None, name: "NVIDIA NVS 510", route: Route::Proprietary }, // GK107 [NVS 510]
+    Product { device: 0x0ffe, subvendor: None, subdevice: None, name: "NVIDIA Quadro K2000", route: Route::Proprietary }, // GK107GL [Quadro K2000]
+    Product { device: 0x0fff, subvendor: None, subdevice: None, name: "NVIDIA Quadro 410", route: Route::Proprietary }, // GK107GL [Quadro 410]
+    Product { device: 0x1180, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 680", route: Route::Proprietary }, // GK104 [GeForce GTX 680]
+    Product { device: 0x1182, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 760 Ti", route: Route::Proprietary }, // GK104 [GeForce GTX 760 Ti]
+    Product { device: 0x1183, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660 Ti", route: Route::Proprietary }, // GK104 [GeForce GTX 660 Ti]
+    Product { device: 0x1184, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 770", route: Route::Proprietary }, // GK104 [GeForce GTX 770]
+    Product { device: 0x1185, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660 OEM", route: Route::Proprietary }, // GK104 [GeForce GTX 660 OEM]
+    Product { device: 0x1186, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660 Ti", route: Route::Proprietary }, // GK104 [GeForce GTX 660 Ti]
+    Product { device: 0x1187, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 760", route: Route::Proprietary }, // GK104 [GeForce GTX 760]
+    Product { device: 0x1188, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 690", route: Route::Proprietary }, // GK104 [GeForce GTX 690]
+    Product { device: 0x1189, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 670", route: Route::Proprietary }, // GK104 [GeForce GTX 670]
+    Product { device: 0x118a, subvendor: None, subdevice: None, name: "NVIDIA GRID K520", route: Route::Proprietary }, // GK104GL [GRID K520]
+    Product { device: 0x118b, subvendor: None, subdevice: None, name: "NVIDIA GRID K2 GeForce USM", route: Route::Proprietary }, // GK104GL [GRID K2 GeForce USM]
+    Product { device: 0x118c, subvendor: None, subdevice: None, name: "NVIDIA GRID K2 NVS USM", route: Route::Proprietary }, // GK104 [GRID K2 NVS USM]
+    Product { device: 0x118d, subvendor: None, subdevice: None, name: "NVIDIA GRID K200 vGPU", route: Route::Proprietary }, // GK104GL [GRID K200 vGPU]
+    Product { device: 0x118e, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 760 OEM", route: Route::Proprietary }, // GK104 [GeForce GTX 760 OEM]
+    Product { device: 0x118f, subvendor: None, subdevice: None, name: "NVIDIA Tesla K10", route: Route::Proprietary }, // GK104GL [Tesla K10]
+    Product { device: 0x1191, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 760 Rev. 2", route: Route::Proprietary }, // GK104 [GeForce GTX 760 Rev. 2]
+    Product { device: 0x1193, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 760 Ti OEM", route: Route::Proprietary }, // GK104 [GeForce GTX 760 Ti OEM]
+    Product { device: 0x1194, subvendor: None, subdevice: None, name: "NVIDIA Tesla K8", route: Route::Proprietary }, // GK104GL [Tesla K8]
+    Product { device: 0x1195, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660 Rev. 2", route: Route::Proprietary }, // GK104 [GeForce GTX 660 Rev. 2]
+    Product { device: 0x1198, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 880M", route: Route::Proprietary }, // GK104M [GeForce GTX 880M]
+    Product { device: 0x1199, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 870M", route: Route::Proprietary }, // GK104M [GeForce GTX 870M]
+    Product { device: 0x119a, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 860M", route: Route::Proprietary }, // GK104M [GeForce GTX 860M]
+    Product { device: 0x119d, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 775M Mac Edition", route: Route::Proprietary }, // GK104M [GeForce GTX 775M Mac Edition]
+    Product { device: 0x119e, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 780M Mac Edition", route: Route::Proprietary }, // GK104M [GeForce GTX 780M Mac Edition]
+    Product { device: 0x119f, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 780M", route: Route::Proprietary }, // GK104M [GeForce GTX 780M]
+    Product { device: 0x11a0, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 680M", route: Route::Proprietary }, // GK104M [GeForce GTX 680M]
+    Product { device: 0x11a1, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 670MX", route: Route::Proprietary }, // GK104M [GeForce GTX 670MX]
+    Product { device: 0x11a2, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 675MX Mac Edition", route: Route::Proprietary }, // GK104M [GeForce GTX 675MX Mac Edition]
+    Product { device: 0x11a3, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 680MX", route: Route::Proprietary }, // GK104M [GeForce GTX 680MX]
+    Product { device: 0x11a4, subvendor: None, subdevice: None, name: "NVIDIA GK104-ESA", route: Route::Proprietary }, // GK104 [GK104-ESA]
+    Product { device: 0x11a5, subvendor: None, subdevice: None, name: "NVIDIA GK104-ESA", route: Route::Proprietary }, // GK104 [GK104-ESA]
+    Product { device: 0x11a7, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 675MX", route: Route::Proprietary }, // GK104M [GeForce GTX 675MX]
+    Product { device: 0x11a8, subvendor: None, subdevice: None, name: "NVIDIA Quadro K5100M", route: Route::Proprietary }, // GK104GLM [Quadro K5100M]
+    Product { device: 0x11a9, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 870M", route: Route::Proprietary }, // GK104M [GeForce GTX 870M]
+    Product { device: 0x11aa, subvendor: None, subdevice: None, name: "NVIDIA GK104-INT", route: Route::Proprietary }, // GK104 [GK104-INT]
+    Product { device: 0x11ac, subvendor: None, subdevice: None, name: "NVIDIA GK104-CS", route: Route::Proprietary }, // GK104 [GK104-CS]
+    Product { device: 0x11af, subvendor: None, subdevice: None, name: "NVIDIA GRID IceCube", route: Route::Proprietary }, // GK104GLM [GRID IceCube]
+    Product { device: 0x11b0, subvendor: None, subdevice: None, name: "NVIDIA GRID K240Q / K260Q vGPU", route: Route::Proprietary }, // GK104GL [GRID K240Q / K260Q vGPU]
+    Product { device: 0x11b1, subvendor: None, subdevice: None, name: "NVIDIA GRID K2 Tesla USM", route: Route::Proprietary }, // GK104GL [GRID K2 Tesla USM]
+    Product { device: 0x11b4, subvendor: None, subdevice: None, name: "NVIDIA Quadro K4200", route: Route::Proprietary }, // GK104GL [Quadro K4200]
+    Product { device: 0x11b6, subvendor: None, subdevice: None, name: "NVIDIA Quadro K3100M", route: Route::Proprietary }, // GK104GLM [Quadro K3100M]
+    Product { device: 0x11b7, subvendor: None, subdevice: None, name: "NVIDIA Quadro K4100M", route: Route::Proprietary }, // GK104GLM [Quadro K4100M]
+    Product { device: 0x11b8, subvendor: None, subdevice: None, name: "NVIDIA Quadro K5100M", route: Route::Proprietary }, // GK104GLM [Quadro K5100M]
+    Product { device: 0x11b9, subvendor: None, subdevice: None, name: "NVIDIA GK104GLM", route: Route::Proprietary }, // GK104GLM
+    Product { device: 0x11ba, subvendor: None, subdevice: None, name: "NVIDIA Quadro K5000", route: Route::Proprietary }, // GK104GL [Quadro K5000]
+    Product { device: 0x11bb, subvendor: None, subdevice: None, name: "NVIDIA Quadro 4100", route: Route::Proprietary }, // GK104GL [Quadro 4100]
+    Product { device: 0x11bc, subvendor: None, subdevice: None, name: "NVIDIA Quadro K5000M", route: Route::Proprietary }, // GK104GLM [Quadro K5000M]
+    Product { device: 0x11bd, subvendor: None, subdevice: None, name: "NVIDIA Quadro K4000M", route: Route::Proprietary }, // GK104GLM [Quadro K4000M]
+    Product { device: 0x11be, subvendor: None, subdevice: None, name: "NVIDIA Quadro K3000M", route: Route::Proprietary }, // GK104GLM [Quadro K3000M]
+    Product { device: 0x11bf, subvendor: None, subdevice: None, name: "NVIDIA GRID K2", route: Route::Proprietary }, // GK104GL [GRID K2]
+    Product { device: 0x11c0, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660", route: Route::Proprietary }, // GK106 [GeForce GTX 660]
+    Product { device: 0x11c1, subvendor: None, subdevice: None, name: "NVIDIA D14P2-30", route: Route::Proprietary }, // GK106 [D14P2-30]
+    Product { device: 0x11c2, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 650 Ti Boost", route: Route::Proprietary }, // GK106 [GeForce GTX 650 Ti Boost]
+    Product { device: 0x11c3, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 650 Ti OEM", route: Route::Proprietary }, // GK106 [GeForce GTX 650 Ti OEM]
+    Product { device: 0x11c4, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 645 OEM", route: Route::Proprietary }, // GK106 [GeForce GTX 645 OEM]
+    Product { device: 0x11c5, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 740", route: Route::Proprietary }, // GK106 [GeForce GT 740]
+    Product { device: 0x11c6, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 650 Ti", route: Route::Proprietary }, // GK106 [GeForce GTX 650 Ti]
+    Product { device: 0x11c7, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 750 Ti", route: Route::Proprietary }, // GK106 [GeForce GTX 750 Ti]
+    Product { device: 0x11c8, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 650 OEM", route: Route::Proprietary }, // GK106 [GeForce GTX 650 OEM]
+    Product { device: 0x11cb, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 740", route: Route::Proprietary }, // GK106 [GeForce GT 740]
+    Product { device: 0x11d0, subvendor: None, subdevice: None, name: "NVIDIA GK106-INT353", route: Route::Proprietary }, // GK106 [GK106-INT353]
+    Product { device: 0x11d1, subvendor: None, subdevice: None, name: "NVIDIA GK106-INT343", route: Route::Proprietary }, // GK106 [GK106-INT343]
+    Product { device: 0x11d2, subvendor: None, subdevice: None, name: "NVIDIA GK106-INT232", route: Route::Proprietary }, // GK106 [GK106-INT232]
+    Product { device: 0x11d3, subvendor: None, subdevice: None, name: "NVIDIA GK106-ES", route: Route::Proprietary }, // GK106 [GK106-ES]
+    Product { device: 0x11e0, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 770M", route: Route::Proprietary }, // GK106M [GeForce GTX 770M]
+    Product { device: 0x11e1, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 765M", route: Route::Proprietary }, // GK106M [GeForce GTX 765M]
+    Product { device: 0x11e2, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 765M", route: Route::Proprietary }, // GK106M [GeForce GTX 765M]
+    Product { device: 0x11e3, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 760M", route: Route::Proprietary }, // GK106M [GeForce GTX 760M]
+    Product { device: 0x11e7, subvendor: None, subdevice: None, name: "NVIDIA GK106M", route: Route::Proprietary }, // GK106M
+    Product { device: 0x11fa, subvendor: None, subdevice: None, name: "NVIDIA Quadro K4000", route: Route::Proprietary }, // GK106GL [Quadro K4000]
+    Product { device: 0x11fc, subvendor: None, subdevice: None, name: "NVIDIA Quadro K2100M", route: Route::Proprietary }, // GK106GLM [Quadro K2100M]
+    Product { device: 0x11ff, subvendor: None, subdevice: None, name: "NVIDIA NB1Q", route: Route::Proprietary }, // GK106 [NB1Q]
+];
+
+fn kepler_product(device: u16) -> Option<&'static Product> {
+    KEPLER_PRODUCTS.iter().find(|p| p.device == device)
+}
+
+/// Returns true when `device` is in the 470.256.02-derived Kepler GK10x
+/// diagnostic-only overlay (not in the pinned 580.178.04 product matrix).
+pub fn is_kepler_device(device: u16) -> bool {
+    kepler_product(device).is_some()
+}
+/// Whether probe may take an admitted device. Kepler GK10x is diagnostic-only (first open
+/// returns `-EOPNOTSUPP`), so it needs both `hardware_inventory=1` and a `pci_target` that
+/// names the card: with the `*` default a working driver must stay free to bind it.
+pub fn claim_allowed(device: u16, inventory: bool, named: bool) -> bool {
+    !is_kepler_device(device) || (inventory && named)
+}
 /// Original rm_is_supported_pci_device legacy blacklist. Unknown current IDs may pass.
 pub fn pci_admitted(
     class: u8,

@@ -78,6 +78,9 @@ struct nv_rs_gpu_owner {
     bool gp100;
     bool runtime_started;
     bool runtime_parked;
+    /* Set while the runtime worker is parked: the GpuLease is held but the
+     * runtime-PM reference is released (RTD3 autosuspend can reach D3cold). */
+    bool runtime_pm_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
     bool runtime_draining;
@@ -1121,6 +1124,10 @@ static bool nvlink = true;
 module_param(nvlink, bool, 0444);
 MODULE_PARM_DESC(nvlink, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 discovery + ACTIVE + HSHUB) on all NVLink GPUs (default: 1)");
 bool nv_rs_nvlink_enabled(void) { return nvlink; }
+static bool gsp_sleep_selftest;
+module_param(gsp_sleep_selftest, bool, 0444);
+MODULE_PARM_DESC(gsp_sleep_selftest, "Development only: after each boot GSP-RM saves itself as for a sleep and boots again from there (Turing and GB20x with 580, GA10x and AD10x with 615; default: 0)");
+bool nv_rs_gsp_sleep_selftest(void) { return gsp_sleep_selftest; }
 static bool unlock_ada_tensor;
 module_param(unlock_ada_tensor, bool, 0444);
 MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Turing/Ampere/Ada pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (alias: unlock_tensor_fp32_acc; default: 0)");
@@ -1936,6 +1943,10 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         /* Release the global RM API lock while parked so additional GPUs can initialize
          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
         nv_rs_rm_api_unlock();
+        /* Release with_open_power()'s runtime-PM reference while parked so closing the last
+         * client fd allows RTD3 autosuspend into D3cold; balanced on exit via get_noresume. */
+        smp_store_release(&owner->runtime_pm_parked, true);
+        nv_rs_pci_power_put_autosuspend(pci);
     }
     /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
      * live power-cap enforcement (#853) converges within <= 2 s while idle
@@ -1971,6 +1982,12 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
             return 6;
         owner->runtime_park_due = jiffies + msecs_to_jiffies(1000);
         return 2;
+    }
+    /* Leaving the park: take the runtime-PM reference back before the RM API lock,
+     * mirroring the release taken when parking. */
+    if (owner->runtime_pm_parked) {
+        nv_rs_pci_power_get_noresume(pci);
+        smp_store_release(&owner->runtime_pm_parked, false);
     }
     nv_rs_rm_api_lock();
     return READ_ONCE(owner->runtime_abandon) ? 5 : 0;
@@ -2444,6 +2461,11 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
     return smp_load_acquire(&owner->runtime_started) ||
            atomic_read(&owner->runtime_starting) > 0 ||
            smp_load_acquire(&owner->runtime_stopping);
+}
+
+const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner)
+{
+    return &owner->runtime_pm_parked;
 }
 
 bool nv_rs_gpu_owner_gp107_runtime_retired(struct nv_rs_gpu_owner *owner)

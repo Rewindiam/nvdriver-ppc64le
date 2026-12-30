@@ -14,6 +14,7 @@
 //! the parameter block in and out.
 pub mod abi;
 pub mod alloc_registry;
+pub mod backing_set;
 pub mod build_versions;
 pub mod cache;
 pub mod channel;
@@ -41,6 +42,7 @@ pub mod mem_mapper;
 pub mod memory;
 pub mod node;
 pub mod nvml_ctrl;
+pub mod page_set;
 pub mod pid_info;
 pub mod providers;
 pub mod r620_translate;

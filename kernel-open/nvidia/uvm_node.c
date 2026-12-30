@@ -60,6 +60,7 @@ extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
+extern bool nv_rs_uvm_gpu_has_va_space(u32 gpu_id);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
 extern u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_out,
                                                u32 *replays_out,
@@ -110,6 +111,16 @@ static DECLARE_WORK(nv_rs_uvm_drain_work, nv_rs_uvm_drain_work_fn);
 void nv_rs_uvm_schedule_deferred_drain(void)
 {
     schedule_work(&nv_rs_uvm_drain_work);
+}
+
+bool nv_rs_uvm_gpu_in_use(unsigned int gpu_id)
+{
+    bool in_use;
+
+    mutex_lock(&nv_rs_uvm_lock);
+    in_use = nv_rs_uvm_gpu_has_va_space(gpu_id);
+    mutex_unlock(&nv_rs_uvm_lock);
+    return in_use;
 }
 /* Why the fault poll worker runs: the legacy fault rings (GV100 and the managed ranges on demand) and the GA10x
  * R620 replayable buffers registered with GSP-RM (`uvm_r620`, counted in `nv_rs_uvm_fault_poll_r620_count`). The

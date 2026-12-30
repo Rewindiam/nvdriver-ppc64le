@@ -1881,6 +1881,7 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_alloc(
     page_index: u64,
     protection: u32,
     caching: u32,
+    area_size: u64,
 ) -> i32 {
     insert_file_map(|slots| {
         FileMappingLedger::insert_alloc(
@@ -1890,6 +1891,7 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_alloc(
             page_index,
             protection,
             caching,
+            area_size,
         )
     })
 }

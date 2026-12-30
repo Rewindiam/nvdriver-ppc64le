@@ -20,7 +20,7 @@ use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
 use nv_rs_core::rmapi::gpu::{self, GpuFacts, PciBars};
-use nv_rs_core::rmapi::memory::{os_desc_prepin, OsDescPin};
+use nv_rs_core::rmapi::memory::{os_desc_prepin_ioctl, OsDescPin};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
 use nv_rs_core::rmapi::server::Caller;
 use nv_rs_core::rmapi::system::{Gpu, ESC_CHECK_VERSION_STR};
@@ -362,6 +362,31 @@ pub(crate) unsafe fn ga10x_forget_heap_zeroed(gpu_id: u32) {
     }
 }
 
+/// `memory::Table::used_video_backings`.
+///
+/// # Safety
+/// The caller holds the RM API node's lock, and no exclusive reference to the node.
+#[cfg(not(any(test, nv_rs_edu_guest)))]
+pub(crate) unsafe fn ga10x_used_video_backings() -> usize {
+    // SAFETY: the node stays while the lock is held, and the caller has no exclusive reference to it.
+    unsafe { RMAPI_NODE_PTR.as_ref() }.map_or(0, |node| node.classes.memory.used_video_backings())
+}
+
+/// The used video memory of a GPU (`memory::Table::visit_used_video`): it allocates nothing. False: no node, or the
+/// walk ended early.
+///
+/// # Safety
+/// The caller holds the RM API node's lock, and no exclusive reference to the node.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_visit_used_video(
+    gpu_id: u32,
+    seen: &mut nv_rs_core::rmapi::backing_set::BackingSet<'_>,
+    visit: &mut dyn FnMut(nv_rs_core::rmapi::memory::Extent) -> bool,
+) -> bool {
+    // SAFETY: the node stays while the lock is held, and the caller has no exclusive reference to it.
+    unsafe { RMAPI_NODE_PTR.as_ref() }.is_some_and(|node| node.classes.memory.visit_used_video(gpu_id, seen, visit))
+}
+
 /// The caller holds the RM API node's lock. Applies the destruct decision to the
 /// span table. A null node has nothing to release.
 #[cfg(not(nv_rs_edu_guest))]
@@ -516,6 +541,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_bar1_static_clear(gpu_id: u32);
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_note_kernel_status(escape: u32, id: u32, status: u32);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_is_live(gpu_id: u32) -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_drop_revoked_dmabuf_pins(gpu_id: u32);
@@ -527,8 +554,11 @@ unsafe extern "C" {
         expected_bytes: u64,
         out_pages: *mut *mut core::ffi::c_void,
         out_page_count: *mut u32,
+        out_cache: *mut u32,
         out_pin_token: *mut u64,
     ) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_os_file_owner(filp: *mut core::ffi::c_void) -> u64;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_acpi_nvpcf_present() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
@@ -3106,6 +3136,64 @@ unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
     Some(slot)
 }
 
+/// Returns the slot already owned by `gpu_id`, without claiming a free slot.
+///
+/// Merge form: the owner table is keyed by GPU id alone; the master's parallel
+/// `GP100_INFOROM_FUNCTION` table arrives with the `rmapi_inforom.rs` master sync.
+///
+/// # Safety
+/// The caller holds the RMAPI node lock.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn gp100_inforom_owned_slot(gpu_id: u32) -> Option<usize> {
+    if gpu_id == 0 {
+        return None;
+    }
+    // SAFETY: callers hold the node lock while inspecting the shared owner table.
+    let owners = unsafe { &*ptr::addr_of!(GP100_INFOROM_OWNER) };
+    owners.iter().position(|&o| o == gpu_id)
+}
+
+/// Releases an InfoROM slot whose publication is no longer reachable from GPU facts.
+/// Removal calls this under the node lock after facts are removed, so no reader can borrow the
+/// slot and any activation writer rechecking facts after private staging exits without writing it.
+///
+/// # Safety
+/// Caller holds the node lock and has unpublished the GPU's facts or dropped its references.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
+    // SAFETY: callers hold the node lock, which serializes activation and removal updates to
+    // the owner table and ensures no control reader can borrow this slot during clearing.
+    let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
+    if owners.get(slot) == Some(&gpu_id) {
+        owners[slot] = 0;
+        // SAFETY: the same node lock protects the InfoROM record that shares this slot; its
+        // publication is unreachable for the same reason.
+        unsafe { (&mut *ptr::addr_of_mut!(GP100_INFOROM))[slot].clear() };
+    }
+}
+
+/// Retires a removed GPU's InfoROM slot after its GPU facts have been unpublished.
+///
+/// Unlike `LIVE_CLOCK_STATE_*` (updated lock-free by workers and therefore released only after
+/// the final owner join in `nv_rs_rmapi_gpu_release_power_slot`), InfoROM readers and writers
+/// check `node.gpus` under the node lock, so once facts are gone a worker on a missing-minor
+/// PCI path cannot reach this slot.
+///
+/// # Safety
+/// Caller holds the RM API node lock and has removed the GPU's facts from the node.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_inforom_remove(gpu_id: u32, function: u8) {
+    // Merge form: the owner table carries no PCI function yet; `function` is the master-sync
+    // disambiguator for multi-function cards.
+    let _ = function;
+    // SAFETY: caller holds the node lock, so the owner table remains stable.
+    if let Some(slot) = unsafe { gp100_inforom_owned_slot(gpu_id) } {
+        // SAFETY: facts were removed under the node lock, excluding readers and activation writers.
+        unsafe { gp100_inforom_release_slot(gpu_id, slot) };
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 struct PciPromRegs {
     pci: *mut core::ffi::c_void,
@@ -5104,13 +5192,32 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
 pub(crate) struct RmapiNodeLockGuard;
 
 impl RmapiNodeLockGuard {
+    /// # Safety
+    /// The caller can sleep, observes RM lock order, and releases the guard on the same task.
     #[inline(always)]
     pub(crate) unsafe fn acquire() -> Self {
+        // SAFETY: The caller permits a blocking acquisition in RM lock order.
         unsafe extern "C" {
             fn nv_rs_rmapi_node_lock();
         }
         unsafe { nv_rs_rmapi_node_lock() };
         Self
+    }
+
+    /// # Safety
+    /// The caller observes RM lock order and releases a successful guard on the same task.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(always)]
+    pub(crate) unsafe fn try_acquire() -> Option<Self> {
+        // SAFETY: The caller permits a non-blocking acquisition in RM lock order.
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_trylock() -> i32;
+        }
+        if unsafe { nv_rs_rmapi_node_trylock() } != 0 {
+            Some(Self)
+        } else {
+            None
+        }
     }
 }
 
@@ -5775,6 +5882,51 @@ pub(crate) unsafe fn hbm_other_sched_held_mask(gpu_id: u32) -> u32 {
     unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).other_sched_held_mask(gpu_id) }
 }
 
+/// The GPUs whose worker published a state. A slot is free again after the GPU's removal
+/// ([`release_live_state`]).
+///
+/// The publish/sync side of this table (`publish_live_state`, `set_live_clock_state`,
+/// `sync_live_clock_state`, the live-fan slots) is a master-sync candidate: the merge tree has
+/// no runtime-worker telemetry writer yet, only the release path that
+/// `nv_rs_rmapi_gpu_release_power_slot` needs.
+#[cfg(not(nv_rs_edu_guest))]
+static LIVE_CLOCK_STATE_GPU_IDS: [nv_rs_core::gpu::telemetry_validity::GpuSlotKey; 32] =
+    [const { nv_rs_core::gpu::telemetry_validity::GpuSlotKey::empty() }; 32];
+
+#[cfg(not(nv_rs_edu_guest))]
+static LIVE_CLOCK_STATE_VALUES: [core::sync::atomic::AtomicU32; 32] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 32];
+/// Time for which the power limit held the GPC clock below the rated clock, in ns, since the
+/// runtime worker started, by the slot of `LIVE_CLOCK_STATE_GPU_IDS`.
+#[cfg(not(nv_rs_edu_guest))]
+static LIVE_POWER_CAP_NS: [core::sync::atomic::AtomicU64; 32] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 32];
+/// The temperature of the HBM2 plus one, 0 without a reading, by the slot of `LIVE_CLOCK_STATE_GPU_IDS`.
+#[cfg(not(nv_rs_edu_guest))]
+static LIVE_HBM_CELSIUS: [core::sync::atomic::AtomicU32; 32] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 32];
+/// Integrated board energy in mJ, by the slot of `LIVE_CLOCK_STATE_GPU_IDS`.
+#[cfg(not(nv_rs_edu_guest))]
+static LIVE_ENERGY_MJ: [core::sync::atomic::AtomicU64; 32] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 32];
+
+/// Frees the slot of a removed GPU for another one, its values first. The caller holds the node
+/// lock and has joined the GPU's runtime worker, so nothing publishes for this GPU any more.
+#[cfg(not(nv_rs_edu_guest))]
+fn release_live_state(gpu_id: u32) {
+    use core::sync::atomic::Ordering;
+    if let Some(index) = nv_rs_core::gpu::telemetry_validity::find_gpu_slot(
+        &LIVE_CLOCK_STATE_GPU_IDS,
+        gpu_id,
+    ) {
+        LIVE_CLOCK_STATE_VALUES[index].store(0, Ordering::Release);
+        LIVE_POWER_CAP_NS[index].store(0, Ordering::Release);
+        LIVE_HBM_CELSIUS[index].store(0, Ordering::Release);
+        LIVE_ENERGY_MJ[index].store(0, Ordering::Release);
+        LIVE_CLOCK_STATE_GPU_IDS[index].clear();
+    }
+}
+
 /// Per-GPU enforced power limit in mW (`#136`: updated when `nvidia-smi -pl` executes `0x2080e61e`,
 /// polled by the 1 Hz `pmu_bringup.rs` governor loop).
 struct PowerLimitSlot {
@@ -5999,6 +6151,15 @@ fn reset_gpu_power_limit_slot(gpu_id: u32) {
         slot.locked_gpc_epoch.store(0, Ordering::Relaxed);
         slot.gpu_id.store(0, Ordering::Release);
     }
+}
+
+/// Release the power and live-state slots under the node lock after the startup drain and
+/// worker join, or while undoing registration for a platform GPU with no runtime owner.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_rmapi_gpu_release_power_slot(gpu_id: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    release_live_state(gpu_id);
+    reset_gpu_power_limit_slot(gpu_id);
 }
 
 /// Effective power cap in mW to publish in telemetry updates: nonzero user `-pl` override
@@ -6446,6 +6607,46 @@ pub unsafe extern "C" fn nv_rs_rmapi_requeue_replayable_cancelled(
     }
 }
 
+/// Whether a cancelled MMU fault of any ring still waits for its delivery to RC recovery.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock`, serializing all `LIVE_ENGINES` access.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_has_ready_cancelled() -> bool {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        // SAFETY: caller holds `nv_rs_rmapi_node_lock`, serializing `LIVE_ENGINES`.
+        unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).has_ready_cancelled() }
+    }
+}
+
+/// Clears `fault_rc_queued` on terminal RC worker abandonment (caller holds `nv_rs_rmapi_lock`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_rc_abandon_pgraph_fault(
+    gpu_id: u32,
+    runtime_gen: u64,
+    inst_ptr: u64,
+    xid_code: u32,
+) {
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu_id, runtime_gen, inst_ptr, xid_code);
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: caller holds `nv_rs_rmapi_lock`, serializing `LIVE_ENGINES` and `RMAPI_NODE_PTR`.
+    unsafe {
+        let live =
+            (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some_and(|e| e.runtime_gen == runtime_gen);
+        if runtime_gen != 0 && live && let Some(node) = RMAPI_NODE_PTR.as_mut() {
+            node.classes.channels.clear_fault_rc_queued(gpu_id, inst_ptr, xid_code);
+        }
+    }
+}
+
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`. `ch_out`, `tsg_out`, `diag_out`, `stale_out`, and `retry_out`
 /// are optional writable pointers.
@@ -6493,6 +6694,49 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             stale_out,
             retry_out,
         )
+    }
+}
+
+/// Writes the log text of an MMU fault at `va` into `out` and ends it with a zero. The words come from
+/// `info`, the INFO word of the fault, on a Pascal GPU; other GPUs lay it out in another way and get
+/// the address only.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`. `out` is writable for `len` bytes.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
+    gpu_id: u32,
+    va: u64,
+    info: u32,
+    out: *mut u8,
+    len: usize,
+) {
+    #[cfg(nv_rs_edu_guest)]
+    let architecture = {
+        let _ = gpu_id;
+        0
+    };
+    // SAFETY: the caller holds the lock of the node.
+    #[cfg(not(nv_rs_edu_guest))]
+    let architecture = unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            None
+        } else {
+            (&*ptr).gpus.facts(gpu_id)
+        }
+    }
+    .map_or(0, |facts| facts.arch()[0]);
+    // SAFETY: the caller hands `len` writable bytes.
+    let out = unsafe { slice::from_raw_parts_mut(out, len) };
+    if let Some((end, out)) = out.split_last_mut() {
+        *end = 0;
+        let info = (architecture == 0x130).then_some(info);
+        let used = nv_rs_core::gpu::pascal_mmu_fault::text(out, va, info);
+        if let Some(end) = out.get_mut(used) {
+            *end = 0;
+        }
     }
 }
 
@@ -7762,6 +8006,32 @@ unsafe fn block<'a>(data: *mut u8, length: usize) -> &'a mut [u8] {
     }
 }
 
+/// # Safety
+/// Caller holds the node mutex and supplies the identity saved by NVOS32.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_rollback_os_desc(
+    node: *mut Node,
+    client: u32,
+    handle: u32,
+    created_id: u64,
+) {
+    if !valid(node) {
+        return;
+    }
+    unsafe {
+        (*node).rollback_os_desc(
+            &mut KernelOs,
+            #[cfg(not(nv_rs_edu_guest))]
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            #[cfg(nv_rs_edu_guest)]
+            &mut nv_rs_core::rmapi::channel::NoEngine,
+            client,
+            handle,
+            created_id,
+        );
+    }
+}
+
 /// Decodes a copied ioctl request before the node mutex is acquired.
 ///
 /// # Safety
@@ -7771,13 +8041,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_os_desc_request(
     escape: u32,
     top: *const u8,
     len: usize,
+    control_node: bool,
     out: *mut OsDescPin,
 ) -> bool {
     if top.is_null() || out.is_null() {
         return false;
     }
     unsafe {
-        let Some(request) = os_desc_prepin(escape, slice::from_raw_parts(top, len)) else {
+        let Some(request) =
+            os_desc_prepin_ioctl(escape, slice::from_raw_parts(top, len), control_node)
+        else {
             return false;
         };
         out.write(OsDescPin {
@@ -8331,6 +8604,48 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
     }
 }
 
+/// Imports export slot 0 of a retained `/dev/nvidiactl` file into modeset client `h_client`.
+/// `h_object` is the requested handle (0 lets RM pick) and is updated on success.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn import_modeset_rm_file(
+    h_client: u32,
+    filp: *mut core::ffi::c_void,
+    h_parent: u32,
+    h_object: &mut u32,
+) -> i32 {
+    // SAFETY: caller holds `nv_rs_rm_api_lock` then `nv_rs_rmapi_lock`; `filp` is a
+    // retained `/dev/nvidiactl` file whose owner token C resolves without `fget`.
+    unsafe {
+        if h_client == 0 || filp.is_null() || h_parent == 0 {
+            return -22; // -EINVAL
+        }
+        let fd_owner = nv_rs_rmapi_os_file_owner(filp);
+        if fd_owner == 0 {
+            return -22; // -EINVAL
+        }
+        let Some(node) = live_rmapi_node_mut() else {
+            return -19; // -ENODEV
+        };
+        let caller = Caller {
+            owner: nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER,
+            pid: 0,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let st =
+            node.import_object_from_export_owner(&caller, fd_owner, h_client, h_parent, h_object);
+        if st == nv_rs_core::rmapi::status::OK {
+            0
+        } else {
+            -22 // -EINVAL
+        }
+    }
+}
+
 /// Resolves a client-owned RM video memory object (`0x0040` / `0x00003d06` imported FD)
 /// into its VRAM offset, BAR1 physical address, size, and `pte_kind` so `nvidia_rs_modeset.ko`
 /// can bind host-side `NV01_CONTEXT_DMA` descriptors for Ada/Ampere scanout.
@@ -8406,12 +8721,14 @@ pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
     out_pages: *mut *mut core::ffi::c_void,
     out_page_count: *mut u32,
     out_size: *mut u64,
+    out_cache: *mut u32,
     out_pin_token: *mut u64,
 ) -> i32 {
     unsafe {
         if out_pages.is_null()
             || out_page_count.is_null()
             || out_size.is_null()
+            || out_cache.is_null()
             || out_pin_token.is_null()
         {
             return -22; // -EINVAL
@@ -8419,6 +8736,7 @@ pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
         *out_pages = ptr::null_mut();
         *out_page_count = 0;
         *out_size = 0;
+        *out_cache = 0;
         *out_pin_token = 0;
         if h_client == 0 || h_memory == 0 {
             return -22; // -EINVAL
@@ -8450,6 +8768,7 @@ pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
             bytes,
             out_pages,
             out_page_count,
+            out_cache,
             out_pin_token,
         );
         if rc == 0 {
@@ -8749,6 +9068,100 @@ impl FastNonstallSyncGuard {
 impl Drop for FastNonstallSyncGuard {
     fn drop(&mut self) {
         unsafe { crate::gsp_route::sync_fast_nonstall_table(&*self.0) };
+    }
+}
+
+/// The escape, block length, control-node flag and parameter block of a kernel-client RM op
+/// (`ops_cmd`: op number at +0, the NVOS block or, for NVOS32, a pointer to it at +8; see
+/// [`execute_kernel_rmapi_op`]). `None` for an op this table does not route or a null NVOS32 pointer.
+unsafe fn kernel_op_block(ops_cmd: *mut core::ffi::c_void) -> Option<(u32, usize, bool, *mut u8)> {
+    unsafe {
+        let (escape, top_len, control_node, is_ptr) = match *(ops_cmd as *const u32) {
+            0x00 => (0x29u32, 0x10usize, true, false), // NVOS00 -> NV_ESC_RM_FREE
+            0x02 => (0x27u32, 0x38usize, false, false), // NVOS02 -> NV_ESC_RM_ALLOC_MEMORY
+            0x15 => (0x2bu32, 0x30usize, true, false), // NVOS64 -> NV_ESC_RM_ALLOC
+            0x20 => (0x4au32, 0xb8usize, true, true),  // NVOS32* -> NV_ESC_RM_VID_HEAP_CONTROL
+            0x21 => (0x4eu32, 0x38usize, true, false), // NVOS33 -> NV_ESC_RM_MAP_MEMORY
+            0x22 => (0x4fu32, 0x20usize, true, false), // NVOS34 -> NV_ESC_RM_UNMAP_MEMORY
+            0x27 => (0x54u32, 0x38usize, true, false), // NVOS39 -> NV_ESC_RM_ALLOC_CONTEXT_DMA2
+            0x2e => (0x57u32, 0x40usize, true, false), // NVOS46 -> NV_ESC_RM_MAP_MEMORY_DMA
+            0x2f => (0x58u32, 0x30usize, true, false), // NVOS47 -> NV_ESC_RM_UNMAP_MEMORY_DMA
+            0x31 => (0x59u32, 0x10usize, true, false), // NVOS49 -> NV_ESC_RM_BIND_CONTEXT_DMA
+            0x36 => (0x2au32, 0x20usize, true, false), // NVOS54 -> NV_ESC_RM_CONTROL
+            0x37 => (0x34u32, 0x1cusize, true, false), // NVOS55 -> NV_ESC_RM_DUP_OBJECT
+            0x3e => (0x35u32, 0x18usize, true, false), // NVOS57 -> NV_ESC_RM_SHARE
+            _ => return None,
+        };
+        let top_ptr = if is_ptr {
+            *((ops_cmd as *const u8).add(8) as *const u64) as *mut u8
+        } else {
+            (ops_cmd as *mut u8).add(8)
+        };
+        (!top_ptr.is_null()).then_some((escape, top_len, control_node, top_ptr))
+    }
+}
+
+/// NVOS61 (`Nv04AddVblankCallbackKernel`) is handled in `modeset_ffi`, not by
+/// [`kernel_op_block`]. Layout: `ops_cmd + 8`, 0x38 bytes, status at +0x34
+/// (`NVOS61_PARAMETERS` in ogkm-620.85.02 `nvos.h`).
+const NVOS61_OP: u32 = 0x3d;
+const NVOS61_LEN: usize = 0x38;
+const NVOS61_STATUS: usize = 0x34;
+
+/// Whether `status` is a failure of the kernel-client op, not success or an answer its caller expects.
+fn kernel_status_is_failure(escape: u32, id: u32, status: u32) -> bool {
+    match (escape, id, status) {
+        (_, _, 0) => false,
+        // NV_SEMAPHORE_SURFACE_CTRL_CMD_REGISTER_WAITER on a value already reached
+        // (NV_ERR_ALREADY_SIGNALLED); the caller then signals at once.
+        (0x2a, 0x00da_0003, 0x7b) => false,
+        // NV_ESC_RM_FREE of an object that is already gone (NV_ERR_OBJECT_NOT_FOUND). Stock answers NV_OK
+        // (RS_COMPATABILITY_MODE in serverFreeResourceTreeLockAndFindResource, ogkm-620.85.02 rs_server.c).
+        (0x29, _, 0x57) => false,
+        _ => true,
+    }
+}
+
+fn note_failed_kernel_status(escape: u32, id: u32, status: u32) {
+    if !kernel_status_is_failure(escape, id, status) {
+        return;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        // SAFETY: C reporter; arguments are plain status words copied from the kernel op block.
+        nv_rs_rmapi_note_kernel_status(escape, id, status);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (escape, id, status);
+}
+
+/// Reports a failed kernel-client RM op (nvkms, nvidia_rs_modeset) once per kind: their callers
+/// often take a fallback without saying so, which can hide an op that always fails.
+pub(crate) unsafe fn note_kernel_op_status(ops_cmd: *mut core::ffi::c_void) {
+    unsafe {
+        // NVOS61 stays out of generic RM execution (`kernel_op_block` / `execute_kernel_rmapi_op`).
+        // SAFETY: caller checked `ops_cmd` is non-null; the first word is the NVOS opcode.
+        if *(ops_cmd as *const u32) == NVOS61_OP {
+            // SAFETY: `modeset_op` wrote the NVOS61 block at +8 before this reporter runs.
+            let top = slice::from_raw_parts((ops_cmd as *const u8).add(8), NVOS61_LEN);
+            note_failed_kernel_status(NVOS61_OP, 0, nv_rs_core::le::idx::u32(top, NVOS61_STATUS));
+            return;
+        }
+        let Some((escape, top_len, _, top_ptr)) = kernel_op_block(ops_cmd) else {
+            return;
+        };
+        let top = slice::from_raw_parts(top_ptr, top_len);
+        let Some(off) = nv_rs_core::rmapi::node::status_offset(escape, top_len) else {
+            return;
+        };
+        let status = nv_rs_core::le::idx::u32(top, off);
+        // The class of an RM_ALLOC, the command of an RM_CONTROL.
+        let id = match escape {
+            0x2b => nv_rs_core::le::idx::u32(top, 12),
+            0x2a => nv_rs_core::le::idx::u32(top, 8),
+            _ => 0,
+        };
+        note_failed_kernel_status(escape, id, status);
     }
 }
 
@@ -9742,6 +10155,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_copy_fault(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_nested_copy_out(top: *const u8, top_length: usize) -> bool {
     unsafe { !top.is_null() && Node::nested_copy_out(slice::from_raw_parts(top, top_length)) }
+}
+
+/// Whether the parameter block is copied back out; see `ControlNode::params_copy_out`.
+///
+/// # Safety
+/// `top` holds `top_length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_params_copy_out(
+    escape: u32,
+    top: *const u8,
+    top_length: usize,
+) -> bool {
+    // SAFETY: the adapter passes its kernel copy of the request block, `top_length` bytes long.
+    unsafe {
+        !top.is_null() && Node::params_copy_out(escape, slice::from_raw_parts(top, top_length))
+    }
 }
 
 /// Node exit: releases the UVM pins that waited for the node mutex. C calls it before the
@@ -11554,6 +11983,103 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
     }
 }
 
+/// Places deferred dma-buf VRAM pieces into BAR1. Static-prefix pieces keep their 1:1 offset;
+/// the rest go through `bar1_dynamic_map_raw` so a full window stays `0x1a`. `vram` holds
+/// the pieces from a deferred resolve.
+/// On `max_ranges == 0` this probes the needed BAR1 range count without mapping.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_lock`; `vram` is readable for `n` entries; `out` is writable
+/// for `max_ranges` entries; `cookie_out` and `num_out` are writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_bar1_map(
+    gpu_id: u32,
+    vram: *const DmabufRange,
+    n: u32,
+    out: *mut DmabufRange,
+    max_ranges: u32,
+    cookie_out: *mut u64,
+    num_out: *mut u32,
+) -> u32 {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, vram, n, out, max_ranges, cookie_out, num_out);
+        nv_rs_core::rmapi::status::NOT_SUPPORTED.0
+    }
+    // SAFETY: Caller upholds the pointer and lock preconditions documented above.
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        use nv_rs_core::rmapi::status;
+        const BUFFER_TOO_SMALL: u32 = 0x02;
+
+        if cookie_out.is_null() || num_out.is_null() || (n != 0 && vram.is_null()) {
+            return status::INVALID_ARGUMENT.0;
+        }
+        if max_ranges != 0 && out.is_null() {
+            return status::INVALID_ARGUMENT.0;
+        }
+        let Some(g) = crate::ga10x::get(gpu_id) else {
+            return status::NOT_SUPPORTED.0;
+        };
+        let static_end = g.mem.bar1_mapped;
+        let dyn_active = g.dyn_bar1.is_active();
+        // Only ranges above the static window need an active, live runtime; the resolver below checks that.
+        let dyn_live = dyn_active && nv_rs_rmapi_dyn_bar1_is_live(gpu_id);
+        let mut vram_runs = crate::kernel_vec::AutoKernelVec::<(u64, u64)>::new();
+        let mut i = 0u32;
+        while i < n {
+            let r = *vram.add(i as usize);
+            if r.size == 0 || ((r.bar1_offset | r.size) & 0xfff) != 0 {
+                return status::INVALID_ARGUMENT.0;
+            }
+            if vram_runs.0.push((r.bar1_offset, r.size)).is_none() {
+                return status::NO_MEMORY.0;
+            }
+            i += 1;
+        }
+        let mut resolved_ranges = crate::kernel_vec::AutoKernelVec::<DmabufRange>::new();
+        let mut ops = GpuHybridBar1Ops(gpu_id);
+        let (cookie, count) = match resolve_dmabuf_bar1_ranges_with(
+            vram_runs.0.as_slice(),
+            static_end,
+            dyn_active,
+            dyn_live,
+            max_ranges,
+            &mut ops,
+            &mut resolved_ranges.0,
+        ) {
+            Ok(res) => res,
+            Err(e) => return e.0,
+        };
+        ptr::write(cookie_out, cookie);
+        ptr::write(num_out, count);
+        if count > max_ranges {
+            return BUFFER_TOO_SMALL;
+        }
+        let mut idx = 0u32;
+        while idx < count {
+            ptr::write(
+                out.add(idx as usize),
+                resolved_ranges.0.as_slice()[idx as usize],
+            );
+            idx += 1;
+        }
+        status::OK.0
+    }
+}
+
+/// Releases a BAR1 placement [`nv_rs_rmapi_dmabuf_bar1_map`] took.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_bar1_unmap(gpu_id: u32, cookie: u64) {
+    #[cfg(not(nv_rs_edu_guest))]
+    bar1_dynamic_unmap(gpu_id, cookie);
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu_id, cookie);
+}
+
 /// Drops a pin [`nv_rs_rmapi_resolve_dmabuf_object`] took, releasing any dynamic BAR1 translation
 /// first and then releasing the frames when no memory handle or other pin holds them any more
 /// (as a freed handle's release would have).
@@ -11816,6 +12342,38 @@ mod dmabuf_hybrid_bar1_tests {
         ops.hw.clear_and_free();
     }
 }
+
+/// Fills `out` for a reader in the process `pid`; false for a GPU without this report.
+///
+/// Targeted port (run18, modpost round 4): the tree lacks the move/stay cluster this report
+/// is built from — `gsp_route::heap_info`, `Engine::eviction_engine` (core channel.rs),
+/// `video_by_stay`/`Stay` (core), `movable_for`, `with_uvm_lock`, `uvm_node::with_space_of_pins`
+/// are all master-only (`46b6aece` rmapi_node.rs :18254 + core). The full port is
+/// master-sync level. Without it every reader takes the legitimate "no report" path: the
+/// proc file prints `# unavailable` (rmapi_node.c `nv_rs_proc_gpu_memory_show`, 136-byte
+/// `struct nv_rs_memory_report`, `stay[12]`).
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` but not `nv_rs_uvm_lock`; `out` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_memory_report(
+    _gpu_id: u32,
+    _pid: u32,
+    _out: *mut core::ffi::c_void,
+) -> bool {
+    false
+}
+
+/// After `ga10x::nv_rs_sample_channels`: starts channels that did not start after a move, and
+/// gives programs in use their moved memory back.
+///
+/// Targeted port (run18, modpost round 4): the tree has no move path — `eviction_engine`,
+/// `start_stopped_spaces`, `with_uvm_lock`, `uvm_node::return_mapped` and
+/// `gsp_route::rusd_mem_refresh` are master-only. Nothing moves, so there is nothing to
+/// return; the channel-sample work (rmapi_node.c `nv_rs_channel_sample_work_fn`) calls this
+/// after sampling, and the no-op keeps it correct. Full port = master-sync.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_return_mapped() {}
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 mod live_pdi_tests {
