@@ -188,6 +188,15 @@ pub fn write_rm_args(out: &mut [u8], a: &RmArgs) -> Result<()> {
     wr32(out, at(l.gpu_instance), a.gpu_instance)
 }
 
+/// Turns the arguments [`write_rm_args`] wrote for a normal boot into those of a resume
+/// (`kgspPopulateGspRmInitArgs_IMPL` with `pGspInitArgs`): only the PM-transition flag, not where the stack is, and
+/// `old_level` and `flags` in `srInitArguments`.
+pub fn set_resume_args(rm_args: &mut [u8], old_level: u32, flags: u32) -> Result<()> {
+    wr64(rm_args, rm_args::flags(), rm_args::flag_in_pm_transition())?;
+    wr32(rm_args, rm_args::sr_init(), old_level)?;
+    wr32(rm_args, rm_args::sr_init() + 4, flags)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;

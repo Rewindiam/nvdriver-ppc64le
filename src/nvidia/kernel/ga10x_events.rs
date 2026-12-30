@@ -47,11 +47,14 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, ctx: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_disp_irq_lock(pci: *mut c_void) -> usize;
+    fn nv_rs_pci_disp_irq_unlock(pci: *mut c_void, flags: usize);
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_ga10x_events_enabled() -> bool;
@@ -59,6 +62,36 @@ unsafe extern "C" {
     fn nv_rs_kcb_lock_acquire() -> c_ulong;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_kcb_lock_release(flags: c_ulong);
+}
+
+struct DispIrqGuard {
+    pci: *mut c_void,
+    flags: usize,
+}
+
+impl DispIrqGuard {
+    #[inline]
+    fn acquire(pci: *mut c_void) -> Self {
+        if pci.is_null() {
+            return Self { pci, flags: 0 };
+        }
+        // SAFETY: `pci` is a live `nv_rs_pci` lease retained by the owning `Events`
+        // until IRQs are closed and readers drained; `disp_irq` is an innermost raw
+        // spinlock (`raw_spin_lock_irqsave`) safe in hard-IRQ and process contexts.
+        let flags = unsafe { nv_rs_pci_disp_irq_lock(pci) };
+        Self { pci, flags }
+    }
+}
+
+impl Drop for DispIrqGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.pci.is_null() {
+            // SAFETY: `self.flags` was returned by the matching `nv_rs_pci_disp_irq_lock`
+            // on this still-live `pci` lease, and `DispIrqGuard` drops before release.
+            unsafe { nv_rs_pci_disp_irq_unlock(self.pci, self.flags) };
+        }
+    }
 }
 
 #[inline]
@@ -151,8 +184,13 @@ fn rd(pci: *mut c_void, a: u32) -> u32 {
     v
 }
 
+fn wr_rc(pci: *mut c_void, a: u32, v: u32) -> i32 {
+    // SAFETY: `pci` is the live adapter pointer supplied by the caller under its IRQ/events lifetime.
+    unsafe { nv_rs_pci_write32_irq(pci, u64::from(a), v) }
+}
+
 fn wr(pci: *mut c_void, a: u32, v: u32) {
-    unsafe { nv_rs_pci_write32_irq(pci, u64::from(a), v) };
+    let _ = wr_rc(pci, a, v);
 }
 
 /// Posts the event slots in `pending` of nvdriver's GPU `gpu` from the IRQ thread: the RM API node's lock is only
@@ -264,6 +302,14 @@ pub(crate) struct Events {
     unhandled_disp: AtomicU32,
     /// Times the hard IRQ masked `SLOT_DISP` after unacknowledged fires (diagnostic, read by `set_vblank_intr`).
     disp_masked: AtomicU32,
+    /// Latched when `ack_disp` storm-masks `SLOT_DISP`; cleared on unmask in `set_vblank_intr` or `rearm_vblank_intr_with`.
+    disp_storm_masked: AtomicBool,
+    /// Latched after `rearm_vblank_intr_with` recovers a storm-masked or leaf-disabled display vector;
+    /// cleared on `setup`, `arm`, `ack_disp` (`handled_disp`), `ga10x_unmask`, and fresh RM `set_vblank_intr`.
+    disp_storm_rearm_used: AtomicBool,
+    /// Set while system-sleep IRQ quiesce is active or after a failed/unpowered sleep restore;
+    /// blocks lockless BAR0 VBLANK re-arm until resume re-arms IRQs.
+    sleep_quiesced: AtomicBool,
 }
 
 const INTR: u32 = 0xb8_0000;
@@ -1427,20 +1473,26 @@ impl Ga10xTopBus for EventsTopBus<'_> {
         if vblank_heads != 0 {
             self.e.vblank_pending.fetch_or(vblank_heads, Ordering::AcqRel);
         }
-        let mut masked_storm = false;
-        if handled_disp {
-            self.e.unhandled_disp.store(0, Ordering::Relaxed);
-        } else if self.e.unhandled_disp.fetch_add(1, Ordering::Relaxed) >= 7 {
-            // Unacknowledged display vector: mask its leaf bit so it cannot storm.
-            self.e.mask_slot(SLOT_DISP);
-            self.e.disp_masked.fetch_add(1, Ordering::Relaxed);
-            masked_storm = true;
-        }
-        if !masked_storm && self.e.msi_policy.should_retrigger_disp() {
-            // Blackwell NVDisplay v05_01+ requires pulsing `NV_PDISP_FE_INTR_RETRIGGER(1)`
-            // (`DISP_INTERRUPT_VECTOR_LOW_LATENCY`, `kern_disp_0501.c:420-431`, `kern_disp.c:1309, 1882`)
-            // after servicing `DISP_LOW` so subsequent VBLANK/AWAKEN/WIN_SEM edges fire.
-            wr(self.e.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
+        {
+            let _disp_guard = DispIrqGuard::acquire(self.e.pci);
+            let mut masked_storm = false;
+            if handled_disp {
+                self.e.unhandled_disp.store(0, Ordering::Relaxed);
+                self.e.disp_storm_masked.store(false, Ordering::Release);
+                self.e.disp_storm_rearm_used.store(false, Ordering::Release);
+            } else if self.e.unhandled_disp.fetch_add(1, Ordering::Relaxed) >= 7 {
+                // Unacknowledged display vector: mask its leaf bit so it cannot storm.
+                self.e.mask_slot(SLOT_DISP);
+                self.e.disp_masked.fetch_add(1, Ordering::Relaxed);
+                self.e.disp_storm_masked.store(true, Ordering::Release);
+                masked_storm = true;
+            }
+            if !masked_storm && self.e.msi_policy.should_retrigger_disp() {
+                // Blackwell NVDisplay v05_01+ requires pulsing `NV_PDISP_FE_INTR_RETRIGGER(1)`
+                // (`DISP_INTERRUPT_VECTOR_LOW_LATENCY`, `kern_disp_0501.c:420-431`, `kern_disp.c:1309, 1882`)
+                // after servicing `DISP_LOW` so subsequent VBLANK/AWAKEN/WIN_SEM edges fire.
+                wr(self.e.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
+            }
         }
         (vblank_heads != 0, disp_rm_events)
     }
@@ -1504,10 +1556,16 @@ unsafe extern "C" fn ga10x_mask(ctx: *mut c_void) -> i32 {
 unsafe extern "C" fn ga10x_unmask(ctx: *mut c_void) -> i32 {
     unsafe {
         let e = &*ctx.cast::<Events>();
+        let _disp_guard = DispIrqGuard::acquire(e.pci);
         for &leaf in e.leaf[..e.nleaf].iter() {
             let en = e.leaf_bits(leaf);
             wr(e.pci, INTR + 0x1000 + 4 * leaf, en); // stale ones cleared
             wr(e.pci, INTR + 0x1200 + 4 * leaf, en); // LEAF_EN_SET
+        }
+        if e.vec[SLOT_DISP] != u32::MAX {
+            e.unhandled_disp.store(0, Ordering::Relaxed);
+            e.disp_storm_masked.store(false, Ordering::Release);
+            e.disp_storm_rearm_used.store(false, Ordering::Release);
         }
         wr(e.pci, INTR + 0x1608, e.top); // TOP_EN_SET
         if e.msi_policy.should_retrigger_disp() && e.vec[SLOT_DISP] != u32::MAX {
@@ -1539,6 +1597,10 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     e.msi_policy = GspSingleMsiPolicy::default();
     e.gpu.store(g.gpu_id, Ordering::Relaxed);
     e.pending.store(0, Ordering::Release);
+    e.sleep_quiesced.store(false, Ordering::Release);
+    e.unhandled_disp.store(0, Ordering::Relaxed);
+    e.disp_storm_masked.store(false, Ordering::Release);
+    e.disp_storm_rearm_used.store(false, Ordering::Release);
     for v in e.vec.iter_mut() {
         *v = u32::MAX;
     }
@@ -1671,6 +1733,7 @@ pub(crate) fn arm(g: &mut Ga10xGpu) -> bool {
     e.on.store(true, Ordering::Release);
     let rc = unsafe { nv_rs_irq_arm(irq) };
     if rc == 0 {
+        e.disp_storm_rearm_used.store(false, Ordering::Release);
         e.armed.store(true, Ordering::Release);
     } else {
         e.on.store(false, Ordering::Release);
@@ -1684,6 +1747,33 @@ pub(crate) fn arm(g: &mut Ga10xGpu) -> bool {
         0,
     );
     rc == 0
+}
+
+/// Masks the interrupts for a system sleep, or enables them again, if they were on. What is registered stays.
+#[inline(never)]
+pub(crate) fn sleep(g: &mut Ga10xGpu, stop: bool) -> Result<(), i32> {
+    let e = &g.ev;
+    if stop {
+        e.set_sleep_quiesced(true);
+    }
+    let irq = e.irq.load(Ordering::Acquire);
+    if irq.is_null() || !e.armed.load(Ordering::Acquire) {
+        if !stop {
+            e.set_sleep_quiesced(false);
+        }
+        return Ok(());
+    }
+    // SAFETY: a live interrupt owner; the RM API lock keeps it so.
+    match unsafe { if stop { nv_rs_irq_quiesce(irq) } else { nv_rs_irq_arm(irq) } } {
+        0 => {
+            if !stop {
+                wr(g.pci, GSP_INTR_RETRIGGER, 1); // as in `arm`
+                e.set_sleep_quiesced(false);
+            }
+            Ok(())
+        }
+        e => Err(e),
+    }
 }
 
 /// At teardown: the enables off, the handler and the vector freed.
@@ -1754,53 +1844,246 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
 /// Returns false when the head has no such interrupt or the register could not be read (nothing written).
 #[inline(never)]
 pub(crate) fn set_vblank_intr(g: &mut Ga10xGpu, head: u32, enable: bool) -> bool {
-    if head >= MAX_DISP_HEADS || g.ev.pci.is_null() {
+    let e = &g.ev;
+    if head >= MAX_DISP_HEADS || e.pci.is_null() {
         return false;
     }
     // Without a display stall vector (`fw::resolve_disp_stall_vector`) no VBLANK reaches the IRQ path: enabling one
     // would accept a registration that is never notified. Only the enable is refused; the other vectors are unaffected.
-    if enable && g.ev.vec[SLOT_DISP] == u32::MAX {
+    if enable && e.vec[SLOT_DISP] == u32::MAX {
         return false;
     }
-    let en_reg = g.ev.msi_policy.vblank_intr_en_reg(head);
-    let cur = rd(g.ev.pci, en_reg);
-    if cur == u32::MAX {
+    let en_reg = e.msi_policy.vblank_intr_en_reg(head);
+    let Some(cur) = ({
+        let _disp_guard = DispIrqGuard::acquire(e.pci);
+        set_vblank_intr_locked(
+            e,
+            head,
+            enable,
+            |off| rd(e.pci, off),
+            |off, val| wr_rc(e.pci, off, val),
+        )
+    }) else {
         return false;
-    }
-    if enable {
-        // Clear stale VBLANK status in W1C `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(head)` (`0x611800 + 4*head`,
-        // matching `kheadWriteVblankIntrEnable_KERNEL_{v04_00,v05_02}` -> `kheadResetPendingLastData_v03_00`).
-        wr(
-            g.ev.pci,
-            PDISP_HEAD_TIMING_EVT_STAT_BASE + 4 * head,
-            PDISP_HEAD_TIMING_VBLANK_BIT,
-        );
-        wr(g.ev.pci, en_reg, cur | PDISP_HEAD_TIMING_VBLANK_BIT);
-        g.ev.unhandled_disp.store(0, Ordering::Relaxed);
-        if g.ev.armed.load(Ordering::Acquire) {
-            g.ev.unmask_slot(SLOT_DISP);
-            if g.ev.msi_policy.should_retrigger_disp() && g.ev.vec[SLOT_DISP] != u32::MAX {
-                wr(g.ev.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
-            }
-        }
-    } else {
-        wr(g.ev.pci, en_reg, cur & !PDISP_HEAD_TIMING_VBLANK_BIT);
-    }
+    };
     crate::gsp_route::trace(
         b"vblank intr (head, enable, EN before, EN after)\0",
         head,
         u32::from(enable),
         cur,
-        rd(g.ev.pci, en_reg),
+        rd(e.pci, en_reg),
     );
     crate::gsp_route::trace(
         b"vblank intr state (DISP seen, unhandled DISP, DISP masked, armed)\0",
-        g.ev.seen[SLOT_DISP].load(Ordering::Relaxed) as u32,
-        g.ev.unhandled_disp.load(Ordering::Relaxed),
-        g.ev.disp_masked.load(Ordering::Relaxed),
-        u32::from(g.ev.armed.load(Ordering::Acquire)),
+        e.seen[SLOT_DISP].load(Ordering::Relaxed) as u32,
+        e.unhandled_disp.load(Ordering::Relaxed),
+        e.disp_masked.load(Ordering::Relaxed),
+        u32::from(e.armed.load(Ordering::Acquire)),
     );
     true
+}
+
+fn set_vblank_intr_locked(
+    e: &Events,
+    head: u32,
+    enable: bool,
+    rd32: impl Fn(u32) -> u32,
+    mut wr32: impl FnMut(u32, u32) -> i32,
+) -> Option<u32> {
+    let en_reg = e.msi_policy.vblank_intr_en_reg(head);
+    let cur = rd32(en_reg);
+    if cur == u32::MAX {
+        return None;
+    }
+    if enable {
+        let v = e.vec[SLOT_DISP];
+        if v == u32::MAX {
+            return None;
+        }
+        let armed = e.armed.load(Ordering::Acquire);
+        let leaf_masked = e.disp_leaf_masked_checked(v, armed, &rd32)?;
+        // Clear stale VBLANK status in W1C `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(head)` (`0x611800 + 4*head`,
+        // matching `kheadWriteVblankIntrEnable_KERNEL_{v04_00,v05_02}` -> `kheadResetPendingLastData_v03_00`).
+        if wr32(
+            PDISP_HEAD_TIMING_EVT_STAT_BASE + 4 * head,
+            PDISP_HEAD_TIMING_VBLANK_BIT,
+        ) != 0
+        {
+            return None;
+        }
+        if wr32(en_reg, cur | PDISP_HEAD_TIMING_VBLANK_BIT) != 0 {
+            return None;
+        }
+        let head_was_disabled = (cur & PDISP_HEAD_TIMING_VBLANK_BIT) == 0;
+        let was_storm_masked = armed && e.disp_storm_masked.load(Ordering::Acquire);
+        if e.finish_vblank_enable(
+            v,
+            armed,
+            leaf_masked,
+            was_storm_masked,
+            head_was_disabled,
+            false,
+            &mut wr32,
+        ) != 0
+        {
+            return None;
+        }
+    } else if wr32(en_reg, cur & !PDISP_HEAD_TIMING_VBLANK_BIT) != 0 {
+        return None;
+    }
+    Some(cur)
+}
+
+impl Events {
+    #[inline]
+    fn disp_leaf_masked_checked(
+        &self,
+        v: u32,
+        armed: bool,
+        rd32: &impl Fn(u32) -> u32,
+    ) -> Option<bool> {
+        if !armed {
+            return Some(false);
+        }
+        let leaf_en = rd32(INTR + 0x1200 + 4 * (v / 32));
+        if leaf_en == u32::MAX {
+            return None;
+        }
+        Some((leaf_en & (1 << (v % 32))) == 0)
+    }
+
+    #[inline]
+    fn finish_vblank_enable(
+        &self,
+        v: u32,
+        armed: bool,
+        leaf_masked: bool,
+        was_storm_masked: bool,
+        head_was_disabled: bool,
+        from_kms_rearm: bool,
+        wr32: &mut impl FnMut(u32, u32) -> i32,
+    ) -> i32 {
+        if armed && (leaf_masked || was_storm_masked) {
+            let clear_off = INTR + 0x1000 + 4 * (v / 32);
+            let en_off = INTR + 0x1200 + 4 * (v / 32);
+            let bit = 1 << (v % 32);
+            let rc = wr32(clear_off, bit);
+            if rc != 0 {
+                return rc;
+            }
+            let rc = wr32(en_off, bit);
+            if rc != 0 {
+                return rc;
+            }
+            if self.msi_policy.should_retrigger_disp() {
+                let rc = wr32(PDISP_FE_INTR_RETRIGGER_LOW, 1);
+                if rc != 0 {
+                    return rc;
+                }
+            }
+            if self.msi_policy.should_rearm_msi_on_unmask() {
+                let rc = wr32(MSI_REARM, 0);
+                if rc != 0 {
+                    return rc;
+                }
+            }
+            self.disp_storm_masked.store(false, Ordering::Release);
+            self.unhandled_disp.store(0, Ordering::Relaxed);
+            self.disp_storm_rearm_used
+                .store(from_kms_rearm, Ordering::Release);
+        } else {
+            if head_was_disabled && armed && self.msi_policy.should_retrigger_disp() {
+                let rc = wr32(PDISP_FE_INTR_RETRIGGER_LOW, 1);
+                if rc != 0 {
+                    return rc;
+                }
+            }
+            if !from_kms_rearm && armed {
+                self.disp_storm_rearm_used.store(false, Ordering::Release);
+            }
+        }
+        0
+    }
+
+    pub(crate) fn has_live_irq(&self) -> bool {
+        !self.irq.load(Ordering::Acquire).is_null()
+    }
+
+    pub(crate) fn set_sleep_quiesced(&self, quiesced: bool) {
+        self.sleep_quiesced.store(quiesced, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_sleep_quiesced(&self) -> bool {
+        self.sleep_quiesced.load(Ordering::Acquire)
+    }
+}
+
+/// Strictly spinlock/IRQ-safe per-head VBLANK interrupt verification and re-arm:
+/// ensures `NV_PDISP_FE_RM_INTR_EN*_HEAD_TIMING(head)` bit 1 is set and unmasks
+/// `SLOT_DISP` (plus NVDisplay retrigger + single-MSI XVE rearm) if storm-masked or leaf-disabled.
+#[inline(never)]
+pub(crate) fn rearm_vblank_intr_irqsafe(e: &Events, head: u32) -> i32 {
+    if head >= MAX_DISP_HEADS {
+        return EINVAL;
+    }
+    if e.pci.is_null() {
+        return ENODEV;
+    }
+    rearm_vblank_intr_with(
+        e,
+        head,
+        |off| rd(e.pci, off),
+        |off, val| wr_rc(e.pci, off, val),
+    )
+}
+
+fn rearm_vblank_intr_with(
+    e: &Events,
+    head: u32,
+    rd32: impl Fn(u32) -> u32,
+    mut wr32: impl FnMut(u32, u32) -> i32,
+) -> i32 {
+    if head >= MAX_DISP_HEADS {
+        return EINVAL;
+    }
+    let v = e.vec[SLOT_DISP];
+    if v == u32::MAX || e.sleep_quiesced.load(Ordering::Acquire) {
+        return ENODEV;
+    }
+    let armed = e.armed.load(Ordering::Acquire);
+    if !armed {
+        return ENODEV;
+    }
+    let _disp_guard = DispIrqGuard::acquire(e.pci);
+    let en_reg = e.msi_policy.vblank_intr_en_reg(head);
+    let cur_en = rd32(en_reg);
+    if cur_en == u32::MAX {
+        return -5; // -EIO: PCI read fault / lost device
+    }
+    let Some(leaf_masked) = e.disp_leaf_masked_checked(v, armed, &rd32) else {
+        return -5; // -EIO: PCI read fault / lost device
+    };
+    let was_storm_masked = e.disp_storm_masked.load(Ordering::Acquire);
+    if (leaf_masked || was_storm_masked) && e.disp_storm_rearm_used.load(Ordering::Acquire) {
+        return -16; // -EBUSY: shared display leaf already storm-recovered once without a handled IRQ
+    }
+    let was_disabled = (cur_en & PDISP_HEAD_TIMING_VBLANK_BIT) == 0;
+    if was_disabled {
+        let rc = wr32(en_reg, cur_en | PDISP_HEAD_TIMING_VBLANK_BIT);
+        if rc != 0 {
+            return rc;
+        }
+    }
+    e.finish_vblank_enable(
+        v,
+        armed,
+        leaf_masked,
+        was_storm_masked,
+        was_disabled,
+        true,
+        &mut wr32,
+    )
 }
 
 /// The deferred retry (rmapi_node.c's work item, under the RM API node's lock): every slot still pending on a GA10x
@@ -1961,6 +2244,9 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     unhandled_gsp: AtomicU32::new(0),
     unhandled_disp: AtomicU32::new(0),
     disp_masked: AtomicU32::new(0),
+    disp_storm_masked: AtomicBool::new(false),
+    disp_storm_rearm_used: AtomicBool::new(false),
+    sleep_quiesced: AtomicBool::new(false),
 });
 const GSP_SLOT_FREE: u32 = 0;
 const GSP_SLOT_INIT: u32 = 1;

@@ -1099,6 +1099,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status_offset(escape::RM_CONTROL, top.len()).is_some_and(|offset| word(top, offset) == 0)
     }
 
+    /// Whether the adapter copies the parameter block of the request `top` (escape `escape`) back out.
+    /// A control that failed keeps the caller's bytes unless its method is exported with
+    /// `RMCTRL_FLAGS_COPYOUT_ON_ERROR`: `serverControlApiCopyOut` (620.85.02 `control.c:314-318`) marks the
+    /// copy `SKIP_COPYOUT` for any other non-OK status, and a command with no method has no flags. Other
+    /// escapes keep their copy.
+    pub fn params_copy_out(escape: u32, top: &[u8]) -> bool {
+        if escape != escape::RM_CONTROL {
+            return true;
+        }
+        let Some(offset) = status_offset(escape, top.len()) else {
+            return true;
+        };
+        word(top, offset) == 0
+            || server::control_info(word(top, 8))
+                .is_some_and(|method| method.flags & server::RMCTRL_COPYOUT_ON_ERROR != 0)
+    }
+
     /// The nested buffers of a control request, when the command has some: 0x80170d
     /// `NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST` carries `numChannels` handles at
     /// `pChannelHandleList` and receives as many channel ids at `pChannelList`
@@ -5907,6 +5924,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Copyout happens outside the node lock. A concurrent free and reuse
+    /// of the same handle must not let rollback remove a replacement.
+    pub fn rollback_os_desc(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        client: u32,
+        handle: u32,
+        created_id: u64,
+    ) {
+        if created_id != 0 && self.classes.memory.object_id(client, handle) == Some(created_id) {
+            self.free_native_subtree(os, engine, client, handle);
+        }
+    }
+
     /// Recursively frees `(client, object)` and any locally registered child handles (such as
     /// imported `0x0071` `UserPages` objects) from `self.server`, `self.classes`, and
     /// `self.classes.memory`, releasing any orphaned OS backings through `os`.
@@ -6236,6 +6268,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             rusd_ref,
         });
         status::OK
+    }
+
+    /// Imports export slot 0 of `fd_owner` into `(client, h_parent, h_object)`, the body of
+    /// `0x00003d06` after the export fd has been resolved. Kernel callers that already hold
+    /// the export `struct file *` use this instead of installing a temporary userspace fd.
+    pub fn import_object_from_export_owner(
+        &mut self,
+        caller: &Caller,
+        fd_owner: u64,
+        client: u32,
+        h_parent: u32,
+        h_object: &mut u32,
+    ) -> NvStatus {
+        if self.server.client_owner(client) != Some(caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        let Some(fd_idx) = self.exports.find_fd(fd_owner) else {
+            return status::INVALID_PARAMETER;
+        };
+        if self.exports.fds[fd_idx].is_none_or(|f| f.max_objects == 0) {
+            return status::INVALID_PARAMETER;
+        }
+        match self.import_slot(caller, fd_owner, 0, client, h_parent, h_object) {
+            Ok(_) => status::OK,
+            Err(st) => st,
+        }
     }
 
     /// Imports exported slot `(fd_owner, index)` into `(client, h_parent, h_object)` (`_nv000783rm`).

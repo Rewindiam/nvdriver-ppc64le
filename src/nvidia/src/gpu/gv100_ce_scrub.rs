@@ -22,6 +22,8 @@ pub const METHOD_SET_SRC_PHYS_MODE: u32 = 0x0260;
 pub const METHOD_SET_DST_PHYS_MODE: u32 = 0x0264;
 /// `NVC3B5_SET_*_PHYS_MODE_TARGET_LOCAL_FB` (`0x0`).
 pub const PHYS_MODE_LOCAL_FB: u32 = 0x0;
+/// `NVC3B5_SET_*_PHYS_MODE_TARGET_COHERENT_SYSMEM` (`0x1`).
+pub const PHYS_MODE_COHERENT_SYSMEM: u32 = 0x1;
 /// `NVC3B5_LAUNCH_DMA` (`clc3b5.h:68`).
 pub const METHOD_LAUNCH_DMA: u32 = 0x0300;
 /// `NVC3B5_OFFSET_IN_UPPER/LOWER` & `OFFSET_OUT_UPPER/LOWER` (`clc3b5.h:135-142`).
@@ -109,6 +111,13 @@ pub const MAX_PUSH_BYTES: u64 = 4 * MAX_CHUNK_BYTES;
 
 /// Maximum dwords needed for any single push encoded by this module (<= 256 dwords = 1 KiB).
 pub const MAX_PUSH_DWORDS: usize = 256;
+
+/// Launches of [`MAX_CHUNK_BYTES`] in one push.
+const PUSH_CHUNKS: usize = (MAX_PUSH_BYTES / MAX_CHUNK_BYTES) as usize;
+
+/// Dwords of the longest push of [`encode_vram_sysmem_copy_push`]: `SET_SRC_PHYS_MODE` and
+/// `SET_DST_PHYS_MODE`, the launches and the semaphore release.
+pub const LONGEST_COPY_PUSH_DWORDS: usize = 3 + 9 * PUSH_CHUNKS + 6;
 
 /// Encodes a Type-1 incrementing method header (`UVM_METHOD_INC`, `uvm_push_macros.h:129-133`, `clb06f.h:193-208`).
 #[inline]
@@ -308,6 +317,160 @@ pub fn encode_virtual_memset_zero_push(
         return None;
     }
     Some((len, total))
+}
+
+/// The host side is a list of coherent 4 KiB GPU DMA addresses, not CPU physical addresses.
+#[derive(Clone, Copy)]
+pub enum CopyPath<'a> {
+    Local { dst: u64, src: u64, bytes: u64 },
+    Evict { vram: u64, pages: &'a [u64] },
+    Promote { vram: u64, pages: &'a [u64] },
+}
+
+impl CopyPath<'_> {
+    pub fn copy_size(self) -> Option<u64> {
+        match self {
+            Self::Local { bytes, .. } => Some(bytes),
+            Self::Evict { vram, pages } | Self::Promote { vram, pages } => {
+                if vram & 4095 != 0 {
+                    return None;
+                }
+                (pages.len() as u64).checked_mul(4096)
+            }
+        }
+    }
+}
+
+/// The same between video memory and one contiguous range of system memory (`sysmem` is its bus address), as a system
+/// sleep saves (`to_sysmem`) and restores video memory.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_vram_sysmem_copy_push(
+    vram: u64,
+    sysmem: u64,
+    to_sysmem: bool,
+    bytes: u64,
+    sem_va: u64,
+    seq: u32,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
+    let (dst, src, modes) = if to_sysmem {
+        (
+            sysmem,
+            vram,
+            (PHYS_MODE_LOCAL_FB, PHYS_MODE_COHERENT_SYSMEM),
+        )
+    } else {
+        (
+            vram,
+            sysmem,
+            (PHYS_MODE_COHERENT_SYSMEM, PHYS_MODE_LOCAL_FB),
+        )
+    };
+    encode_copy(
+        CopyPath::Local { dst, src, bytes },
+        modes,
+        0,
+        sem_va,
+        seq,
+        out,
+    )
+}
+
+/// `modes` are those of the source and of the destination.
+fn encode_copy(
+    path: CopyPath<'_>,
+    modes: (u32, u32),
+    completed: u64,
+    sem_va: u64,
+    seq: u32,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
+    const PAGE: u64 = 4096;
+    if !matches!(path, CopyPath::Local { .. }) && !completed.is_multiple_of(PAGE) {
+        return None;
+    }
+    let bytes = path.copy_size()?.checked_sub(completed)?;
+    if bytes == 0 {
+        return Some((0, 0));
+    }
+    let total = bytes.min(MAX_PUSH_BYTES);
+    let mut len = 0usize;
+    if !push_word(
+        out,
+        &mut len,
+        method_inc(SUBCH_CE, METHOD_SET_SRC_PHYS_MODE, 2),
+    ) || !push_word(out, &mut len, modes.0)
+        || !push_word(out, &mut len, modes.1)
+    {
+        return None;
+    }
+
+    let mut rem = total;
+    while rem > 0 {
+        let done = completed + (total - rem);
+        let limit = rem.min(MAX_CHUNK_BYTES);
+        let (cur_src, cur_dst, chunk) = match path {
+            CopyPath::Local { src, dst, .. } => {
+                (src.checked_add(done)?, dst.checked_add(done)?, limit)
+            }
+            CopyPath::Evict { vram, pages } | CopyPath::Promote { vram, pages } => {
+                let pages = &pages[(done / PAGE) as usize..];
+                let dma = pages[0];
+                if dma % PAGE != 0 {
+                    return None;
+                }
+                let mut run = PAGE;
+                while run < limit && pages[(run / PAGE) as usize] == dma.checked_add(run)? {
+                    run += PAGE;
+                }
+                let local = vram.checked_add(done)?;
+                if matches!(path, CopyPath::Evict { .. }) {
+                    (local, dma, run)
+                } else {
+                    (dma, local, run)
+                }
+            }
+        };
+        if cur_src.max(cur_dst).checked_add(chunk)? > 1 << 49 {
+            return None;
+        }
+        // Nine words per copy, six for the final semaphore release.
+        let is_last = chunk == rem
+            || (!matches!(path, CopyPath::Local { .. }) && out.len() - len < 2 * 9 + 6);
+        let launch = if is_last {
+            LAUNCH_DMA_PHYS_MEMCOPY_FLUSH
+        } else {
+            LAUNCH_DMA_PHYS_MEMCOPY
+        };
+        if !push_word(
+            out,
+            &mut len,
+            method_inc(SUBCH_CE, METHOD_OFFSET_IN_UPPER, 4),
+        ) || !push_word(out, &mut len, ((cur_src >> 32) as u32) & 0x1_ffff)
+            || !push_word(out, &mut len, cur_src as u32)
+            || !push_word(out, &mut len, ((cur_dst >> 32) as u32) & 0x1_ffff)
+            || !push_word(out, &mut len, cur_dst as u32)
+            || !push_word(
+                out,
+                &mut len,
+                method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1),
+            )
+            || !push_word(out, &mut len, chunk as u32)
+            || !push_word(out, &mut len, method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1))
+            || !push_word(out, &mut len, launch)
+        {
+            return None;
+        }
+        rem -= chunk;
+        if is_last {
+            break;
+        }
+    }
+
+    if !push_semaphore_release(out, &mut len, sem_va, seq) {
+        return None;
+    }
+    Some((len, total - rem))
 }
 
 /// Encodes a physical `LOCAL_FB` zero-fill with optional Turing+ `DISABLE_PLC` (bit 26)

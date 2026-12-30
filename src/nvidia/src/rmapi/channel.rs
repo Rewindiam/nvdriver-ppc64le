@@ -2127,6 +2127,8 @@ pub struct Channel {
     // `Engine::arena_epoch` right after `instance_alloc`: the arena activation the instance
     // block belongs to, passed back to `Engine::instance_release`.
     instance_epoch: u32,
+    /// Queued fault-stop recovery Xid for this channel's instance (`None` when idle).
+    pub fault_rc_queued: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3423,6 +3425,7 @@ impl<A: RmAlloc> Table<A> {
             preempt_unconfirmed: false,
             removal_unconfirmed: false,
             instance_epoch,
+            fault_rc_queued: None,
         });
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
@@ -5207,6 +5210,20 @@ impl<A: RmAlloc> Table<A> {
         })
     }
 
+    fn fault_rc_matches(c: &Channel, gpu: u32, instance: u64, xid: u32) -> bool {
+        Self::is_live_rc_channel(c, gpu, instance) && c.fault_rc_queued == Some(xid)
+    }
+
+    /// Clears `fault_rc_queued` on the live channel matching `(gpu, instance_address, xid)`.
+    pub fn clear_fault_rc_queued(&mut self, gpu: u32, instance_address: u64, xid: u32) -> bool {
+        let mut live = self.channels.iter_mut().flatten();
+        let Some(ch) = live.find(|c| Self::fault_rc_matches(c, gpu, instance_address, xid)) else {
+            return false;
+        };
+        ch.fault_rc_queued = None;
+        true
+    }
+
     /// Returns `true` when GR0 (`runlist == 0`) has no other active (bound, on-runlist, or
     /// unconfirmed-removal) TSG besides the channel identified by `(gpu, instance_address)`,
     /// so destructive GR0 reset / FECS ctxsw recovery will not disrupt unrelated graphics work.
@@ -6764,6 +6781,7 @@ mod unit_tests {
                 preempt_unconfirmed: false,
                 removal_unconfirmed: false,
                 instance_epoch: 0,
+                fault_rc_queued: None,
             });
         }
 
@@ -7140,6 +7158,7 @@ mod unit_tests {
             preempt_unconfirmed: false,
             removal_unconfirmed: false,
             instance_epoch: 0,
+            fault_rc_queued: None,
         });
     }
 
@@ -7719,6 +7738,7 @@ mod unit_tests {
             preempt_unconfirmed: false,
             removal_unconfirmed: false,
             instance_epoch: 0,
+            fault_rc_queued: None,
         });
 
         eng2.fail_submit = None;
@@ -7959,6 +7979,7 @@ mod unit_tests {
                 preempt_unconfirmed: false,
                 removal_unconfirmed: false,
                 instance_epoch: 0,
+                fault_rc_queued: None,
             });
         }
 
@@ -8214,6 +8235,7 @@ mod unit_tests {
             preempt_unconfirmed: false,
             removal_unconfirmed: false,
             instance_epoch: 0,
+            fault_rc_queued: None,
         });
 
         // 1. Ordinary rebuild hits the pending-runlist guard (returns 0x65).
@@ -8297,6 +8319,7 @@ mod unit_tests {
             preempt_unconfirmed: false,
             removal_unconfirmed: false,
             instance_epoch: 0,
+            fault_rc_queued: None,
         });
         eng.pending_blocked = true;
         eng.wait_clears_pending = true;
@@ -8645,6 +8668,7 @@ mod unit_tests {
             preempt_unconfirmed: false,
             removal_unconfirmed: false,
             instance_epoch: 0,
+            fault_rc_queued: None,
         });
         let c2 = table.channels.alloc_slot().unwrap();
         table.channels[c2] = Some(Channel {
@@ -8693,6 +8717,7 @@ mod unit_tests {
             preempt_unconfirmed: false,
             removal_unconfirmed: false,
             instance_epoch: 0,
+            fault_rc_queued: None,
         });
 
         let mut eng = PendingRecoveryEngine {
@@ -8817,6 +8842,7 @@ mod unit_tests {
                     preempt_unconfirmed: false,
                     removal_unconfirmed: false,
                     instance_epoch: 0,
+                    fault_rc_queued: None,
                 });
             }
             (table, client, 0xc56f_0001, 0xc56f_0002)

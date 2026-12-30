@@ -3177,6 +3177,48 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
     }
 }
 
+/// Returns true for GPUs bound solely for read-only diagnostics (Kepler GK10x,
+/// whose first open refuses with `-EOPNOTSUPP` before enabling PCI Bus Master).
+/// PM resume and AER recovery must not enable Bus Master for these devices.
+/// # Safety
+/// `storage` is a live `KernelGpu` or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_is_diagnostic_only(storage: *const KernelGpu) -> bool {
+    unsafe {
+        if !valid(storage) {
+            return false;
+        }
+        let (Ok(arch), Ok(impl_id)) = (
+            u8::try_from((*storage).architecture),
+            u8::try_from((*storage).implementation),
+        ) else {
+            return false;
+        };
+        nv_rs_core::gpu::legacy_hal::chip::profile_for_arch_impl(arch, impl_id)
+            .is_some_and(|p| p.id.is_kepler())
+    }
+}
+
+/// The PM core resumes the GPU from S3/S4 (`.resume`, `.restore`): a P100 that `gp100_cold_post`
+/// started may be cold again. Not part of `nv_rs_gpu_pm_resume_begin`, which also brings a GPU
+/// back whose suspend failed. Called before it, so that a resume that fails keeps the permission
+/// for the retry.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_system_slept(storage: *mut KernelGpu) {
+    // SAFETY: the caller keeps `storage` live, and its identity does not change after probe.
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        if let Some(identity) = (*storage).pci_identity {
+            nv_rs_core::gpu::gp100_cold_post::DeviceLatch::new(identity.domain_bus_device())
+                .system_resume();
+        }
+    }
+}
+
 /// Begin S3 (`action = 1`, Standby) or S4 (`action = 0`, Hibernate) suspend.
 /// Returns `1` when caller must perform hardware/modeset suspend, `0` when
 /// already suspended (nested refcount incremented), or negative errno.

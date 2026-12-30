@@ -436,6 +436,14 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
 /// One pass on every GPU with a registered buffer; the fault poll worker calls it under the RM API node lock. Returns
 /// the entries fetched.
 #[inline(never)]
+/// Whether `g`'s replayable fault service is published: a live `Service` (allocated by [`link`],
+/// nulled by `unlink`/`abandon`), so the GPU is used without the RM API node's lock. The master's
+/// `uvm_r620::published(gpu_id)` reads its fault worker's own slot table; here the service is this
+/// GPU's own record, checked under the RM API node's lock by `nv_rs_ga10x_sleep_supported`.
+pub(crate) fn published(g: &Ga10xGpu) -> bool {
+    !g.uvm_r620.svc.is_null()
+}
+
 pub(crate) fn poll_all() -> u32 {
     let mut fetched = 0u32;
     crate::ga10x::each_active(|g| {

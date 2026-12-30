@@ -70,6 +70,7 @@ unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_is_suspended(pci: *mut c_void) -> bool;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_notify_boot_ended();
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -89,6 +90,8 @@ unsafe extern "C" {
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
     /// Retires the UVM page tables in the GPU's kernel-side video memory (uvm_node.c); before `mem.fini`.
     fn nv_rs_uvm_vid_area_ending(gpu_id: u32);
+    fn nv_rs_gsp_sleep_selftest() -> bool;
+    fn nv_rs_rmapi_pause_user_mappings(gpu_id: u32, pause: bool);
     fn nv_rs_acpi_request_dnotifier(pci: *mut c_void);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_bdf(
@@ -326,11 +329,14 @@ const ENDING: u32 = 3;
 /// The slot stays reserved for `gpu_id` so no second GSP-RM instance can boot on top of it.
 const QUARANTINED: u32 = 4;
 const BOOTING_SUSPEND_LOST: u32 = 5;
+/// The GPU sleeps with its state saved ([`nv_rs_ga10x_sleep_save`]): [`get`] does not find it, so nothing touches it.
+const SLEEPING: u32 = 6;
 
 struct Slot {
     state: AtomicU32,
     gpu_id: AtomicU32,
     gpu: AtomicPtr<Ga10xGpu>,
+    ev: AtomicPtr<Events>,
     pci_token: AtomicUsize,
     dsn: AtomicU64,
     dma_leaked: AtomicBool,
@@ -338,6 +344,10 @@ struct Slot {
     /// The GPU's RUSD session ([`rusd_session_begin`]): 0 without a linked buffer. Read without the RM API lock by
     /// the hwmon adapter, so it lives in the slot, which is never freed.
     rusd_session: AtomicU32,
+    /// See [`vid_pte_clears`].
+    vid_pte_clears: AtomicU64,
+    /// Active lockless IRQ/modeset readers accessing `Events` via `with_active_events_irq`.
+    irq_readers: AtomicU32,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -345,13 +355,29 @@ const EMPTY: Slot = Slot {
     state: AtomicU32::new(FREE),
     gpu_id: AtomicU32::new(0),
     gpu: AtomicPtr::new(ptr::null_mut()),
+    ev: AtomicPtr::new(ptr::null_mut()),
     pci_token: AtomicUsize::new(0),
     dsn: AtomicU64::new(0),
     dma_leaked: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
     rusd_session: AtomicU32::new(0),
+    vid_pte_clears: AtomicU64::new(0),
+    irq_readers: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
+
+/// Counts the PTEs in video memory of `gpu_id` that `nv_rs_uvm_hmm_clear_pte` clears; odd while a clear is under way.
+/// When it changes between the save and the restore of a sleep, the saved tables may still map a page that the kernel
+/// has taken back. Read without the RM API lock.
+pub(crate) fn vid_pte_clears(gpu_id: u32) -> &'static AtomicU64 {
+    static NO_GPU: AtomicU64 = AtomicU64::new(0);
+    SLOTS
+        .iter()
+        .find(|s| {
+            matches!(s.state.load(Ordering::Acquire), ACTIVE | SLEEPING) && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+        })
+        .map_or(&NO_GPU, |s| &s.vid_pte_clears)
+}
 /// The last RUSD session handed out: unique across links and GPUs, so a value read in one never matches another.
 static RUSD_SESSIONS: AtomicU32 = AtomicU32::new(0);
 
@@ -828,6 +854,7 @@ impl Slot {
 
     fn finish_teardown(&self, pci: usize, dsn: u64, dma_leaked: bool, pending_hbm: u32) {
         let quarantine = dma_leaked || pending_hbm != 0;
+        self.ev.store(ptr::null_mut(), Ordering::Relaxed);
         self.pci_token
             .store(if pending_hbm != 0 { pci } else { 0 }, Ordering::Relaxed);
         self.dsn
@@ -852,6 +879,7 @@ impl Slot {
     fn publish_booted(
         &self,
         gpu: *mut Ga10xGpu,
+        ev: *mut Events,
         pci: *mut c_void,
         dsn: u64,
         generation: u64,
@@ -859,6 +887,7 @@ impl Slot {
         debug_assert!(self.boot_publishable());
         self.pci_token.store(pci as usize, Ordering::Relaxed);
         self.dsn.store(dsn, Ordering::Relaxed);
+        self.ev.store(ev, Ordering::Relaxed);
         self.gpu.store(gpu, Ordering::Relaxed);
         unsafe {
             nv_rs_pci_store_u32_release_for_gen(pci, self.state.as_ptr(), ACTIVE, generation) == 0
@@ -896,6 +925,13 @@ impl Slot {
         }
         self.finish_teardown(0, 0, false, 0);
         true
+    }
+
+    fn drain_irq_readers(&self) {
+        let mut spins = 0u32;
+        while self.irq_readers.load(Ordering::SeqCst) != 0 {
+            crate::ga10x_events::spin_then_sleep_pause(&mut spins);
+        }
     }
 }
 
@@ -1025,6 +1061,12 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
+    /// BAR0 offset of the channel RAM of GR0's runlist (`gsp_device_info::gr0_chram_base`), 0 when unknown.
+    pub gr0_chram: u32,
+    /// GR0 got quiet for the sleep that begins (`nv_rs_ga10x_sleep_quiesce`), so its state may be saved.
+    pub sleep_ready: bool,
+    /// The programs' channels were stopped and are not known to run again: their BAR mappings stay away.
+    pub user_channels_off: bool,
     /// Parsed `NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE` (`0x2080_1112`) entries (engine type,
     /// runlist, PBDMA list) for GRCE partner & async copy-engine selection (`ga10x_kchan`).
     pub engines: [nv_rs_core::gpu::kchan::DeviceInfoEngine; 64],
@@ -2430,6 +2472,12 @@ impl Ga10xGpu {
     pub(crate) fn is_gb20x(&self) -> bool {
         self.boot_id().arch_family()
             == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2)
+    }
+
+    /// Whether the GSP-RM firmware family is Turing, where a channel's status register shows the running kernel.
+    pub(crate) fn turing(&self) -> bool {
+        // SAFETY: `gsp` is checked for null; the transport lives as long as this GPU's state.
+        !self.gsp.is_null() && unsafe { (*self.gsp).turing() }
     }
 
     /// Ensures GSP-RM's device-info table (`0x2080_1112`) has been queried into `self.engines`.
@@ -3959,6 +4007,12 @@ impl Ga10xGpu {
         let mut s =
             fw::parse_static_info_for_zero_fb(&b[..fw::static_info::BYTES], zero_fb_allowed)
                 .map_err(|_| EIO)?;
+        if !self.gsp.is_null() {
+            use fw::static_info::{FRTS_OFFSET, NON_WPR_HEAP_OFFSET};
+            let offsets = [NON_WPR_HEAP_OFFSET, FRTS_OFFSET].map(|at| fw::rd64(b, at).unwrap_or(0));
+            // SAFETY: the GSP state lives as long as `self`, and no reference to it is held here.
+            unsafe { (*self.gsp).wpr_offsets = offsets };
+        }
         if !self.is_gb20x() {
             s.pma = Default::default();
         }
@@ -4189,11 +4243,15 @@ impl Ga10xGpu {
             fw::zero(b);
             fw::wr32(b, 0, base).map_err(|_| EINVAL)?;
             self.internal_control(0x2080_1112, &mut b[..len])?;
+            let layout = nv_rs_core::gpu::gsp_device_info::PageLayout {
+                stride, entries_offset: entries_off, engine_offset: eng_off, runlist_offset: rl_off,
+            };
             let page = nv_rs_core::gpu::gsp_device_info::apply_runlist_page(
-                b, nv_rs_core::gpu::gsp_device_info::PageLayout {
-                    stride, entries_offset: entries_off, engine_offset: eng_off, runlist_offset: rl_off,
-                }, &mut self.runlist, &mut self.runlist_valid, &mut self.engines, &mut count,
+                b, layout, &mut self.runlist, &mut self.runlist_valid, &mut self.engines, &mut count,
             );
+            if let Some(base) = nv_rs_core::gpu::gsp_device_info::gr0_chram_base(b, layout, page.consumed) {
+                self.gr0_chram = base;
+            }
             if diagnostic {
                 if page.reported != page.consumed || page.missing_header_fields != 0
                     || page.incomplete_entries != 0 || page.wide_ids != 0
@@ -4312,9 +4370,294 @@ impl Ga10xGpu {
             hi | u64::from(hubs & 0xff) << 48 | u64::from(gen4) << 63,
         );
     }
+    /// Whether a channel of GR0's runlist keeps the engine busy (`NV_CHRAM_CHANNEL_ENG_BUSY`). Work that waits for a
+    /// semaphore does not. Without the address of the channel RAM the answer is yes. `seen` collects the status bits of
+    /// all channels.
+    #[inline(never)]
+    fn gr0_busy(&self, seen: &mut u32) -> bool {
+        const CHANNELS: u32 = 2048;
+        const ENG_BUSY: u32 = 1 << 11;
+        if self.gr0_chram == 0 {
+            return true;
+        }
+        let mut all = 0;
+        for i in 0..CHANNELS {
+            all |= self.mem.regs.rd(self.gr0_chram + 4 * i);
+        }
+        *seen |= all;
+        all & ENG_BUSY != 0
+    }
+
+    /// Waits, for at most 100 ms, until GR0 has run nothing for [`GR0_QUIET_NS`]. It got quiet before the freeze already;
+    /// work that came after that may need the CPU side of its program, which does not run now. A kernel that the pause interrupts for
+    /// longer than its time slice does not go on after it, with stock 580.196.07 neither. The programs cannot submit
+    /// anything meanwhile.
+    #[inline(never)]
+    fn wait_gr0_quiet(&self) -> bool {
+        let start = ga10x_gsp::now_ns();
+        let (mut quiet_from, mut seen, mut busy_scans, mut scans) = (start, 0u32, 0u64, 0u64);
+        loop {
+            let busy = self.gr0_busy(&mut seen);
+            let now = ga10x_gsp::now_ns();
+            scans += 1;
+            if busy {
+                quiet_from = now;
+                busy_scans += 1;
+            }
+            let quiet = now - quiet_from >= GR0_QUIET_NS;
+            if quiet || now - start >= 100_000_000 {
+                ga10x_gsp::note(
+                    self.pci,
+                    b"sleep: GR0 wait (us, scans, busy scans, all channel status bits seen)\0",
+                    (now - start) / 1000,
+                    scans,
+                    busy_scans,
+                    u64::from(seen),
+                );
+                return quiet;
+            }
+            ga10x_gsp::sleep_us(1000);
+        }
+    }
+
+    /// Stops or restarts the scheduling of every channel of a program, as stock does around a system sleep
+    /// (`rm_stop_user_channels`, `rm_restart_user_channels`: `NV2080_CTRL_CMD_FIFO_DISABLE_USERMODE_CHANNELS`).
+    /// Channels of the kernel side go on.
+    #[inline(never)]
+    pub(crate) fn pause_user_channels(&mut self, pause: bool) -> Result<(), i32> {
+        let (client, subdevice) = (self.mem.info.client, self.mem.info.subdevice);
+        let t0 = ga10x_gsp::now_ns();
+        if pause {
+            // SAFETY: only changes the mappings of the programs' files; the RM API lock is held.
+            unsafe { nv_rs_rmapi_pause_user_mappings(self.gpu_id, true) };
+            if !self.wait_gr0_quiet() {
+                // the kernel that the pause would interrupt may never go on
+                // SAFETY: as above
+                unsafe { nv_rs_rmapi_pause_user_mappings(self.gpu_id, false) };
+                return Err(ga10x_gsp::ETIMEDOUT);
+            }
+        }
+        self.user_channels_off = true;
+        let status = self.rm_control(client, subdevice, 0x2080_1117, &mut [u8::from(pause)]);
+        // A doorbell is lost while the channels are off, so the mappings return only when they are on again. A pause that
+        // failed may have stopped some.
+        let running = if pause {
+            status != Ok(0) && self.rm_control(client, subdevice, 0x2080_1117, &mut [0]) == Ok(0)
+        } else {
+            status == Ok(0)
+        };
+        if running {
+            self.user_channels_off = false;
+            // SAFETY: as above
+            unsafe { nv_rs_rmapi_pause_user_mappings(self.gpu_id, false) };
+        }
+        ga10x_gsp::note(
+            self.pci,
+            b"sleep: user channels (pause, status or errno, us)\0",
+            u64::from(pause),
+            status.map_or_else(|e| e as u64, u64::from),
+            (ga10x_gsp::now_ns() - t0) / 1000,
+            0,
+        );
+        if status? == 0 { Ok(()) } else { Err(EIO) }
+    }
+
+    /// Allocates what GSP-RM saves itself into, and what [`Self::sleep_register`] needs.
+    #[inline(never)]
+    fn sleep_allocate_gsp(&mut self, ids: [u32; 3], gcoff: bool, heap_end: u64) -> Result<ga10x_gsp::HeapRequest, i32> {
+        let [client, device, _] = ids;
+        // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when RTD3 GCOFF is supported,
+        // 615 only when it told GSP-RM to preserve it (`PRESERVE_VIDEO_MEM_ALLOCS`), which nvdriver does not
+        let mut store = [0u8; 80];
+        let ask = gcoff && !self.gmc();
+        if ask && self.rm_control_with_copyback(client, device, 0x0080_1306, &mut store)? != (0, true) {
+            return Err(EIO);
+        }
+        let comptag_bytes = fw::rd64(&store, 0).unwrap_or(0);
+        if comptag_bytes >= 1 << 30 {
+            return Err(EINVAL);
+        }
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held across the call.
+        let gsp = unsafe { &mut *self.gsp };
+        gsp.sleep_prepare(heap_end, comptag_bytes)?;
+        gsp.sleep_heap_request()
+    }
+
+    /// Tells GSP-RM where the save area is. `client` and `subdevice` are its internal ones, `object` a free handle for
+    /// the time of the call.
+    #[inline(never)]
+    fn sleep_register(
+        &mut self,
+        [client, subdevice, object]: [u32; 3],
+        request: &mut ga10x_gsp::HeapRequest,
+    ) -> Result<(), i32> {
+        use nv_rs_core::gpu::gsp_sleep;
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held across these calls.
+        let gsp = unsafe { &mut *self.gsp };
+        let registered = gsp.sleep_register_heap(client, subdevice, object, request);
+        if registered != Ok(0) {
+            // the reply may be what was lost
+            let _ = self.rm_free(client, subdevice, object);
+            return Err(registered.err().unwrap_or(EIO));
+        }
+        let mut params = gsp_sleep::fbsr_init_params(client, object, false, gsp.sleep_meta());
+        let init = self.rm_control(client, subdevice, gsp_sleep::CMD_FBSR_INIT, &mut params);
+        // GSP-RM holds its own reference from here (`_fbsrInitGsp` frees the object too)
+        let released = self.rm_free(client, subdevice, object);
+        let code = |r: Result<u32, i32>| r.map_or_else(|e| e as u64, u64::from);
+        ga10x_gsp::note(self.pci, b"sleep: FBSR_INIT, free (status or errno)\0", code(init), code(released), 0, 0);
+        if released != Ok(0) {
+            return Err(EBUSY); // the object is still there
+        }
+        if init? == 0 { Ok(()) } else { Err(EIO) }
+    }
+
+    /// [`Self::sleep_register`] once the GPU is up.
+    pub(crate) fn sleep_register_now(&mut self, request: &mut ga10x_gsp::HeapRequest) -> Result<(), i32> {
+        self.sleep_register([self.mem.info.client, self.mem.info.subdevice, 0xcaf0_0510], request)
+    }
+
+    /// [`Self::sleep_allocate_gsp`] before the freeze.
+    pub(crate) fn sleep_reserve_gsp(&mut self) -> Result<ga10x_gsp::HeapRequest, i32> {
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
+        if self.gsp.is_null() || !unsafe { (*self.gsp).sleep_supported() } {
+            return Err(EOPNOTSUPP);
+        }
+        let i = &self.mem.info;
+        self.sleep_allocate_gsp([i.client, i.device, i.subdevice], i.gcx.gcoff_rtd3, i.heap_limit + 1)
+    }
+
+    /// The counterpart of [`Self::sleep_reserve_gsp`] after the sleep. Not after a failed restore, whose GSP-RM may
+    /// still read the memory until the teardown.
+    pub(crate) fn sleep_release_gsp(&mut self) {
+        if !self.user_channels_off && !self.gsp.is_null() {
+            // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
+            unsafe { (*self.gsp).sleep_release() };
+        }
+    }
+
+    /// Stops or restarts the scheduling of the channels that still run, those of the kernel side
+    /// (`kfifoStateUnload_IMPL`, `kfifoStateLoad_IMPL`: `INTERNAL_FIFO_TOGGLE_ACTIVE_CHANNEL_SCHEDULING`).
+    pub(crate) fn sleep_kernel_channels(&mut self, stop: bool) -> Result<(), i32> {
+        let (client, subdevice) = (self.mem.info.client, self.mem.info.subdevice);
+        let status = self.rm_control(client, subdevice, 0x2080_0ac3, &mut [u8::from(stop)]);
+        ga10x_gsp::note(
+            self.pci,
+            b"sleep: kernel channels (stop, status or errno)\0",
+            u64::from(stop),
+            status.map_or_else(|e| e as u64, u64::from),
+            0,
+            0,
+        );
+        if status? == 0 { Ok(()) } else { Err(EIO) }
+    }
+
+    /// What the next save is for.
+    pub(crate) fn sleep_kind(&mut self, hibernate: bool) {
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
+        unsafe { (*self.gsp).sleep_kind(hibernate) };
+    }
+
+    /// GSP-RM saves itself and stops, or boots from there.
+    pub(crate) fn sleep_gsp(&mut self, stop: bool) -> Result<(), i32> {
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
+        let gsp = unsafe { &mut *self.gsp };
+        if stop { gsp.sleep_unload() } else { gsp.sleep_resume() }
+    }
+
+    /// The GPU of a kept session was powered on again, or that was tried.
+    pub(crate) fn sleep_powered_on(&mut self) {
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
+        unsafe { (*self.gsp).sleep_adopt_dma_generation() };
+    }
+
+    /// The pages in the kernel side's area that a copy engine changes when its channel leaves the engine: the instance
+    /// blocks and USERD of the kernel side's own channels, 0 for none.
+    pub(crate) fn sleep_channel_pages(&self) -> [u64; 4] {
+        let (inst, userd) = self.scrub.sleep_pages();
+        let ch = &self.uvm_kchan.ch;
+        [inst, userd, ch.inst, if ch.userd_sysmem { 0 } else { ch.userd & !0xfff }]
+    }
+
+    /// GSP-RM saves itself and boots from the save area, before the kernel side has any object in it.
+    #[inline(never)]
+    fn sleep_selftest(&mut self, info: &fw::StaticInfo) -> Result<(), i32> {
+        const MEMORY: u32 = 0xcaf0_0510;
+        // registered before the save and freed after it: GSP-RM knows it only if it restored its objects
+        const KEPT: u32 = MEMORY + 1;
+        let ids = [info.client, info.device, info.subdevice];
+        let prepared = self.sleep_allocate_gsp(ids, info.gcx.gcoff_rtd3, info.heap_limit + 1).and_then(|mut request| {
+            self.sleep_register([info.client, info.subdevice, MEMORY], &mut request)?;
+            Ok(request)
+        });
+        let mut request = match prepared {
+            Ok(request) => request,
+            Err(e) => {
+                ga10x_gsp::error(self.pci, b"sleep self-test: not prepared, skipped (errno)\0", e as u64, 0, 0, 0);
+                if e == EBUSY {
+                    return Err(e);
+                }
+                self.sleep_release_gsp();
+                return Ok(());
+            }
+        };
+        // SAFETY: `boot_rm` runs with a live GSP; no other reference to it is held across the call.
+        let kept = unsafe { &mut *self.gsp }.sleep_register_heap(info.client, info.subdevice, KEPT, &mut request);
+        if kept != Ok(0) {
+            let code = kept.map_or_else(|e| e as u64, u64::from);
+            ga10x_gsp::error(self.pci, b"sleep self-test: object not made, skipped (status or errno)\0", code, 0, 0, 0);
+            // the reply may be what was lost
+            let _ = self.rm_free(info.client, info.subdevice, KEPT);
+            self.sleep_release_gsp();
+            return Ok(());
+        }
+        // SAFETY: as above
+        let gsp = unsafe { &mut *self.gsp };
+        gsp.sleep_unload()?;
+        gsp.sleep_resume()?;
+        // 615 sends its static info only in the answer to GSP_INIT, which a resume does not repeat: nothing to compare
+        let compares = !self.gmc();
+        let same = !compares || {
+            let after = self.static_info()?;
+            (after.client, after.device, after.subdevice, after.heap_base, after.heap_limit)
+                == (info.client, info.device, info.subdevice, info.heap_base, info.heap_limit)
+        };
+        let freed = self.rm_free(info.client, info.subdevice, KEPT);
+        let code = freed.map_or_else(|e| e as u64, u64::from);
+        if compares {
+            ga10x_gsp::note(
+                self.pci,
+                b"sleep self-test: PASSED if 1, 0 (same static info, free of the object made before it)\0",
+                u64::from(same),
+                code,
+                0,
+                0,
+            );
+        } else {
+            ga10x_gsp::note(
+                self.pci,
+                b"sleep self-test: PASSED if 0 (free of the object made before it)\0",
+                code,
+                0,
+                0,
+                0,
+            );
+        }
+        if same && freed == Ok(0) {
+            self.sleep_release_gsp(); // as stock at the end of a resume (`gpuPowerManagementResume`)
+            Ok(())
+        } else {
+            Err(EIO)
+        }
+    }
+
     #[inline(never)]
     fn boot_rm(&mut self) -> Result<(), i32> {
         let info = self.static_info()?;
+        // SAFETY: reads a module parameter.
+        if unsafe { nv_rs_gsp_sleep_selftest() } {
+            self.sleep_selftest(&info)?;
+        }
         let mut pci = PciInfo::default();
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
             return Err(ENODEV);
@@ -5803,6 +6146,11 @@ impl Ga10xGpu {
         }
         ga10x_gsp::free(self.scratch);
         self.scratch = ptr::null_mut();
+        if self.user_channels_off {
+            // a pause that outlived a failed restore ends with the session
+            // SAFETY: only changes the mappings of the programs' files; the RM API lock is held.
+            unsafe { nv_rs_rmapi_pause_user_mappings(self.gpu_id, false) };
+        }
         (dma_leaked, pending_hbm_baseline)
     }
 
@@ -5857,6 +6205,20 @@ impl Ga10xGpu {
     }
 }
 
+impl Drop for Ga10xGpu {
+    fn drop(&mut self) {
+        // Defense-in-depth, mirroring the master's out-of-line `Heap<Events>` retain: `ev` is
+        // embedded, so its storage dies with this heap. If `nv_rs_irq_close` failed and left a
+        // live Linux IRQ handler registered, that handler's callback context points into this
+        // allocation; retain the whole `Ga10xGpu` heap instead of freeing it. Every free path
+        // (`end_with_restore`, `mark_suspend_teardown_skipped`) already cleared `Slot::ev` and
+        // completed `Slot::drain_irq_readers()` before dropping the heap.
+        if self.ev.has_live_irq() {
+            return;
+        }
+    }
+}
+
 // ---- the slot table ----
 
 /// The published GA10x GPU with the lowest PCI address: stock's `gpumgrGetGpu(0)` when one GPU is attached.
@@ -5879,6 +6241,310 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
         }
     }
     None
+}
+
+/// Executes `f(&Events)` locklessly for an active GA10x GPU without taking `nv_rs_rmapi_lock`.
+/// Safe against concurrent `end_with_restore`, `mark_suspend_teardown_skipped`, and
+/// `begin_sleep_save` via `Slot::irq_readers` using a Dekker/Store-Buffering `SeqCst` handshake
+/// (`irq_readers` <-> `state` + `ev`), loading `Slot::ev` directly without reading `Slot::gpu`
+/// or forming any reference into `Ga10xGpu`.
+pub(crate) fn with_active_events_irq<T>(
+    gpu_id: u32,
+    f: impl FnOnce(&crate::ga10x_events::Events) -> T,
+) -> Option<T> {
+    struct IrqReaderGuard(&'static Slot);
+    impl Drop for IrqReaderGuard {
+        fn drop(&mut self) {
+            self.0.irq_readers.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) != ACTIVE || s.gpu_id.load(Ordering::Relaxed) != gpu_id {
+            continue;
+        }
+        s.irq_readers.fetch_add(1, Ordering::SeqCst);
+        let _guard = IrqReaderGuard(s);
+        if s.state.load(Ordering::SeqCst) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
+            let ev_ptr = s.ev.load(Ordering::SeqCst);
+            if !ev_ptr.is_null() {
+                // SAFETY: The `SeqCst` Dekker handshake (`irq_readers.fetch_add(1, SeqCst)` before
+                // reading `state`, `gpu_id`, and `ev` vs storing `ENDING`/`SLEEPING` to `state`
+                // and clearing `ev` before spinning on `irq_readers.load(SeqCst) == 0` in
+                // `end_with_restore`, `mark_suspend_teardown_skipped`, and `begin_sleep_save`)
+                // ensures the `Ga10xGpu` heap holding the embedded `Events` at `ev_ptr` cannot be
+                // stopped or freed while `_guard` is alive (`Ga10xGpu::drop` retains the heap when
+                // a live Linux IRQ handler is left behind). Loading `s.ev` directly never touches
+                // `s.gpu` (`*mut Ga10xGpu`) and cannot alias `&mut Ga10xGpu` on another thread.
+                let ev = unsafe { &*ev_ptr };
+                return Some(f(ev));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn rearm_vblank_intr_irqsafe(gpu_id: u32, head: u32) -> i32 {
+    with_active_events_irq(gpu_id, |ev| {
+        crate::ga10x_events::rearm_vblank_intr_irqsafe(ev, head)
+    })
+    .unwrap_or(ENODEV)
+}
+
+/// How long GR0 has to run nothing to count as quiet.
+const GR0_QUIET_NS: u64 = 20_000_000;
+
+/// Before the kernel freezes the programs for a sleep: takes their BAR mappings away and waits until GR0 is quiet. Some
+/// kernels spin until the CPU side of their program writes a flag, so they end only while it still runs. When GR0 does
+/// not get quiet, the programs go on for a moment, for another try. False when no try worked in 5 s; the mappings are
+/// back then. The RM API lock is held only for a scan at a time, because the CPU side may need it.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_quiesce(gpu_id: u32) -> bool {
+    const TRY_NS: u64 = 300_000_000;
+    const ALL_NS: u64 = 5_000_000_000;
+    let start = ga10x_gsp::now_ns();
+    let (mut tries, mut seen) = (0, 0);
+    loop {
+        // SAFETY: only changes the mappings of the programs' files.
+        unsafe { nv_rs_rmapi_pause_user_mappings(gpu_id, true) };
+        tries += 1;
+        let begin = ga10x_gsp::now_ns();
+        let mut quiet_from = begin;
+        let mut now = begin;
+        while now - begin < TRY_NS {
+            {
+                let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+                let Some(g) = get(gpu_id) else {
+                    break;
+                };
+                if g.user_channels_off {
+                    return false; // left by a failed restore: not a state to save
+                }
+                let busy = g.gr0_busy(&mut seen);
+                now = ga10x_gsp::now_ns();
+                if busy {
+                    quiet_from = now;
+                } else if now - quiet_from >= GR0_QUIET_NS {
+                    ga10x_gsp::note(
+                        g.pci,
+                        b"sleep: GR0 quiet before the freeze (us, tries, all channel status bits seen)\0",
+                        (now - start) / 1000,
+                        tries,
+                        u64::from(seen),
+                        0,
+                    );
+                    g.sleep_ready = true;
+                    return true;
+                }
+            }
+            ga10x_gsp::sleep_us(1000);
+        }
+        // SAFETY: as above
+        unsafe { nv_rs_rmapi_pause_user_mappings(gpu_id, false) };
+        if ga10x_gsp::now_ns() - start >= ALL_NS {
+            let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+            if let Some(g) = get(gpu_id) {
+                ga10x_gsp::error(
+                    g.pci,
+                    b"sleep: GR0 stayed busy (tries, all channel status bits seen, channel RAM at)\0",
+                    tries,
+                    u64::from(seen),
+                    u64::from(g.gr0_chram),
+                    0,
+                );
+            }
+            return false;
+        }
+        ga10x_gsp::sleep_us(30_000);
+    }
+}
+
+/// Before the kernel freezes the programs for a sleep: allocates the system memory for [`nv_rs_ga10x_sleep_save`]; after
+/// it: frees what was not used. The caller keeps `gpu_id` bound to the driver.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_reserve(gpu_id: u32, reserve: bool) {
+    use crate::ga10x_scrub::sleep_copy;
+    if reserve { sleep_copy::reserve(gpu_id) } else { sleep_copy::unreserve(gpu_id) }
+}
+
+/// Whether the programs took more video memory since [`nv_rs_ga10x_sleep_reserve`] than it left room for, so that a sleep
+/// has to be refused, or it would end them. They are frozen.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_outgrown(gpu_id: u32) -> bool {
+    crate::ga10x_scrub::sleep_copy::outgrown(gpu_id)
+}
+
+/// Transitions `gpu_id`'s slot `ACTIVE -> SLEEPING` with `SeqCst` and drains all in-flight
+/// lockless `with_active_events_irq` readers before sleep save touches interrupts or powers
+/// down the GPU. Caller holds the RM API node lock.
+fn begin_sleep_save(gpu_id: u32) -> Option<(&'static Slot, &'static mut Ga10xGpu)> {
+    for s in SLOTS.iter() {
+        if s.gpu_id.load(Ordering::Acquire) != gpu_id {
+            continue;
+        }
+        if s.state
+            .compare_exchange(ACTIVE, SLEEPING, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok()
+        {
+            s.drain_irq_readers();
+            let p = s.gpu.load(Ordering::Relaxed);
+            if p.is_null() {
+                s.state.store(ACTIVE, Ordering::SeqCst);
+                return None;
+            }
+            // SAFETY: Caller holds `NodeLockGuard`; `s.state == SLEEPING` prevents concurrent
+            // `get()`, `with_active_events_irq()`, or `end()` access to `p`, and
+            // `drain_irq_readers()` ensured every prior lockless IRQ reader exited.
+            return Some((s, unsafe { &mut *p }));
+        }
+    }
+    None
+}
+
+/// Runs `save_fn` while `gpu_id`'s slot is `SLEEPING` with all lockless IRQ readers drained.
+/// Rolls the slot back to `ACTIVE` only if `save_fn` returns non-zero.
+fn run_sleep_save(gpu_id: u32, save_fn: impl FnOnce(&mut Ga10xGpu) -> i32) -> i32 {
+    let Some((s, g)) = begin_sleep_save(gpu_id) else {
+        return ga10x_gsp::ENODEV;
+    };
+    let rc = save_fn(g);
+    if rc != 0 {
+        s.state.store(ACTIVE, Ordering::SeqCst);
+    }
+    rc
+}
+
+/// Runs `wake_fn` while `gpu_id`'s slot stays `SLEEPING` (invisible to `with_active_events_irq`
+/// and `get`), then transitions `SLEEPING -> ACTIVE` only after `wake_fn` completes. When
+/// `wake_fn` fails (including `powered == false` on remove), marks `g.ev.set_sleep_quiesced(true)`
+/// before publishing `ACTIVE` so `ga10x::end` finds the slot while lockless VBLANK re-arm stays
+/// blocked (`ENODEV`) and never writes BAR0 on an unpowered or failed-restore GPU.
+fn run_sleep_restore(gpu_id: u32, wake_fn: impl FnOnce(&mut Ga10xGpu) -> i32) -> i32 {
+    for s in SLOTS.iter() {
+        if s.gpu_id.load(Ordering::Acquire) != gpu_id {
+            continue;
+        }
+        if s.state.load(Ordering::Acquire) != SLEEPING {
+            continue;
+        }
+        let p = s.gpu.load(Ordering::Relaxed);
+        if p.is_null() {
+            s.state.store(ACTIVE, Ordering::SeqCst);
+            return ga10x_gsp::ENODEV;
+        }
+        // SAFETY: Caller holds `NodeLockGuard`; `s.state == SLEEPING` ensures exclusive
+        // ownership of `p` with zero concurrent `get()` or `with_active_events_irq()` readers.
+        let g = unsafe { &mut *p };
+        let rc = wake_fn(g);
+        if rc != 0 {
+            g.ev.set_sleep_quiesced(true);
+        }
+        s.state.store(ACTIVE, Ordering::SeqCst);
+        return rc;
+    }
+    1
+}
+
+/// Before a system sleep: saves the video memory of `gpu_id` and GSP-RM's state to system memory. 0: the GPU may lose its
+/// power, and [`nv_rs_ga10x_sleep_restore`] has to follow. Otherwise a negative errno.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_save(gpu_id: u32, hibernate: bool) -> i32 {
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    run_sleep_save(gpu_id, |g| crate::ga10x_scrub::sleep_copy::sleep(g, hibernate))
+}
+
+/// After the sleep: 0 when the programs go on, 1 when `gpu_id` was not saved, else a negative errno: the GPU has to be
+/// torn down. `powered` is false when it could not be powered on.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_restore(gpu_id: u32, powered: bool) -> i32 {
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    run_sleep_restore(gpu_id, |g| crate::ga10x_scrub::sleep_copy::wake(g, powered))
+}
+
+/// After a sleep, also one that stopped early: the programs get their BAR mappings back, unless their channels are still
+/// off after a failed restore, where a doorbell would be lost. Then it returns false, and the teardown ends the pause.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_end(gpu_id: u32) -> bool {
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    if let Some(g) = get(gpu_id) {
+        g.sleep_ready = false;
+        if g.user_channels_off {
+            ga10x_gsp::error(g.pci, b"sleep: the programs' channels are still off, their GPU access stays blocked\0", 0, 0, 0, 0);
+            return false;
+        }
+    }
+    // SAFETY: only changes the mappings of the programs' files.
+    unsafe { nv_rs_rmapi_pause_user_mappings(gpu_id, false) };
+    true
+}
+
+/// Gives the saved state of a GPU up that does not power on; the GPU stays asleep.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_discard(gpu_id: u32) {
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    crate::ga10x_scrub::sleep_copy::discard(gpu_id);
+}
+
+/// Whether `gpu_id` sleeps with its state saved.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_asleep(gpu_id: u32) -> bool {
+    SLOTS
+        .iter()
+        .any(|s| s.state.load(Ordering::Acquire) == SLEEPING && s.gpu_id.load(Ordering::Relaxed) == gpu_id)
+}
+
+/// Whether GSP-RM can save its state on `gpu_id`, and nothing uses the GPU without the RM API node's lock, as the
+/// replayable fault service does (`uvm_r620_faults`, off by default).
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_supported(gpu_id: u32) -> bool {
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
+    get(gpu_id).is_some_and(|g| {
+        !g.gsp.is_null()
+            && unsafe { (*g.gsp).sleep_supported() }
+            && !crate::uvm_r620::published(g)
+    })
+}
+
+/// Whether the GSP-RM that the driver booted on `gpu_id` still runs. A GPU that lost its power or was reset meanwhile
+/// answers on BAR0 again, but its GSP core is stopped until the driver boots it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_gsp_alive(gpu_id: u32) -> bool {
+    #[cfg(not(test))]
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
+    get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).still_runs() })
+}
+
+/// The clock boosts of the programs on `gpu_id`, which stays on during a system sleep: takes them back (`asleep`), or
+/// asks for them again. A failure is only logged.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_perf_boosts(gpu_id: u32, asleep: bool) {
+    #[cfg(not(test))]
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    match get(gpu_id) {
+        Some(g) if asleep => crate::gsp_route::pause_perf_boosts(g),
+        Some(g) => crate::gsp_route::resume_perf_boosts(g),
+        None => {}
+    }
+}
+
+/// Whether `gpu_id` is published, as [`get`] finds it: false from the moment its end begins (`ENDING`, before its
+/// video memory and its record go), so a caller learns that without taking a reference to the record.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn published(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|s| {
+        s.state.load(Ordering::Acquire) == ACTIVE
+            && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+            && !s.gpu.load(Ordering::Relaxed).is_null()
+    })
 }
 
 /// A new RUSD session for `gpu_id`: its buffer was just linked to a GSP-RM, whose values replace any earlier ones.
@@ -6171,6 +6837,29 @@ pub(crate) fn gsp_enabled() -> bool {
     unsafe { nv_rs_ga10x_gsp_enabled() }
 }
 
+/// [`objs::sample_channels`] for every GPU; false when none has a channel. The caller holds the RM API node's lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_sample_channels() -> bool {
+    let mut any = false;
+    each_active(|g| {
+        let asleep = unsafe { nv_rs_pci_is_suspended(g.pci) };
+        any |= crate::ga10x_objects::sample_channels(g, asleep);
+    });
+    any
+}
+
+/// `f` with the id of every GPU that does not sleep. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn for_each_awake(f: impl Fn(u32)) {
+    // A free slot keeps the id of its last GPU, which may be in another one now.
+    for s in SLOTS.iter().filter(|s| s.state.load(Ordering::Acquire) == ACTIVE) {
+        let gpu = s.gpu_id.load(Ordering::Relaxed);
+        if get(gpu).is_some_and(|g| !unsafe { nv_rs_pci_is_suspended(g.pci) }) {
+            f(gpu);
+        }
+    }
+}
+
 /// Whether any GA10x GPU is published.
 pub(crate) fn any_active() -> bool {
     SLOTS
@@ -6359,7 +7048,10 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             // Adopt any unconfirmed teardown baseline before publishing ACTIVE so no queued
             // laptop TGP worker can inspect the GPU before its carried baseline is installed.
             h.get().adopt_pending_tgp_restore_locked();
-            if !slot.publish_booted(h.get(), pci, cur_dsn, suspend_gen) {
+            // The lockless IRQ readers' `Events` cache: a pointer into this `Ga10xGpu` heap,
+            // stored in the slot before it goes `ACTIVE` (cleared by the teardown paths).
+            let ev_ptr: *mut Events = &mut h.get().ev;
+            if !slot.publish_booted(h.get(), ev_ptr, pci, cur_dsn, suspend_gen) {
                 slot.retire_lost_boot(h, gpu_id, cur_dsn);
                 return Err(EIO);
             }
@@ -6441,6 +7133,31 @@ fn boot_zero_heap(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) -> bool {
         );
     }
     queued
+}
+
+/// The scrubber stops for this load: memory is zeroed when it is allocated.
+fn scrubber_off(gpu_id: u32, g: &mut Ga10xGpu) {
+    crate::ga10x_scrub::fail(g);
+    hold_if_unclean(gpu_id, g);
+    // SAFETY: the RM node lock is held, as for the scrubber's start.
+    unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+}
+
+/// After a system sleep that restored only the used memory: the free client heap has lost its zeros with the power, so
+/// they are queued again before a program can allocate from it. Without the scrubber memory is zeroed when it is
+/// allocated. The caller holds the RM node lock.
+#[inline(never)]
+pub(crate) fn zero_heap_after_sleep(g: &mut Ga10xGpu) {
+    let gpu_id = g.gpu_id;
+    // SAFETY: the caller's lock.
+    let armed = unsafe {
+        crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id);
+        crate::rmapi_node::ga10x_scrub_armed(gpu_id)
+    };
+    let (base, last) = (g.mem.client_base, g.mem.client_last);
+    if armed && !boot_zero_heap(gpu_id, g, base, last) {
+        scrubber_off(gpu_id, g);
+    }
 }
 
 /// Arms scrub-on-free, then queues the zero of the free client heap once per load, once
@@ -6662,11 +7379,13 @@ fn end_with_restore(
             continue;
         }
         if s.state
-            .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
+            .compare_exchange(ACTIVE, ENDING, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok()
         {
             unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
-            let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+            s.ev.store(ptr::null_mut(), Ordering::SeqCst);
+            let p = s.gpu.swap(ptr::null_mut(), Ordering::SeqCst);
+            s.drain_irq_readers();
             // `ga10x::get(gpu_id)` can no longer return `p`. Drain every in-flight
             // lock-decoupled fast semsurf pin on `gpu_id` BEFORE `Heap::from_raw(p)`
             // tears down or frees `Ga10xGpu`.
@@ -6766,11 +7485,13 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             continue;
         }
         if s.state
-            .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(ACTIVE, ENDING, Ordering::SeqCst, Ordering::Acquire)
             .is_ok()
         {
             unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
-            let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+            s.ev.store(ptr::null_mut(), Ordering::SeqCst);
+            let p = s.gpu.swap(ptr::null_mut(), Ordering::SeqCst);
+            s.drain_irq_readers();
             // Drain every in-flight lock-decoupled fast semsurf pin on `gpu_id` before
             // quarantining/retiring `Ga10xGpu`.
             crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
@@ -6915,6 +7636,8 @@ fn with_test_control_gpu_in_slot<T>(
     gsp: &mut Ga10xGsp,
     run: impl FnOnce() -> T,
 ) -> T {
+    // SAFETY: `Ga10xGpu` is valid all-zero (the embedded `Events` included: atomics, null
+    // pointers, integer primitives).
     let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
     let mut scratch = std::vec![0; SCRATCH_BYTES];
     let gpu = device.get();
@@ -6925,13 +7648,18 @@ fn with_test_control_gpu_in_slot<T>(
     struct ActiveSlot(&'static Slot);
     impl Drop for ActiveSlot {
         fn drop(&mut self) {
-            self.0.gpu.store(ptr::null_mut(), Ordering::Relaxed);
+            self.0.state.store(ENDING, Ordering::SeqCst);
+            self.0.ev.store(ptr::null_mut(), Ordering::SeqCst);
+            self.0.gpu.store(ptr::null_mut(), Ordering::SeqCst);
+            self.0.drain_irq_readers();
             self.0.state.store(FREE, Ordering::Release);
         }
     }
     let slot = &SLOTS[slot_idx];
     assert_eq!(slot.state.load(Ordering::Acquire), FREE);
     let _active = ActiveSlot(slot);
+    let ev_ptr: *mut Events = &mut gpu.ev;
+    slot.ev.store(ev_ptr, Ordering::Relaxed);
     slot.gpu.store(gpu, Ordering::Relaxed);
     slot.gpu_id.store(gpu_id, Ordering::Relaxed);
     slot.state.store(ACTIVE, Ordering::Release);
@@ -6943,6 +7671,7 @@ fn with_test_control_gpu_in_slot<T>(
 #[cfg(test)]
 pub(crate) fn set_gsp_slot_for_test(gpu_id: u32, clean_stop: bool) {
     let slot = &SLOTS[0];
+    slot.ev.store(ptr::null_mut(), Ordering::Relaxed);
     slot.gpu.store(ptr::null_mut(), Ordering::Relaxed);
     slot.gpu_id.store(gpu_id, Ordering::Relaxed);
     slot.pci_token.store(0, Ordering::Relaxed);
@@ -6976,12 +7705,14 @@ pub(crate) fn with_two_test_control_gpus<T>(
 #[cfg(test)]
 pub(crate) fn reset_slots_for_test() {
     for s in SLOTS.iter() {
+        s.ev.store(ptr::null_mut(), Ordering::Relaxed);
         s.gpu.store(ptr::null_mut(), Ordering::Relaxed);
         s.gpu_id.store(0, Ordering::Relaxed);
         s.pci_token.store(0, Ordering::Relaxed);
         s.dsn.store(0, Ordering::Relaxed);
         s.dma_leaked.store(false, Ordering::Relaxed);
         s.pending_hbm_baseline.store(0, Ordering::Relaxed);
+        s.irq_readers.store(0, Ordering::Relaxed);
         s.state.store(FREE, Ordering::Release);
     }
     cleanup_pending_tgp_restores_for_test();
@@ -6995,6 +7726,85 @@ mod tests {
         nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
+
+    #[test]
+    fn events_is_embedded_and_drained_before_end_drop() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        let gpu_id = 0x0007_0205u32;
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            with_test_control_gpu_in_slot(0, gpu_id, gsp, || {
+                let g = get(gpu_id).unwrap();
+                let gpu_addr = g as *mut Ga10xGpu as usize;
+                let gpu_end = gpu_addr + core::mem::size_of::<Ga10xGpu>();
+                let ev_addr = &g.ev as *const Events as usize;
+                assert!(
+                    ev_addr >= gpu_addr && ev_addr < gpu_end,
+                    "Events ({ev_addr:#x}) must live embedded inside Ga10xGpu [{gpu_addr:#x}..{gpu_end:#x})"
+                );
+                // While `&mut Ga10xGpu` from `get()` is live, `with_active_events_irq` borrows
+                // `&Events` directly from `Slot::ev` without touching `Slot::gpu`.
+                let irq_ev_addr = with_active_events_irq(gpu_id, |ev| ev as *const Events as usize);
+                assert_eq!(irq_ev_addr, Some(ev_addr));
+                // Confirm `g` remains usable after concurrent lockless `&Events` borrow.
+                assert_eq!(g.gpu_id, gpu_id);
+            });
+        });
+
+        // Verify `end_with_restore` clears `Slot::ev`, drains active IRQ readers, and only then
+        // drops `Ga10xGpu` (with its embedded `Events`).
+        // SAFETY: `Ga10xGpu` is valid all-zero.
+        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let gpu = device.get();
+        gpu.gpu_id = gpu_id;
+        let ev_addr = &mut gpu.ev as *mut Events as usize;
+        let gpu_raw = device.into_raw();
+        SLOTS[0].ev.store(ev_addr as *mut Events, Ordering::Relaxed);
+        SLOTS[0].gpu.store(gpu_raw, Ordering::Relaxed);
+        SLOTS[0].gpu_id.store(gpu_id, Ordering::Relaxed);
+        SLOTS[0].state.store(ACTIVE, Ordering::Release);
+
+        let reader_entered = AtomicBool::new(false);
+        let release_reader = AtomicBool::new(false);
+        let end_finished = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let addr = with_active_events_irq(gpu_id, |ev| {
+                    reader_entered.store(true, Ordering::Release);
+                    while !release_reader.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    assert!(!end_finished.load(Ordering::Acquire));
+                    ev as *const Events as usize
+                });
+                assert_eq!(addr, Some(ev_addr));
+            });
+            while !reader_entered.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let ender = scope.spawn(|| {
+                let rc = end_with_restore(gpu_id, false, |_, _| true);
+                end_finished.store(true, Ordering::Release);
+                rc
+            });
+            while SLOTS[0].state.load(Ordering::SeqCst) != ENDING
+                || !SLOTS[0].ev.load(Ordering::SeqCst).is_null()
+            {
+                std::thread::yield_now();
+            }
+            assert!(!end_finished.load(Ordering::Acquire));
+            assert!(with_active_events_irq(gpu_id, |_| 1u32).is_none());
+            release_reader.store(true, Ordering::Release);
+            reader.join().unwrap();
+            assert_eq!(ender.join().unwrap(), Ok(()));
+        });
+        assert!(SLOTS[0].ev.load(Ordering::SeqCst).is_null());
+        assert!(SLOTS[0].gpu.load(Ordering::SeqCst).is_null());
+        assert_eq!(SLOTS[0].irq_readers.load(Ordering::SeqCst), 0);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+        reset_slots_for_test();
+    }
 
     #[test]
     fn gr_header_probe_keeps_default_for_a_short_success_reply() {

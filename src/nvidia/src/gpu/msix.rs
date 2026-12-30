@@ -6,6 +6,11 @@ use nv_rs_abi::NvStatus;
 
 const KEY: &[u8] = b"EnableMSI";
 
+/// `NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK`: bit 0 set once FWSEC lets software read `GFW_BOOT`.
+pub const GFW_BOOT_PLM: u32 = 0x11_8128;
+/// `NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT`: bits 7:0 are 0xff when the boot after a reset has completed.
+pub const GFW_BOOT: u32 = 0x11_8234;
+
 /// Effective load-time EnableMSI for the retained PCI function. The global
 /// option parser updates the named module parameter before writing it to RM.
 /// The per-device parser writes registry keys whose lookup folds ASCII case.

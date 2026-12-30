@@ -13,6 +13,7 @@ use crate::dma::LinuxDma;
 use crate::ga10x::{is_ga10x_ambiguous_staged, Ga10xGpu};
 use crate::ga10x_gsp::{self, DmaBuf, EBUSY, EINVAL, ENOMEM, ENOSPC};
 use crate::kernel_vec::KernelVec;
+use nv_rs_core::gpu::channel_idle::Activity;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gsp_xid::ChannelProcess;
 use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
@@ -166,6 +167,8 @@ struct Chan {
     /// The client's memory objects GSP-RM has the addresses of: USERD (`hUserdMemory[0]`) and the error notifier
     /// (`hObjectError` backing memory, 0 = none). The channel goes before either of them (`channel_using_memory`).
     userd_pa: u64,
+    /// `userd_pa` is in video memory, not a system address.
+    userd_vram: bool,
     userd_mem: u32,
     err_mem: u32,
     /// Original `NV01_CONTEXT_DMA` (`0x0002`) handle and monotonic `gpu::Table` entry identity
@@ -191,6 +194,11 @@ struct Chan {
     /// (VEID) `subctx`, the share's id (`pKernelCtxShareApi->pShareData->subctxId`).
     in_subctx: bool,
     subctx: u32,
+    /// What [`sample_channels`] last saw of this channel.
+    activity: Activity,
+    /// A free arrived while UVM still retained the channel; the release completes when the last retain is unpinned.
+    /// Nothing defers a free in this tree yet, so it stays false.
+    free_deferred: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1469,9 +1477,11 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.err_size = 0;
     c.notif_index = 0;
     c.userd_pa = 0;
+    c.userd_vram = false;
     c.alloc_seq = 0;
     c.privileged = false;
     c.host_retired = false;
+    c.free_deferred = false;
     c.alloc_pending = false;
     c.userd_mem = 0;
     c.err_mem = 0;
@@ -1991,6 +2001,9 @@ pub(crate) fn channel_alloc(
         c.alloc_pending = pending;
         c.in_subctx = subctx.is_some();
         c.subctx = subctx.unwrap_or(0);
+        c.userd_vram = userd_vram;
+        c.activity = Activity::new(ga10x_gsp::now_ns());
+        c.free_deferred = false;
         g.objs.chan_mem_add(client, userd_mem);
         g.objs.chan_mem_add(client, bound_err_mem);
         g.objs.note_chan_used(slot);
@@ -2859,6 +2872,46 @@ fn reconcile_pending_channel(g: &mut Ga10xGpu, client: u32, object: u32) -> Resu
 }
 
 // ---- channel queries and controls the kernel side answers ----
+/// Notes what every channel of the GPU does now, for [`program_idle`]; false without any channel. With `asleep` it
+/// reads nothing: a later sample still sees what changed. The caller holds the RM API node's lock.
+/// shortcut: Turing only. Ampere and later have the busy bit in `NV_CHRAM_CHANNEL`, which is not measured yet: there
+/// every program counts as in use and its memory stays.
+pub(crate) fn sample_channels(g: &mut Ga10xGpu, asleep: bool) -> bool {
+    if asleep {
+        return g.objs.active_channels().iter().any(|c| c.handle != 0 && !c.free_deferred);
+    }
+    let readable = |v: &u32| *v != u32::MAX && *v >> 20 != 0xbad;
+    let (now, turing, regs) = (ga10x_gsp::now_ns(), g.turing(), g.mem.regs);
+    let mut any = false;
+    for c in g.objs.chan[..g.objs.chan_end].iter_mut().filter(|c| c.handle != 0 && !c.free_deferred) {
+        any = true;
+        let status = (crate::rmapi_engine::CCSR_BASE + 4) as u32 + 8 * c.chid;
+        let status = if turing { regs.try_rd(status).ok().filter(readable) } else { None };
+        // Without a GP_PUT that can be read, the program is neither idle nor in use.
+        let readable_put = status.is_some() && c.userd_vram;
+        let put = readable_put.then(|| g.mem.try_rd32(c.userd_pa + crate::ga10x_scrub::USERD_GPPUT_OFF).ok()).flatten();
+        c.activity.sample(now, put.filter(readable), status);
+    }
+    any
+}
+
+/// Whether every channel of the process `pid` and of its RM client `client` was idle in the last [`sample_channels`].
+/// False without any: libcuda may be making a context, whose buffers must stay.
+pub(crate) fn program_idle(g: &Ga10xGpu, client: u32, pid: u32) -> bool {
+    let mut own = program_channels(g, client, pid).peekable();
+    own.peek().is_some() && own.all(|c| c.activity.is_idle())
+}
+
+/// Whether a channel of [`program_idle`]'s program was seen in use. One that could not be read was not.
+pub(crate) fn program_in_use(g: &Ga10xGpu, client: u32, pid: u32) -> bool {
+    program_channels(g, client, pid).any(|c| c.activity.is_in_use())
+}
+
+fn program_channels(g: &Ga10xGpu, client: u32, pid: u32) -> impl Iterator<Item = &Chan> {
+    let of_program = move |c: &&Chan| c.handle != 0 && !c.free_deferred && (c.client == client || c.process.pid == pid);
+    g.objs.active_channels().iter().filter(of_program)
+}
+
 /// A channel of `client` whose USERD or error notifier is the client's memory object `memory`: `(channel, group)`.
 pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Option<(u32, u32)> {
     g.objs.find_channel_using_memory(client, memory)

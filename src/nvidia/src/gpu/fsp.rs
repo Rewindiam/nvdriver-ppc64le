@@ -300,6 +300,14 @@ pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Resu
     wr64(out, 48, libos_dma)
 }
 
+/// Turns the message of a normal boot into that of a resume from a system sleep: FRTS is part of what GSP-RM saved, so
+/// FSP must not make a new one (`kgspBootstrap_GH100`, boot modes other than normal).
+pub fn cot_packet_for_resume(packet: &mut [u8]) -> Result<()> {
+    let p = span_mut(packet, 8, COT_BYTES)?;
+    wr64(p, 24, 0)?;
+    wr32(p, 32, 0)
+}
+
 /// `kmemsysProgramSysmemFlushBuffer_GB10B`.
 pub fn program_sysmem_flush(
     io: &mut impl RegisterIo,

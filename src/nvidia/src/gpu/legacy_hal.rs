@@ -121,10 +121,13 @@ impl LegacyHal {
 /// Maxwell (`GM107`..`GM206`) & Pascal (`GP100`..`GP108`) chip identification
 /// and HAL capability profiles.
 pub mod chip {
-    use super::MAXWELL_PASCAL_PROFILES;
+    use super::{KEPLER_PROFILES, MAXWELL_PASCAL_PROFILES};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ChipId {
+        Gk104,
+        Gk106,
+        Gk107,
         Gm107,
         Gm108,
         Gm200,
@@ -139,6 +142,13 @@ pub mod chip {
     }
 
     impl ChipId {
+        /// Kepler GK10x (`PMC_BOOT_42` arch `0x0e`, impls 4/6/7). These parts
+        /// predate the 580.178.04 baseline; identity/classes come from 470.256.02
+        /// and the pre-GSP boot path refuses them with `-EOPNOTSUPP`.
+        pub const fn is_kepler(self) -> bool {
+            matches!(self, Self::Gk104 | Self::Gk106 | Self::Gk107)
+        }
+
         pub const fn is_maxwell(self) -> bool {
             matches!(
                 self,
@@ -164,6 +174,7 @@ pub mod chip {
         /// Per-chip pre-GSP firmware pack name for Maxwell/Pascal bring-up.
         pub const fn firmware_pack_name(self) -> &'static str {
             match self {
+                Self::Gk104 | Self::Gk106 | Self::Gk107 => "kepler.fw",
                 Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => "gm20x.fw",
                 Self::Gp100 => "gp100.fw",
                 Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => "gp10x.fw",
@@ -174,6 +185,9 @@ pub mod chip {
         /// Names the `request_firmware` path and `tools/extract_gv100_firmware.py`.
         pub const fn missing_firmware_log(self) -> &'static [u8] {
             match self {
+                Self::Gk104 | Self::Gk106 | Self::Gk107 => {
+                    b"pre-gsp firmware: Kepler GK10x has no 580.178.04 pack; the 470.256.02 HAL port has not landed, so first open is refused with -EOPNOTSUPP before firmware is requested\0"
+                }
                 Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => {
                     b"pre-gsp firmware: nvidia-rs/580.178.04/gm20x.fw failed; extract with tools/extract_gv100_firmware.py --family gm20x, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
                 }
@@ -191,6 +205,8 @@ pub mod chip {
         /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
         pub const fn acr_firmware_bundles(self) -> Option<(u32, u32)> {
             match self {
+                // Kepler GK10x: ACR/SEC2 absent on GK107 (470 REA B3); no 580 pack.
+                Self::Gk104 | Self::Gk106 | Self::Gk107 => None,
                 Self::Gm107 | Self::Gm108 => None,
                 Self::Gm200 | Self::Gm204 | Self::Gm206 => Some((0x0114_32b8, 0x0114_3200)),
                 Self::Gp100 => Some((0x0114_3290, 0x0114_31b8)),
@@ -277,15 +293,21 @@ pub mod chip {
             }
             i += 1;
         }
+        let mut i = 0;
+        while i < KEPLER_PROFILES.len() {
+            let p = &KEPLER_PROFILES[i];
+            if p.arch == arch && p.impl_id == impl_id {
+                return Some(p);
+            }
+            i += 1;
+        }
         None
     }
 
     /// Decode `NV_PMC_BOOT_0` (`0x000000`) / `NV_PMC_BOOT_42` (`0x0000a8`) into a
-    /// Maxwell/Pascal profile. On Maxwell/Pascal, `boot_0[28:24]` is arch (`0x11`/`0x12`/`0x13`)
-    /// and `boot_0[23:20]` is impl; when `boot_42` is populated, `boot_42[28:24]` / `[23:20]`
-    /// carry the same fields.
     pub fn profile_for_pmc_boot(boot0: u32, boot42: u32) -> Option<&'static ChipProfile> {
-        let word = if (boot42 >> 24) & 0x1f != 0 {
+        let readable = boot42 != u32::MAX && (boot42 >> 20) != 0xbad;
+        let word = if readable && (boot42 >> 24) & 0x1f != 0 {
             boot42
         } else {
             boot0
@@ -300,6 +322,13 @@ pub mod chip {
         while i < MAXWELL_PASCAL_PROFILES.len() {
             if MAXWELL_PASCAL_PROFILES[i].id == id {
                 return &MAXWELL_PASCAL_PROFILES[i];
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < KEPLER_PROFILES.len() {
+            if KEPLER_PROFILES[i].id == id {
+                return &KEPLER_PROFILES[i];
             }
             i += 1;
         }

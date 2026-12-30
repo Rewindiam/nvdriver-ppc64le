@@ -5,6 +5,7 @@
 //! the report is diagnostic, not a hardware compatibility or admission decision.
 use super::kchan::DeviceInfoEngine;
 use crate::le::get;
+use crate::uvm::r620_nonreplay::ENGINE_DATA_CHRAM_PRI_BASE;
 
 #[derive(Clone, Copy)]
 pub struct PageLayout {
@@ -95,6 +96,24 @@ pub fn apply_runlist_page(
         valid[t] = true;
     }
     summary
+}
+
+/// BAR0 offset of the channel RAM of GR0's runlist (`ENGINE_INFO_TYPE_CHRAM_PRI_BASE`), when one of the first
+/// `consumed` entries of the page is GR0: of the last one, whose runlist [`apply_runlist_page`] keeps as well.
+/// `engineData` begins the entry, and the index is the same in 580, 615, 620 and 621.
+pub fn gr0_chram_base(bytes: &[u8], layout: PageLayout, consumed: u32) -> Option<u32> {
+    const GR0: u32 = 1; // RM_ENGINE_TYPE_GR0
+    let word = |i: usize, offset: usize| {
+        let entry = layout
+            .stride
+            .checked_mul(i)?
+            .checked_add(layout.entries_offset)?;
+        get::u32(bytes, entry.checked_add(offset)?)
+    };
+    let gr0 = (0..consumed as usize)
+        .rev()
+        .find(|&i| word(i, layout.engine_offset) == Some(GR0))?;
+    word(gr0, 4 * ENGINE_DATA_CHRAM_PRI_BASE)
 }
 
 #[cfg(test)]
