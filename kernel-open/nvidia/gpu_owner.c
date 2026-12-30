@@ -302,9 +302,9 @@ module_param(gp100_pmu_hold_s, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_hold_s, "With gp100_pmu_step=15 only, seconds the card stays at rung gp100_pmu_point after the bring-up before the driver walks it back down to the first point on its own (unbind or remove walks down sooner); 0 = walk down at once; at most 3600 (default: 90)");
 unsigned int nv_rs_gp100_pmu_hold_s(void) { return gp100_pmu_hold_s; }
 
-static unsigned int gp100_pmu_idle_s;
+static unsigned int gp100_pmu_idle_s = 30;
 module_param(gp100_pmu_idle_s, uint, 0400);
-MODULE_PARM_DESC(gp100_pmu_idle_s, "With the card's built-in plan held (gp100_pmu_perf) only, seconds without work on any engine (GR busy, or any FIFO engine busy or switching context; read only) before the driver moves the card to NVIDIA's own idle point (rung 0, 405 MHz) through the application clock limit's checked move, and back to the plan's point (or the application clock limit's, the lower) as soon as work is seen, looking every 100 ms; 0 = off; at most 3600 (default: 0)");
+MODULE_PARM_DESC(gp100_pmu_idle_s, "With the card's built-in plan held (gp100_pmu_perf) only, seconds without work on any engine (GR busy, or any FIFO engine busy or switching context; read only) before the driver moves the card to NVIDIA's own idle point (rung 0, 405 MHz) through the application clock limit's checked move, and back to the plan's point (or the application clock limit's, the lower) as soon as work is seen, looking every 100 ms; 0 = off; at most 3600 (default: 30)");
 unsigned int nv_rs_gp100_pmu_idle_s(void) { return gp100_pmu_idle_s; }
 static unsigned int gp100_idle_wake_alloc = 1;
 module_param(gp100_idle_wake_alloc, uint, 0400);

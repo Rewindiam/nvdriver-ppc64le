@@ -4093,13 +4093,20 @@ impl Rtos {
         self.idle_look(guard)
     }
 
+    /// `idle_look`'s gate: the look is live while the plan is held, an idle threshold is set
+    /// (the threshold itself is `gp100_idle::after_ms` of `gp100_pmu_idle_s`, and `idle_off`
+    /// clears it for the rest of the hold), and the card's built-in plan is present.
+    pub(crate) const fn idle_live(holding: bool, idle_after_ms: u64, has_plan: bool) -> bool {
+        holding && idle_after_ms != 0 && has_plan
+    }
+
     /// One look for work (`gp100_idle::look`: GR status, then `ENGINE_STATUS` of every engine
     /// in the device info; reads only; with `gp100_idle_wake_alloc` a compute client start since
     /// the last look counts as work too), with idle clocks on and the plan held. Notes `IDLE`
     /// and `WOKE` when the state changes; true then.
     #[inline(never)]
     fn idle_look(&mut self, guard: &mut LockedGpuRegisters) -> bool {
-        if !self.holding || self.idle_after_ms == 0 || self.plan.is_none() {
+        if !Self::idle_live(self.holding, self.idle_after_ms, self.plan.is_some()) {
             return false;
         }
         if self.idle_engines == NO_ENGINES {
@@ -5608,5 +5615,22 @@ impl pmu_fbq::Io for FbqIo<'_, '_> {
             u32::from(message[5]) << 8 | u32::from(message[6]),
         );
         Ok(NvStatus::OK)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rtos;
+
+    /// `idle_look`'s gate: holding, an idle threshold and the card's built-in plan, all three
+    /// at once. Without a plan the look is false even while holding: idle clocks exist only
+    /// under a plan (`gp100_pmu_idle_s` is read against `plan.is_some()` at the hold's start).
+    #[test]
+    fn the_idle_look_needs_holding_a_threshold_and_a_plan() {
+        assert!(Rtos::idle_live(true, 30_000, true));
+        assert!(!Rtos::idle_live(false, 30_000, true));
+        assert!(!Rtos::idle_live(true, 0, true));
+        assert!(!Rtos::idle_live(true, 30_000, false));
+        assert!(!Rtos::idle_live(false, 0, false));
     }
 }
