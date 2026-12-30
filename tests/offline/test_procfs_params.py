@@ -1,8 +1,11 @@
 """/proc/driver/nvidia/params, warnings/README and patches/README text against goldens.
 
 Compiles tests/procfs-params/fixture.c, which renders kernel-open/nvidia/procfs_params.h on the host.
-params-stock-580.golden is stock 580.196.07's params with default options [O]; with nvdriver's options
-set to the same meaning, nvdriver's text may differ from it only in ModifyDeviceFiles (procfs_params.h).
+params-stock-580.golden is stock 580.196.07's params with default options [O], params-stock-615.golden stock
+615.71.09's [O] (RTX 4090 desktop, nvdiag 39). params-stock-620.golden is derived from 615's with the two table
+changes of 620.85.02's nv-reg.h (EnableUserNUMAManagement renamed EnableNUMA, EnablePCIeErrorRecovery = 1 added
+after EnablePCIERelaxedOrderingMode), which 621.73.03 keeps [D]. With nvdriver's options set to the same meaning,
+nvdriver's text may differ from each only in ModifyDeviceFiles (procfs_params.h).
 """
 from pathlib import Path
 import re
@@ -14,6 +17,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 GOLD = ROOT / "tests/procfs-params"
 BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
+SUBPROCESS_TIMEOUT = 60
 
 
 @unittest.skipUnless(shutil.which("cc"), "requires cc")
@@ -22,16 +26,25 @@ class ProcfsParams(unittest.TestCase):
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
         cls.fixture = Path(cls._tmp.name) / "fixture"
-        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                        str(GOLD / "fixture.c"), "-o", str(cls.fixture)], check=True)
+        subprocess.run(
+            ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+             str(GOLD / "fixture.c"), "-o", str(cls.fixture)],
+            check=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
 
     @classmethod
     def tearDownClass(cls):
         cls._tmp.cleanup()
 
-    def render(self, mode):
-        return subprocess.run([str(self.fixture), mode], check=True,
-                              capture_output=True, text=True).stdout
+    def render(self, *args):
+        return subprocess.run(
+            [str(self.fixture), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        ).stdout
 
     def golden(self, name):
         return (GOLD / name).read_text()
@@ -51,6 +64,19 @@ class ProcfsParams(unittest.TestCase):
         self.assertEqual(keep(ours), keep(stock))
         # 35 nv_parms DWORDs, then the 7 string parameters
         self.assertEqual(len(ours), 42)
+
+    def test_params_follow_the_driver_profile(self):
+        keep = lambda lines: [l for l in lines if not l.startswith("ModifyDeviceFiles: ")]
+        for profile, gold, dwords in (("615", "params-stock-615.golden", 39), ("620", "params-stock-620.golden", 40),
+                                      ("621", "params-stock-620.golden", 40)):
+            with self.subTest(profile=profile):
+                stock = self.golden(gold).splitlines()
+                ours = self.render(f"stock-options-{profile}").splitlines()
+                self.assertIn("ModifyDeviceFiles: 1", stock)
+                self.assertIn("ModifyDeviceFiles: 0", ours)
+                self.assertEqual(keep(ours), keep(stock))
+                # the nv_parms DWORDs, then 8 string parameters (RegistryBinaryFilePerDevice is new in 615)
+                self.assertEqual(len(ours), dwords + 8)
 
     def test_readmes(self):
         self.assertEqual(self.render("warnings-readme"), self.golden("warnings-README.golden"))
@@ -81,12 +107,7 @@ class ProcfsParams(unittest.TestCase):
             ("0660", "1000", "44", "0600"),
         ]
         for cfg, uid, gid, expected in cases:
-            got = subprocess.run(
-                [str(self.fixture), "devnode-mode", cfg, uid, gid],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
+            got = self.render("devnode-mode", cfg, uid, gid).strip()
             self.assertEqual(got, expected, f"mode={cfg} uid={uid} gid={gid}")
 
         rmapi_src = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text(encoding="utf-8")
@@ -168,6 +189,7 @@ class ProcfsParams(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                check=False,
                 timeout=5,
             )
             lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []

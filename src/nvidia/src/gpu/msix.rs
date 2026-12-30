@@ -60,8 +60,8 @@ pub fn admit<I: Io>(
 
     let mut progress = 0;
     for _ in 0..0x802 {
-        progress = if io.read32(0x118128)? & 1 != 0 {
-            io.read32(0x118234)? as u8
+        progress = if io.read32(GFW_BOOT_PLM)? & 1 != 0 {
+            io.read32(GFW_BOOT)? as u8
         } else {
             0
         };

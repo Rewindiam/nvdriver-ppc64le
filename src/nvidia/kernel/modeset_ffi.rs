@@ -835,6 +835,15 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
 /// Bitmask for `NvRsKmsGpuCaps::rm_abi_flags`: active RM interface is GMCAPI/R620+.
 pub const NV_RS_KMS_ABI_FLAG_GMC: u32 = 1 << 0;
 
+/// The KMS ABI version of `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko` (`NV_RS_KMS_ABI_VERSION`
+/// in `nv_rs_kms_abi.h`). The gate is C-side: `nv_rs_kms_get_ops_v2` compares it against the caller's
+/// (`nvidia_rs_modeset.c`). Run19: the tree had only the GMC flag — the version pair was missing.
+pub const NV_RS_KMS_ABI_VERSION: u32 = 8;
+
+/// The heads of a `struct nv_rs_kms_head_commit` (`NV_RS_KMS_MAX_HEADS` in `nv_rs_kms_abi.h`);
+/// `head_commit.head` is an index into them, not an ABI version.
+pub const NV_RS_KMS_MAX_HEADS: u32 = 4;
+
 /// Per-GPU display & memory-layout capabilities exposed to standalone
 /// `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko` (matching 580.178.04 DRM/KAPI).
 #[repr(C)]
@@ -1209,6 +1218,57 @@ pub struct NvRsModesetVramAlloc {
     pub bar1_mappable: u8,
     pub pad: [u8; 6],
 }
+
+/// One KMS memory object of `nvidia_rs_modeset.ko`, owned entirely C-side
+/// (`struct nv_rs_kms_memory`, `nv_rs_kms_abi.h`:191-215; embedded in `struct nv_rs_kms_mem_entry`
+/// of `nvidia_rs_modeset.c`). A typed mirror for analysis and tests: Rust reaches the fields only
+/// through the scalar FFI out-parameters (`nv_rs_modeset_query_rm_mem`,
+/// `nv_rs_modeset_acquire_rm_sysmem_pages_v2` writes `pages`/`page_count`/`size`/`cpu_cache`/
+/// `sysmem_pin_token` C-side; `nv_rs_modeset_gsp_bind_ctxdma` lands in `rm_ctxdma_handle`) and never
+/// dereferences the structure by address, so no consumer depends on the offsets below.
+///
+/// The prefix up to `bar1_cookie` is asserted (48 bytes on LP64). The fields after `bar1_lock` carry
+/// target-dependent sizes (`struct mutex`, `struct list_head`): the placeholders keep the field
+/// order and types, but the tail offsets must be checked against pahole on server 123 before anything
+/// reads them by address.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NvKmsMemory {
+    pub handle_id: u64,
+    pub size: u64,
+    pub page_count: u32,
+    pub block_linear: u8,
+    pub compressible: u8,
+    pub is_vidmem: u8,
+    pub no_scanout: u8,
+    pub vram_offset: u64,
+    pub vram_token: u64,
+    pub bar1_phys: u64,
+    pub bar1_cookie: u64,
+    /// `struct mutex bar1_lock` — target-dependent size, opaque placeholder.
+    pub bar1_lock: [u8; 0],
+    pub bar1_revoked: bool,
+    pub bar1_zap_done: bool,
+    /// `struct mutex bar1_revoke_lock` — target-dependent size, opaque placeholder.
+    pub bar1_revoke_lock: [u8; 0],
+    /// `struct list_head bar1_revokers` — two pointers on LP64.
+    pub bar1_revokers: [u64; 2],
+    pub rm_mem_handle: u32,
+    pub rm_ctxdma_handle: u32,
+    pub sysmem_pin_token: u64,
+    /// `struct page **pages`.
+    pub pages: *mut *mut core::ffi::c_void,
+    pub cpu_cache: u32,
+    /// `void *kmap_addr`.
+    pub kmap_addr: *mut core::ffi::c_void,
+    pub refcount: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<u64>() == 8);
+    assert!(core::mem::offset_of!(NvKmsMemory, bar1_lock) == 56);
+    assert!(core::mem::offset_of!(NvKmsMemory, bar1_cookie) == 48);
+};
 
 /// Allocates a contiguous VRAM scanout buffer out of `ControlNode.classes.memory` on `gpu_id`.
 ///

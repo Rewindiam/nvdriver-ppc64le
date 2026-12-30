@@ -5292,6 +5292,26 @@ pub(crate) fn with_uvm_backing<T>(
     }
 }
 
+/// `run` with the RM API node lock and `nv_rs_uvm_lock` held, both taken in RM lock order and waiting for a managed
+/// mmap (`nv_rs_uvm_lock_both`, uvm_node.c): for a change the managed mappings must see whole. `run` reaches the live
+/// engines through short borrows ([`with_live_engines_locked`]), none held across a mapping, whose TLB flushes reach
+/// them too.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn with_uvm_backing_and_uvm_lock<T>(run: impl FnOnce() -> T) -> T {
+    unsafe extern "C" {
+        fn nv_rs_uvm_lock_both();
+        fn nv_rs_uvm_unlock_both();
+    }
+    // SAFETY: process context with neither lock held (callers release theirs first), which may sleep; both are held
+    // until the unlock.
+    unsafe {
+        nv_rs_uvm_lock_both();
+        let result = run();
+        nv_rs_uvm_unlock_both();
+        result
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_rm_space_id(client: u32, handle: u32) -> u64 {
     unsafe { RMAPI_NODE_PTR.as_ref() }.map_or(0, |node| node.classes.space_id_of(client, handle))
@@ -5599,6 +5619,64 @@ pub(crate) unsafe fn gpu_replayable_fault_buffer_enabled(gpu_id: u32) -> bool {
 pub(crate) unsafe fn gpu_replayable_fault_buffer_enabled(_gpu_id: u32) -> bool {
     false
 }
+
+/// `nvUvmInterfaceOwnPageFaultIntr` for `gpu_id`: a take (`own`) maps the managed pages that nvidia_rs left to its own
+/// fault service (`map`, `uvm_node::map_managed_for_take`), since stock nvidia-uvm.ko cannot service those faults. It
+/// maps them once nothing else can refuse the take any more ([`LiveEnginePool::prepare_fault_intr_take`]), so a take
+/// that is refused for the ring has mapped none. A take of an interrupt that stock already owns changes nothing: each
+/// managed mmap since the first take mapped its own pages, and what that take left out stays with the fault poll
+/// worker. `map` runs with no borrow of the live engines held, since its TLB flushes reach them. Caller holds the RM
+/// API node lock and `nv_rs_uvm_lock` ([`with_uvm_backing_and_uvm_lock`]), both across the whole change.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn change_fault_intr_owner(
+    gpu_id: u32,
+    own: bool,
+    map: impl FnOnce() -> crate::uvm_node::TakeBackfill,
+) -> Result<(), NvStatus> {
+    use crate::uvm_node::TakeBackfill;
+    if !own {
+        // SAFETY: the caller holds the RM API node lock, and no other borrow of the engines is live.
+        return unsafe { with_live_engines_locked(|engines| engines.set_fault_intr_owner(gpu_id, false)) };
+    }
+    // SAFETY: as above; the borrow ends with the call, before `map` runs.
+    if !unsafe { with_live_engines_locked(|engines| engines.prepare_fault_intr_take(gpu_id)) }? {
+        return Ok(());
+    }
+    let backfill = map();
+    if backfill == TakeBackfill::Failed {
+        return Err(nv_rs_core::uvm::status::NO_MEMORY);
+    }
+    // SAFETY: as above, a new borrow after `map` returned.
+    unsafe {
+        with_live_engines_locked(|engines| {
+            engines.set_fault_intr_owner(gpu_id, true)?;
+            if backfill == TakeBackfill::Partial {
+                engines.owe_take_backfill(gpu_id);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A fault poll pass: for each GPU whose take still owes managed pages ([`LiveEnginePool::owed_take_backfills`]),
+/// `backfill(gpu_id)` maps them and answers whether all are mapped now; those GPUs owe nothing more
+/// ([`LiveEnginePool::take_backfill_done`]). `backfill` runs with no borrow of the live engines held, since its TLB
+/// flushes reach them. Caller holds the RM API node lock and `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retry_take_backfills(mut backfill: impl FnMut(u32) -> bool) {
+    // SAFETY: the caller holds the RM API node lock, which serializes every access to `LIVE_ENGINES`; the borrow
+    // ends with the call.
+    let owed = unsafe { (*ptr::addr_of!(LIVE_ENGINES)).owed_take_backfills() };
+    for &gpu in &owed.gpus[..owed.len] {
+        if backfill(gpu) {
+            // SAFETY: as above, a new borrow after `backfill` returned.
+            unsafe { (*ptr::addr_of_mut!(LIVE_ENGINES)).take_backfill_done(gpu) };
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn retry_take_backfills(_backfill: impl FnMut(u32) -> bool) {}
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn service_replayable_faults(
@@ -6298,6 +6376,10 @@ unsafe fn rc_recover_fault_inner(
     expected_runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
+    // Carried from the export (run19): the master's inner reads these in the MMU_NACK drop/wait and
+    // ended-run stale guards; the tree's guards are the deferred master-sync (R3 map).
+    fault_word: u32,
+    restarts: u64,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -6545,6 +6627,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
     diag_out: *mut u32,
     retry_out: *mut bool,
 ) -> u32 {
+    /// What a debugger session reads for an Xid 31 of this path, which has no INFO word: the same
+    /// for every fault. Laid out as `kgmmuGetFaultInfoFromFaultPckt_GV100` (open-gpu-kernel-modules)
+    /// does: valid (31), HUB client (20), atomic access (19:16), replayable (7), no PDE (4:0).
+    const NO_MMU_FAULT_INFO: u32 = 0x8012_0080;
     if !retry_out.is_null() {
         // SAFETY: caller passed an optional writable `bool` out-pointer.
         unsafe { ptr::write(retry_out, false) };
@@ -6571,6 +6657,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             0,
             inst_ptr,
             xid_code,
+            NO_MMU_FAULT_INFO,
+            0,
             ch_out,
             tsg_out,
             diag_out,
@@ -6625,6 +6713,25 @@ pub unsafe extern "C" fn nv_rs_rmapi_has_ready_cancelled() -> bool {
     }
 }
 
+/// Whether the take of any GPU still owes managed pages ([`retry_take_backfills`]): the fault worker asks before it
+/// drops that reason to run.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock`, serializing all `LIVE_ENGINES` access.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_owes_take_backfill() -> bool {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        // SAFETY: caller holds `nv_rs_rmapi_node_lock`, serializing `LIVE_ENGINES`.
+        unsafe { (*ptr::addr_of!(LIVE_ENGINES)).owed_take_backfills().len != 0 }
+    }
+}
+
 /// Clears `fault_rc_queued` on terminal RC worker abandonment (caller holds `nv_rs_rmapi_lock`).
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -6658,6 +6765,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
     runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
+    // The INFO word for Xid 31 and the warp ESR SM for Xid 13; the other Xids do not use it. The C
+    // caller passes warp_esr here; the tree's inner does not read it yet — the master's MMU_NACK
+    // drop/wait and ended-run stale paths are the deferred master-sync — see run19 R3.
+    fault_word: u32,
+    // The GPU's restart count at the fault — slot->restarts on the C side. Carried like fault_word;
+    // the master's restarted_since and error_of_ended_run guards read it — the tree's do not yet.
+    restarts: u64,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -6671,6 +6785,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             runtime_gen,
             inst_ptr,
             xid_code,
+            fault_word,
+            restarts,
             ch_out,
             tsg_out,
             diag_out,
@@ -6688,6 +6804,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             runtime_gen,
             inst_ptr,
             xid_code,
+            fault_word,
+            restarts,
             ch_out,
             tsg_out,
             diag_out,

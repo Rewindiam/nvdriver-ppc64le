@@ -653,7 +653,6 @@ struct DeviceSlot {
     session_handle: u64,
     gpu_index: usize,
     retiring: bool,
-    owns_page_fault_intr: bool,
     prefetch_faults_enabled: bool,
 }
 
@@ -1306,7 +1305,6 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     session_handle: session,
                     gpu_index,
                     retiring: false,
-                    owns_page_fault_intr: false,
                     prefetch_faults_enabled: false,
                 });
                 return Ok(handle);
@@ -1529,15 +1527,14 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         })
     }
 
-    /// `nvUvmInterfaceOwnPageFaultIntr` (`nv_uvm_interface.c:832-846`).
-    pub fn own_page_fault_intr(&mut self, device: u64, own: bool) -> NvStatus {
-        for d in self.devices.iter_mut().flatten() {
-            if d.handle == device {
-                d.owns_page_fault_intr = own;
-                return NvStatus::OK;
-            }
-        }
-        NV_ERR_INVALID_OBJECT_HANDLE
+    /// `nvUvmInterfaceOwnPageFaultIntr` (`nv_uvm_interface.c:832-846`). Returns the device's GPU id, whose ring
+    /// the caller hands over (`kgmmuChangeReplayableFaultOwnership_GV100` acts per GPU and keeps the owner there,
+    /// in `uvmSharedIntrRmOwnsMask`, not per device).
+    pub fn own_page_fault_intr(&self, device: u64) -> Result<u32, NvStatus> {
+        Ok(self
+            .device_gpu(device)
+            .map_err(|_| NV_ERR_INVALID_OBJECT_HANDLE)?
+            .gpu_id)
     }
 
     /// `nvUvmInterfaceGetP2PCaps` (`nv_uvm_interface.c:379-398`).
@@ -4808,7 +4805,11 @@ mod tests {
             reg.get_nvlink_info(d0).unwrap().b_nvlink_recovery_enabled,
             0
         );
-        assert_eq!(reg.own_page_fault_intr(d0, true), NvStatus::OK);
+        assert_eq!(reg.own_page_fault_intr(d0), Ok(7));
+        assert_eq!(
+            reg.own_page_fault_intr(0x5555),
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        );
 
         // P2P NVLink2 caps between two V100s.
         let link = PeerLink {

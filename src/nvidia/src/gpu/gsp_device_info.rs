@@ -145,6 +145,38 @@ mod tests {
     }
 
     #[test]
+    fn the_channel_ram_of_gr0_is_found_in_every_release() {
+        // entry sizes of 580, 615 and 620.85/621
+        for stride in [100, 104, 108] {
+            let layout = PageLayout {
+                stride,
+                entries_offset: 12,
+                engine_offset: 8,
+                runlist_offset: 12,
+            };
+            let mut bytes = vec![0; 12 + 3 * stride];
+            for (i, engine, chram) in [(0, 9, 0x111_0000), (1, 1, 0x222_0000), (2, 10, 0x333_0000)]
+            {
+                fw::wr32(&mut bytes, 12 + i * stride + 8, engine).unwrap();
+                fw::wr32(&mut bytes, 12 + i * stride + 56, chram).unwrap();
+            }
+            assert_eq!(gr0_chram_base(&bytes, layout, 3), Some(0x222_0000));
+            assert_eq!(gr0_chram_base(&bytes, layout, 1), None);
+            assert_eq!(gr0_chram_base(&bytes[..12 + stride + 56], layout, 3), None);
+            // GR0 twice: the runlist and the channel RAM come from the same entry
+            for (i, runlist) in [(0, 5), (1, 6), (2, 7)] {
+                fw::wr32(&mut bytes, 12 + i * stride + 12, runlist).unwrap();
+            }
+            fw::wr32(&mut bytes, 4, 3).unwrap();
+            fw::wr32(&mut bytes, 12 + 2 * stride + 8, 1).unwrap();
+            let (mut map, mut valid) = ([0; 64], [false; 64]);
+            project(&bytes, stride, &mut map, &mut valid);
+            assert_eq!(map[1], 7);
+            assert_eq!(gr0_chram_base(&bytes, layout, 3), Some(0x333_0000));
+        }
+    }
+
+    #[test]
     fn selected_layout_preserves_full_topology_and_projection() {
         for (stride, eng, rl) in [(100, 8, 12), (104, 12, 16), (108, 16, 20)] {
             let mut bytes = vec![0; 12 + 2 * stride];
