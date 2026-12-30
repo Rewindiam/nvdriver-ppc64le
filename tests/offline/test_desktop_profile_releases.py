@@ -90,6 +90,49 @@ class DesktopProfileReleaseTests(unittest.TestCase):
                 self.assertIn(f"'{release}' is not supported", r.stderr)
                 self.assertIn("615.71.09 620.85.02", r.stderr)
 
+    def test_without_a_registry_the_core_decides(self):
+        """A checkout without the profile sources (scripts run against installed modules) takes a release of the
+        profile form as it is and leaves the decision to nv_rs_check_core_profile; anything else is still refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            none = {"NV_RS_PROFILE_RS": str(Path(tmp) / "absent.rs")}
+            for env, profile_dir in [(none, Path(tmp) / "absent")]:
+                r = _bash(
+                    'nv_rs_desktop_release test-kernel && printf "%s %s\\n" "$NV_RS_RELEASE" "$NV_RS_FORM"',
+                    profile_dir=profile_dir,
+                    env={**env, "NV_RS_DRIVER_VERSION": "621.73.03"},
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.split(), ["621.73.03", "621"])
+                self.assertIn("no driver profile sources", r.stderr)
+                for release in ["621", "621.73", "621.73.03.1"]:
+                    r = _bash(
+                        "nv_rs_desktop_release test-kernel",
+                        profile_dir=profile_dir,
+                        env={**env, "NV_RS_DRIVER_VERSION": release},
+                    )
+                    self.assertEqual(r.returncode, 1, release)
+                    self.assertIn(f"'{release}' is not supported", r.stderr)
+
+    def test_half_of_the_profile_sources_is_read_as_it_is(self):
+        """Only a checkout without both the registry and the profile directory leaves the decision to the core: with
+        one of them there, the registry decides, and a release it does not offer is refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = _fake_profiles(Path(tmp), ["615.71.09"])
+            cases = [
+                # the registry without its directory, and the directory without its registry
+                ({"NV_RS_PROFILE_RS": str(Path(tmp) / "profile.rs")}, Path(tmp) / "absent"),
+                ({"NV_RS_PROFILE_RS": str(Path(tmp) / "absent.rs")}, d),
+            ]
+            for env, profile_dir in cases:
+                r = _bash(
+                    "nv_rs_desktop_release test-kernel",
+                    profile_dir=profile_dir,
+                    env={**env, "NV_RS_DRIVER_VERSION": "621.73.03"},
+                )
+                self.assertEqual(r.returncode, 1, (env, profile_dir))
+                self.assertIn("'621.73.03' is not supported", r.stderr)
+                self.assertNotIn("no driver profile sources", r.stderr)
+
     def test_a_profile_file_the_registry_does_not_declare_is_not_compiled_in(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = _fake_profiles(Path(tmp), ["615.71.09", "620.85.02"], unregistered=["999.1.1"])
@@ -192,6 +235,52 @@ class DesktopProfileReleaseTests(unittest.TestCase):
             self.assertEqual(r.stdout.split(), ["620", "620.85.02"])
             r = _bash(f'NV_RS_BOOT_HOOK="{hook}"\nnv_rs_hook_differs 620 620.85.02')
             self.assertEqual(r.returncode, 1, r.stderr)
+
+    def test_a_running_core_differs_by_the_profile_it_was_loaded_with(self):
+        # A running Stage 2 is only restored on a core of the same form; its own modules are the same for every one.
+        with tempfile.TemporaryDirectory() as tmp:
+            param = Path(tmp) / "ga10x_gsp_rm"
+            for loaded, gsp, form, release, rc in (
+                (None, None, "580", "580.178.04", 1),
+                (None, None, "615", "615.71.09", 0),
+                ("580", "Y", "580", "580.196.07", 1),
+                ("580", "Y", "615", "615.71.09", 0),
+                # empty selects 580, as profile::request() reads it
+                ("", "Y", "580", "580.178.04", 1),
+                (" ", "Y", "580", "580.178.04", 1),
+                ("", "Y", "615", "615.71.09", 0),
+                ("615.71.09", "Y", "615", "615.71.09", 1),
+                ("615.71.09", None, "615", "615.71.09", 1),
+                ("615.71.09", "Y", "615", "615.71.10", 0),
+                ("615.71.09", "Y", "620", "620.85.02", 0),
+                ("615.71.09", "Y", "580", "580.178.04", 0),
+                # without the GA10x GSP path the module keeps 580 whatever ga10x_gsp_rm says
+                ("615.71.09", "N", "615", "615.71.09", 0),
+                ("615.71.09", "N", "580", "580.178.04", 1),
+                ("auto", "Y", "615", "615.71.09", 0),
+            ):
+                with self.subTest(loaded=loaded, gsp=gsp, release=release):
+                    for path, value in ((param, loaded), (Path(tmp) / "ga10x_gsp", gsp)):
+                        path.unlink(missing_ok=True)
+                        if value is not None:
+                            path.write_text(value + "\n")
+                    r = _bash(f'nv_rs_running_core_differs {form} {release}', env={"NV_RS_MODULE_PARAMS_DIR": tmp})
+                    self.assertEqual(r.returncode, rc, r.stderr)
+                    self.assertEqual(r.stderr, "")
+
+    def test_a_core_whose_parameters_cannot_be_read_differs_from_every_form(self):
+        for unreadable, other in (("ga10x_gsp_rm", ("ga10x_gsp", "Y")), ("ga10x_gsp", ("ga10x_gsp_rm", "615.71.09"))):
+            with self.subTest(unreadable=unreadable), tempfile.TemporaryDirectory() as tmp:
+                # there, but no read of it succeeds, for root neither
+                (Path(tmp) / unreadable).mkdir()
+                (Path(tmp) / other[0]).write_text(other[1] + "\n")
+                for form, release in (("580", "580.178.04"), ("615", "615.71.09")):
+                    r = _bash(
+                        f'nv_rs_running_core_differs {form} {release} && echo "${{RUNNING_RM}}"',
+                        env={"NV_RS_MODULE_PARAMS_DIR": tmp},
+                    )
+                    self.assertEqual((r.returncode, r.stderr), (0, ""))
+                    self.assertIn("cannot be read", r.stdout)
 
     def test_only_a_profile_form_needs_the_release_firmware(self):
         stub = "fw_file_exists() { return 1; }\n"

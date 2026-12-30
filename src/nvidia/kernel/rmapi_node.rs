@@ -362,6 +362,16 @@ pub(crate) unsafe fn ga10x_forget_heap_zeroed(gpu_id: u32) {
     }
 }
 
+/// `memory::Table::used_video_backings`.
+///
+/// # Safety
+/// The caller holds the RM API node's lock, and no exclusive reference to the node.
+#[cfg(not(any(test, nv_rs_edu_guest)))]
+pub(crate) unsafe fn ga10x_used_video_backings() -> usize {
+    // SAFETY: the node stays while the lock is held, and the caller has no exclusive reference to it.
+    unsafe { RMAPI_NODE_PTR.as_ref() }.map_or(0, |node| node.classes.memory.used_video_backings())
+}
+
 /// The used video memory of a GPU (`memory::Table::visit_used_video`): it allocates nothing. False: no node, or the
 /// walk ended early.
 ///
