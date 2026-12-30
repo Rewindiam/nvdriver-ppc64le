@@ -14108,11 +14108,12 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_gv100_unchanged() {
         (rc, params[3], params[4])
     };
     let mut p100 = Gp100Subdevice::new();
-    // Unread InfoROM: everything N/A, no GV100 constants.
+    // Unread InfoROM: everything N/A, no GV100 constants. 0x14b without a file system answers
+    // NOT_SUPPORTED as stock does; OBJECT_NOT_FOUND stays for a tag the file system does not hold.
     assert_eq!(board(&mut p100).0, status::NOT_SUPPORTED.0);
     assert_eq!(image(&mut p100).0, status::NOT_SUPPORTED.0);
-    assert_eq!(object(&mut p100, b"ECC").0, status::OBJECT_NOT_FOUND.0);
-    assert_eq!(object(&mut p100, b"OBD").0, status::OBJECT_NOT_FOUND.0);
+    assert_eq!(object(&mut p100, b"ECC").0, status::NOT_SUPPORTED.0);
+    assert_eq!(object(&mut p100, b"OBD").0, status::NOT_SUPPORTED.0);
 
     p100.facts().gp100_inforom = Some(Box::leak(Box::new(gp100_test_inforom_owned())));
     let (rc, params) = board(&mut p100);
@@ -14139,6 +14140,44 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_gv100_unchanged() {
     assert_eq!(image(&mut v100).0, status::NOT_SUPPORTED.0);
     assert_eq!(object(&mut v100, b"ECC"), (status::OK.0, 5, 0));
     assert_eq!(object(&mut v100, b"OBD"), (status::OK.0, 1, 1));
+}
+
+/// `0x208f1105` on the diag object: stock's two answers (`_nv022589rm`, run offline: result 2 or 3, second word 0)
+/// where the InfoROM read decided on the P100-16 GB, and the fixed refusal everywhere else. This tree's guard is
+/// `gp100_pcie_16gb_inforom` (GP100, 10de:15f8 only), so the P4 and V100 — which stage5's broader `flash_inforom`
+/// lets answer 2/3 — keep the refusal until that port.
+#[test]
+fn inforom_checksum_validation_answers_only_what_the_read_decided() {
+    let leak = |checksums_ok| {
+        let mut ir = *gp100_test_inforom();
+        ir.checksums_ok = checksums_ok;
+        &*Box::leak(Box::new(ir))
+    };
+    // A Tesla P100, then a P4, a V100, a GM107 and a GA102.
+    for (boot0, pci, read) in [
+        (0x1300_00a1, 0x15f8_10de, true),
+        (0x1340_00a1, 0x1bb3_10de, false),
+        (0x1400_00a1, 0x1db5_10de, false),
+        (0x1170_00a2, 0x1380_10de, false),
+        (0x1720_00a1, 0x2204_10de, false),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let parent = sub.subdevice;
+        let (rc, diag) = alloc(&mut sub.node, &sub.who, parent, CLASS_SUBDEVICE_DIAG, &[]);
+        assert_eq!(rc, 0, "{pci:#x}");
+        for (ok, result) in [(Some(true), 2), (Some(false), 3), (None, 0)] {
+            sub.facts().gp100_inforom = Some(leak(ok));
+            let mut params = std::vec![0xaau8; 8];
+            let rc = sub.control_on(diag, 0x208f_1105, &mut params);
+            let want = match ok {
+                Some(_) if read => (0, std::vec![result, 0, 0, 0, 0, 0, 0, 0]),
+                _ => (0x56, std::vec![0xaa; 8]),
+            };
+            assert_eq!((rc, params), want, "{pci:#x} {ok:?}");
+            let short = sub.control_on(diag, 0x208f_1105, &mut std::vec![0; 4]);
+            assert_ne!(short, 0, "{pci:#x} {ok:?}");
+        }
+    }
 }
 
 /// FNV-1a (64-bit) of `bytes`: the tests below compare whole answers with NVIDIA's recorded
@@ -16640,10 +16679,11 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
     assert_eq!(before.0, status::NOT_SUPPORTED.0);
     assert_eq!(before.2, status::NOT_SUPPORTED.0);
     // A Tesla P100 reads its object versions from the InfoROM flash file system, so an
-    // unread InfoROM answers N/A rather than falling back to another chip's flat-object table.
+    // unread InfoROM answers N/A — NOT_SUPPORTED as stock does without one — rather than
+    // falling back to another chip's flat-object table.
     assert_eq!(
         object(&mut with(None), b"ECC"),
-        (status::OBJECT_NOT_FOUND.0, 0, 0),
+        (status::NOT_SUPPORTED.0, 0, 0),
         "GP100 object versions come from its own flash file system"
     );
 
