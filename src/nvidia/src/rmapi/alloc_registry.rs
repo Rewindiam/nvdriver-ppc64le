@@ -2274,7 +2274,7 @@ mod tests {
     #[test]
     fn file_mapping_ledger_enforces_one_shot_publish_and_clean_release() {
         let mut slots = [None; 4];
-        assert!(FileMappingLedger::insert_alloc(&mut slots, 0x10, 0xaa00, 3, 1, 0).is_ok());
+        assert!(FileMappingLedger::insert_alloc(&mut slots, 0x10, 0xaa00, 3, 1, 0, 0x1000).is_ok());
         // Second publish on same file owner is rejected as already-in-use (Err(true)).
         assert_eq!(
             FileMappingLedger::insert_io(&mut slots, 0x10, 0xf000, 0x1000, 3, 2),
@@ -3872,6 +3872,7 @@ impl FileMappingLedger {
         page_index: u64,
         protection: u32,
         caching: u32,
+        area_size: u64,
     ) -> Result<(), bool> {
         if owner == 0 || alloc_ptr == 0 {
             return Err(false);
@@ -3885,7 +3886,7 @@ impl FileMappingLedger {
             alloc_ptr,
             page_index,
             io_phys: 0,
-            io_bytes: 0,
+            io_bytes: area_size,
             protection,
             caching,
             is_io: false,

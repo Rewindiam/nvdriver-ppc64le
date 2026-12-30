@@ -8997,6 +8997,29 @@ mod tests {
         );
     }
 
+    /// The runtime-suspend decision reads the parked-worker flag after the references, and the
+    /// C side hands the flag over: `nv_rs_gpu_owner_runtime_pm_parked(owner)` inside
+    /// `nv_rs_pmops_runtime_suspend`.
+    #[test]
+    fn runtime_suspend_reads_the_parked_worker_flag() {
+        let pci = include_str!("../../../../kernel-open/nvidia/pci_driver.c");
+        let suspend = glue_fn(pci, "static int nv_rs_pmops_runtime_suspend(");
+        assert!(suspend.contains("nv_rs_gpu_owner_runtime_pm_parked(owner)"));
+        // The parked flag is read after the references, so a worker that retires in between
+        // cannot have an external lease discounted in its place.
+        let gpu = include_str!("../../kernel/gpu.rs");
+        let decide = glue_fn(gpu, "fn nv_rs_gpu_pm_runtime_suspend(");
+        assert_glue_order(
+            decide,
+            [
+                "(*storage).lifetime",
+                "(*worker_parked).load(",
+                "effective_runtime_suspend_refs(",
+            ],
+            1,
+        );
+    }
+
     #[test]
     fn gsp_dynamic_bar1_teardown_avoids_lost_gpu_mmio_and_releases_on_all_pm_paths() {
         let mem = include_str!("../../kernel/ga10x_mem.rs");
