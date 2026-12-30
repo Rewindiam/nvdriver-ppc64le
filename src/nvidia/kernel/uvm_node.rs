@@ -2906,6 +2906,21 @@ fn takes_owner_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
     tree.active && tree.owner == owner && tree.hold.takes_new_mappings() && !tree.vid_lost
 }
 
+/// Whether a program with an open UVM file has a working GPU VA space on `gpu_id`.
+///
+/// # Safety
+/// Caller holds `nv_rs_uvm_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_gpu_has_va_space(gpu_id: u32) -> bool {
+    unsafe { gpu_has_va_space((*ptr::addr_of!(PAGE_TREES)).as_slice(), gpu_id) }
+}
+
+fn gpu_has_va_space(trees: &[SysmemPageTree], gpu_id: u32) -> bool {
+    trees
+        .iter()
+        .any(|tree| tree.gpu_id == gpu_id && tree.owner != KEPT_OWNER && takes_owner_mappings(tree, tree.owner))
+}
+
 /// Whether `gpu_id` services replayable MMU faults for eager coherent-sysmem `ManagedRange`s
 /// (GV100 `LIVE_ENGINES` hardware fault buffer). GPUs without an active replayable fault servicer
 /// (e.g. Turing/Ampere/Ada on 580 GSP-RM, Maxwell, Pascal) must keep coherent sysmem PTEs mapped

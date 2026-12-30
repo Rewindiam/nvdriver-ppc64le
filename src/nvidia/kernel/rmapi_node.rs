@@ -12343,6 +12343,38 @@ mod dmabuf_hybrid_bar1_tests {
     }
 }
 
+/// Fills `out` for a reader in the process `pid`; false for a GPU without this report.
+///
+/// Targeted port (run18, modpost round 4): the tree lacks the move/stay cluster this report
+/// is built from — `gsp_route::heap_info`, `Engine::eviction_engine` (core channel.rs),
+/// `video_by_stay`/`Stay` (core), `movable_for`, `with_uvm_lock`, `uvm_node::with_space_of_pins`
+/// are all master-only (`46b6aece` rmapi_node.rs :18254 + core). The full port is
+/// master-sync level. Without it every reader takes the legitimate "no report" path: the
+/// proc file prints `# unavailable` (rmapi_node.c `nv_rs_proc_gpu_memory_show`, 136-byte
+/// `struct nv_rs_memory_report`, `stay[12]`).
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` but not `nv_rs_uvm_lock`; `out` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_memory_report(
+    _gpu_id: u32,
+    _pid: u32,
+    _out: *mut core::ffi::c_void,
+) -> bool {
+    false
+}
+
+/// After `ga10x::nv_rs_sample_channels`: starts channels that did not start after a move, and
+/// gives programs in use their moved memory back.
+///
+/// Targeted port (run18, modpost round 4): the tree has no move path — `eviction_engine`,
+/// `start_stopped_spaces`, `with_uvm_lock`, `uvm_node::return_mapped` and
+/// `gsp_route::rusd_mem_refresh` are master-only. Nothing moves, so there is nothing to
+/// return; the channel-sample work (rmapi_node.c `nv_rs_channel_sample_work_fn`) calls this
+/// after sampling, and the no-op keeps it correct. Full port = master-sync.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_return_mapped() {}
+
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 mod live_pdi_tests {
     use super::refresh_live_pdi_from_fuses;
