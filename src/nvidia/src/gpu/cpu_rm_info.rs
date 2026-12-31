@@ -41,6 +41,8 @@ pub struct LinkCaps {
     pub gpu_ctrl_status: u32,
     /// The root port's PCIe Link Control/Status (0 without one).
     pub root_ctrl_status: u32,
+    /// The GPU's Linux interrupt number (`pci_dev.irq`), not a register.
+    pub irq: u32,
 }
 
 pub const BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS: u32 = 0x03;
