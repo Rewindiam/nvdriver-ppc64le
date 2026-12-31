@@ -3635,6 +3635,27 @@ Existing entries keep their original numbers.
 
 ## RM API objects
 
+### SD-5277: GR_CTXSW_ZCULL_BIND accepts a legal mode without keeping ctxsw state
+
+- **Stock:** 580.178.04 `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND` (`0x20801208`, 24 B) registers the
+  ZCULL context (`hClient@0`, `hChannel@4`, `vMemPtr@8` u64, `zcullMode@0x10`: 0 GLOBAL,
+  1 NO_CTXSW, 2 SEPARATE_BUFFER) with the GR context-switch machinery, so the ZCULL buffer is
+  saved and restored across a channel context switch according to the mode.
+- **nvdriver:** validates the 24-byte struct and `zcullMode <= 2` (short struct ->
+  `INVALID_PARAM_STRUCT`, larger mode -> `INVALID_ARGUMENT`) and answers OK; no save/restore state
+  is kept.
+- **Why:** the GR init path needs a legal OK to proceed: on the #2277 branch's KO `0e41fb05` the
+  0x56 answer aborted GR setup (eglcore `a7c43f` -> `a79d28`), `glBufferData` returned 0x505 and
+  `glDrawArrays` crashed (hardware-observed, #2277 INTEGRATION.md P0-3i). Keeping the ctxsw state
+  needs the GR ctxsw object graph master does not have yet.
+- **Stock's likely reason:** Guess: the bind exists so ZCULL content survives context switches;
+  accepting without a save/restore owner drops that guarantee.
+- **Suspect it when:** ZCULL buffer content is stale or garbage after a preemption or context
+  switch that involves a channel bound through `0x20801208` (mode 0 or 2), or a ZCULL-resident
+  context is not restored correctly.
+- **Code:** `src/nvidia/src/rmapi/ctrl_ext6.rs` (`gr_1208`, comment `stock divergence SD-5277`).
+- **Status:** Open.
+
 ### SD-4961: `reconstruct_split_64` saturates high-32 subtraction instead of wrapping
 - **Stock:** 580.178.04 `_semsurfGetValue` (`0x269700`) subtracts `1ULL << 32` using wrapping unsigned `NvU64` arithmetic when `(max_val & 0xffff_ffff) < lo`.
 - **nvdriver:** `reconstruct_split_64` uses `saturating_sub(0x1_0000_0000)` so a stale/uninitialized `max_val < 2^32` with `lo > max_val` saturates to `lo`.
@@ -5002,6 +5023,26 @@ Existing entries keep their original numbers.
 - **Status** Open.
 
 ## FIFO and PBDMA
+
+### SD-5277b: FIFO 0x801707 reports fixed ZCULL properties and zeros for other engines
+
+- **Stock:** 580.178.04 `_nv032909rm` (`0x00801707` FIFO_GET_ENGINE_CONTEXT_PROPERTIES,
+  `_nv022185rm` -> `_nv022186rm`) clears `alignment@4`/`size@8` and answers OK, filling them with
+  maxima over the GPU's engines; GRAPHICS_ZCULL (`engineId` bits 4:0 == 8) alignment is 0x1000 and
+  the ZCULL context size comes from `_nv033155rm`.
+- **nvdriver:** `engineId` bits 4:0 == 8 reports alignment 0x1000 and size 0x4000; every other
+  engine reports 0/0 with OK; the sentinel inputs keep `INVALID_ADDRESS`/`INVALID_ARGUMENT`.
+- **Why:** eglcore `a75a90` takes the size word into struct+0x30 and `a35890` returns empty when
+  it is zero, so a zero or unsupported answer made `a8ac50` return NULL and `glBufferData` fail
+  with 0x505 (KO `9f51f551`). The fixed 0x4000 and the 0/0 for other engines were hardware-verified
+  on two Tesla P100-PCIE-16GB (#2277 INTEGRATION.md P0-3f/P0-3h: "0x801707 0x56 gone (alignment
+  0x1000, size 0x4000)"). The per-engine maxima and a per-card size are not computed.
+- **Stock's likely reason:** Guess: the maxima reflect each chip's real engine context geometry; a
+  fixed answer is only safe for the verified cards and engines.
+- **Suspect it when:** a consumer reads a non-ZCULL engine's alignment/size on GP100 and expects
+  nonzero maxima, or a different P100 variant needs a ZCULL size other than 0x4000.
+- **Code:** `src/nvidia/src/rmapi/ctrl_ext5.rs` (`dev_fifo_1707`, comment `stock divergence SD-5277b`).
+- **Status:** Open.
 
 ### SD-5258: the GSP route checks the clients in FIFO_DISABLE_CHANNELS before sending it
 

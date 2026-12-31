@@ -748,7 +748,7 @@ fn ecc_3405_ms(params: &mut [u8]) -> NvStatus {
 /// 0x801707 and binds it here; on KO 0e41fb05 0x56 aborted the GR setup
 /// (`a7c43f` -> `a79d28`), so `glBufferData` still failed with 0x505 and
 /// `glDrawArrays` crashed. Accept the legal modes; no ctxsw save/restore state is
-/// kept yet.
+/// kept yet (stock divergence SD-5277).
 #[inline(never)]
 fn gr_1208(params: &mut [u8]) -> NvStatus {
     if params.len() < 24 {

@@ -683,7 +683,8 @@ fn gpu_016c(params: &mut [u8]) -> NvStatus {
 /// Stock 580.178.04 `_nv032909rm` gives GRAPHICS_ZCULL (8) alignment 0x1000 and the ZCULL
 /// context size from `_nv033155rm`; eglcore rejects a zero size before allocating the ZCULL
 /// context buffer (`a35890`: `cmpq $0, struct+0x30`). Other engines keep 0. `u32@0 == 0` ->
-/// `INVALID_ADDRESS`, `0xffffffff` -> `INVALID_ARGUMENT`.
+/// `INVALID_ADDRESS`, `0xffffffff` -> `INVALID_ARGUMENT`. The fixed 0x4000 size and the
+/// 0/0 reply for other engines are stock divergence SD-5277b.
 #[inline(never)]
 fn dev_fifo_1707(params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
