@@ -747,17 +747,19 @@ fn ecc_3405_ms(params: &mut [u8]) -> NvStatus {
 /// 2 SEPARATE_BUFFER). eglcore allocates the 0x4000-byte ZCULL context right after
 /// 0x801707 and binds it here; on KO 0e41fb05 0x56 aborted the GR setup
 /// (`a7c43f` -> `a79d28`), so `glBufferData` still failed with 0x505 and
-/// `glDrawArrays` crashed. Accept the legal modes; no ctxsw save/restore state is
-/// kept yet (stock divergence SD-5277).
+/// `glDrawArrays` crashed. Stock `_nv058155rm` (branch REA R12, "0x1208 not
+/// exercised") registers the bind with the GR context-switch machinery; neither
+/// that machinery nor the bind's consumption/release is mapped here, and a
+/// success without an established binding would report a bind that does not
+/// exist. Refuse the bind until the GP100 ZCULL ctxsw mechanism exists (stock
+/// divergence SD-5277); the struct-size convention still applies, and the
+/// zcullMode validation order is left unmapped rather than guessed.
 #[inline(never)]
 fn gr_1208(params: &mut [u8]) -> NvStatus {
     if params.len() < 24 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if get_u32(params, 0x10) > 2 {
-        return status::INVALID_ARGUMENT;
-    }
-    status::OK
+    status::NOT_SUPPORTED
 }
 
 /// Dispatch a Batch-6 REA-verified RM control.

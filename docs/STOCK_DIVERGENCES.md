@@ -3635,24 +3635,28 @@ Existing entries keep their original numbers.
 
 ## RM API objects
 
-### SD-5277: GR_CTXSW_ZCULL_BIND accepts a legal mode without keeping ctxsw state
+### SD-5277: GR_CTXSW_ZCULL_BIND is refused until a GP100 ZCULL ctxsw mechanism exists
 
-- **Stock:** 580.178.04 `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND` (`0x20801208`, 24 B) registers the
-  ZCULL context (`hClient@0`, `hChannel@4`, `vMemPtr@8` u64, `zcullMode@0x10`: 0 GLOBAL,
-  1 NO_CTXSW, 2 SEPARATE_BUFFER) with the GR context-switch machinery, so the ZCULL buffer is
-  saved and restored across a channel context switch according to the mode.
-- **nvdriver:** validates the 24-byte struct and `zcullMode <= 2` (short struct ->
-  `INVALID_PARAM_STRUCT`, larger mode -> `INVALID_ARGUMENT`) and answers OK; no save/restore state
-  is kept.
-- **Why:** the GR init path needs a legal OK to proceed: on the #2277 branch's KO `0e41fb05` the
-  0x56 answer aborted GR setup (eglcore `a7c43f` -> `a79d28`), `glBufferData` returned 0x505 and
-  `glDrawArrays` crashed (hardware-observed, #2277 INTEGRATION.md P0-3i). Keeping the ctxsw state
-  needs the GR ctxsw object graph master does not have yet.
-- **Stock's likely reason:** Guess: the bind exists so ZCULL content survives context switches;
-  accepting without a save/restore owner drops that guarantee.
-- **Suspect it when:** ZCULL buffer content is stale or garbage after a preemption or context
-  switch that involves a channel bound through `0x20801208` (mode 0 or 2), or a ZCULL-resident
-  context is not restored correctly.
+- **Stock:** 580.178.04 `_nv058155rm` (`0x20801208`, 24 B; RPC forward `0x90348` on GSP chips,
+  branch REA record R12 `reports/graphics-rea/R12-cpu-local-graphics-controls.md`, where the bind
+  itself is marked "not exercised") registers the ZCULL context (`hClient@0`, `hChannel@4`,
+  `vMemPtr@8` u64, `zcullMode@0x10`: 0 GLOBAL, 1 NO_CTXSW, 2 SEPARATE_BUFFER) with the GR
+  context-switch machinery and answers OK, so the ZCULL buffer is saved and restored across a
+  channel context switch according to the mode.
+- **nvdriver:** refuses the bind: any well-formed 24-byte request answers `NOT_SUPPORTED`; a short
+  struct keeps the size convention (`INVALID_PARAM_STRUCT`). The zcullMode validation order is
+  left unmapped rather than guessed.
+- **Why:** master has no ctxsw save/restore machinery for GP100 ZCULL, and the stock bind's
+  retention/consumption/release is not REA-mapped. Answering OK without establishing the binding
+  would report a success the driver cannot deliver (CodeRabbit finding on #5277, head `833ae4e1c`);
+  documenting the gap is not the same as implementing it, so the control stays unsupported until
+  the mechanism exists and is REA-verified.
+- **Stock's likely reason:** Guess: the bind exists so ZCULL content survives context switches
+  (mode 0/2); the mechanism is not documented in the records.
+- **Suspect it when:** the eglcore GR setup path aborts on `0x20801208` with `NV_ERR_NOT_SUPPORTED`
+  (0x56) — observed in #2277 before any bind handler existed (INTEGRATION.md P0-3i, KO `0e41fb05`,
+  eglcore `a7c43f` -> `a79d28`, `glBufferData` 0x505) — or a ZCULL-resident context is not restored
+  across a context switch.
 - **Code:** `src/nvidia/src/rmapi/ctrl_ext6.rs` (`gr_1208`, comment `stock divergence SD-5277`).
 - **Status:** Open.
 
