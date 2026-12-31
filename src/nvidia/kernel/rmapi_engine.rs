@@ -27803,12 +27803,14 @@ mod tests {
         let (_, _, _, _, leaf_table) = v2_tree_of(&mock, root, GOLDEN_BUNDLE_CB_VA);
         assert_ne!(leaf_table, 0);
         let leaf_slot = leaf_table + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8;
+        // The golden GR context leaf carries the privileged-PTE bit that #1620
+        // (`uvm_map_global_ctx_in_pde3`) now sets on every global buffer PTE.
         let expected_pte = nv_rs_core::uvm::mmu_v2::make_pte_4k(
             eng.bundle_cb_phys,
             true,
             nv_rs_core::uvm::va_space::Protection::ReadWriteAtomic,
             true,
-        );
+        ) | nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE;
         assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
         assert_eq!(
             eng.map_vram_in_pdb_full(
