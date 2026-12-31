@@ -5380,20 +5380,29 @@ fn gp100_ce_caps_v2_and_engine_partnerlist() {
     let mut p = [0u8; 144];
     p[..4].copy_from_slice(&1u32.to_le_bytes());
     p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
-    assert_eq!(gp100_engine_partnerlist(arch, stage, 0, &map, &mut p), status::OK);
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
+        status::OK
+    );
     assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 1);
     assert_eq!(u32::from_le_bytes(p[0x10..0x14].try_into().unwrap()), 11);
     // COPY2 names GR back; async CE0/CE1 have no partner.
     let mut p = [0u8; 144];
     p[..4].copy_from_slice(&11u32.to_le_bytes());
     p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
-    assert_eq!(gp100_engine_partnerlist(arch, stage, 0, &map, &mut p), status::OK);
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
+        status::OK
+    );
     assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 1);
     assert_eq!(u32::from_le_bytes(p[0x10..0x14].try_into().unwrap()), 1);
     let mut p = [0u8; 144];
     p[..4].copy_from_slice(&9u32.to_le_bytes());
     p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
-    assert_eq!(gp100_engine_partnerlist(arch, stage, 0, &map, &mut p), status::OK);
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
+        status::OK
+    );
     assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 0);
     let mut p = [0u8; 144];
     p[..4].copy_from_slice(&1u32.to_le_bytes());
@@ -5402,18 +5411,67 @@ fn gp100_ce_caps_v2_and_engine_partnerlist() {
         gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
         status::INVALID_ARGUMENT
     );
-    // The class must be listed for GP100: class 0 is not, and 0xc0b5 is a copy-engine class.
+    // The class must be a FIFO class of the GP100 table: class 0 is listed there but with the
+    // non-FIFO engine 0x7ef3cb00, 0xc0b5 is a copy-engine class, and 0xc36f (the GV100 channel
+    // class) is not listed for GP100 at all.
     let mut p = [0u8; 144];
     p[..4].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(
         gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
-        status::INVALID_CLASS
+        status::NOT_SUPPORTED
     );
     p[4..8].copy_from_slice(&0xc0b5u32.to_le_bytes());
     assert_eq!(
         gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
         status::NOT_SUPPORTED
     );
+    p[4..8].copy_from_slice(&0xc36fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
+        status::INVALID_CLASS
+    );
+    // A stubbed async CE is an engine that is not there (stock: 0x57), while a present one keeps
+    // its empty list. PCE assignments [1, 2, 0xf, ...] leave LCE0 unassigned (stubbed) and LCE1
+    // and LCE2 assigned; the GRCE words are zero.
+    let mut stub_regs = [0x0fu32; 11];
+    stub_regs[0] = 1;
+    stub_regs[1] = 2;
+    stub_regs[9] = 0;
+    stub_regs[10] = 0;
+    let stub_map = CeMapping::from_registers_for_arch(arch, &stub_regs).unwrap();
+    assert_eq!(stub_map.stubbed() & 0x07, 0x01);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&9u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &stub_map, &mut p),
+        status::OBJECT_NOT_FOUND
+    );
+    // LCE1 and LCE2 are present: CE1 keeps its empty list, GRCE names GR back, GR names GRCE.
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&10u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &stub_map, &mut p),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 0);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&11u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &stub_map, &mut p),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0x10..0x14].try_into().unwrap()), 1);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&1u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &stub_map, &mut p),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0x10..0x14].try_into().unwrap()), 11);
     let mut p = [0u8; 143];
     assert_eq!(
         gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),

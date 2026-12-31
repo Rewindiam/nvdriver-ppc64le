@@ -7747,9 +7747,11 @@ const GP100_ENGINE_FIFO: u32 = 0xf3e1_5500;
 /// `partnershipClassId@4`, `runqueue@8`; out `numPartners@0xc`, `partnerList[32]@0x10`.
 /// Stock GM107+ HAL returns the engines sharing the input engine runlist/PBDMA, excluding the
 /// input. On GP100 PCIe the graphics engine (type 1) shares its runlist with the dedicated
-/// GRCE (LCE2 = COPY2 = engineType 11), and COPY2 names GR back; async CE0/CE1 have none.
-/// `partnershipClassId` must be a FIFO class of the GP100 class database: an unlisted class is
-/// INVALID_CLASS, and a listed class that is not a FIFO class is NOT_SUPPORTED.
+/// GRCE (LCE2 = COPY2 = engineType 11), and COPY2 names GR back; async CE0/CE1 have none, and
+/// an async CE whose LCE is stubbed is an engine that is not there: stock answers `0x57` for
+/// an engine that is not there (the SD-3535 stock record). `partnershipClassId` must be a FIFO
+/// class of the GP100 class database: an unlisted class is INVALID_CLASS, and a listed class
+/// that is not a FIFO class is NOT_SUPPORTED.
 pub fn gp100_engine_partnerlist(
     arch: [u32; 3],
     stage: Stage,
@@ -7777,7 +7779,14 @@ pub fn gp100_engine_partnerlist(
     }
     let partners: &[u32] = match engine {
         1 => &[11],
-        9 | 10 => &[],
+        9 | 10 => {
+            // An async CE keeps its empty list only while its own LCE exists; a stubbed LCE
+            // is an engine that is not there (stock: `0x57`), not an engine without partners.
+            if present & (1 << (engine - 9)) == 0 {
+                return status::OBJECT_NOT_FOUND;
+            }
+            &[]
+        }
         11 => &[1],
         _ => return status::NOT_SUPPORTED,
     };
@@ -20913,7 +20922,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 ctrl_ext3::gv100_gr_partnerlist(partners, params)
             }
             // GP100 (Pascal, pre-GSP): partner list of the GR engine and its dedicated GRCE (COPY2).
-            // Stock divergence SD-3535: other engines and active NVLink are refused. P100-SXM2
+            // Stock divergence SD-5249: other engines and active NVLink are refused. P100-SXM2
             // with active links is unmodelled and refused.
             ctrl_ext3::CMD_GPU_0147 if gpu.is_gp100() => {
                 let Some(stage) = gpu.class_stage() else {
