@@ -52464,3 +52464,35 @@ fn vbios_volt_policies_control_0x2080b211_matches_stock() {
     assert_eq!(gp104.control(CMD, &mut retired), status::NOT_SUPPORTED.0);
     assert_eq!(retired, retired_before);
 }
+
+#[test]
+fn gr_1208_accepts_zcull_context_bind() {
+    // 0x20801208 GR_CTXSW_ZCULL_BIND: 24 bytes, hClient@0, hChannel@4, vMemPtr@8,
+    // zcullMode@0x10; eglcore sends mode 2 (SEPARATE_BUFFER) after 0x801707.
+    let mut p = [0u8; 24];
+    p[..4].copy_from_slice(&0xc1d0_023eu32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xbeef_0100u32.to_le_bytes());
+    p[8..16].copy_from_slice(&0x0417_0000u64.to_le_bytes());
+    p[16..20].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut p),
+        Some(status::OK)
+    );
+    for mode in [0u32, 1] {
+        p[16..20].copy_from_slice(&mode.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut p),
+            Some(status::OK)
+        );
+    }
+    p[16..20].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(
+        crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut p),
+        Some(status::INVALID_ARGUMENT)
+    );
+    let mut short = [0u8; 20];
+    assert_eq!(
+        crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut short),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+}
