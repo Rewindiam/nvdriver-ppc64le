@@ -33,12 +33,22 @@ fn fifo_caps_v2_and_device_handlers() {
     for (v, want) in [
         (0u32, status::INVALID_ADDRESS),
         (u32::MAX, status::INVALID_ARGUMENT),
-        (1, status::NOT_SUPPORTED),
     ] {
         let mut b = [0u8; 12];
         put_u32(&mut b, 0, v);
         assert_eq!(dispatch(CMD_DEV_FIFO17_1707, &mut b), Some(want));
     }
+    // GRAPHICS_ZCULL (engine 8) reports alignment 0x1000 and size 0x4000 (stock
+    // _nv032909rm/_nv033155rm); other engines report 0/0 with OK.
+    let mut z = [0u8; 12];
+    put_u32(&mut z, 0, 8);
+    assert_eq!(dispatch(CMD_DEV_FIFO17_1707, &mut z), Some(status::OK));
+    assert_eq!(get_u32(&z, 4), 0x1000);
+    assert_eq!(get_u32(&z, 8), 0x4000);
+    let mut e = [0u8; 12];
+    put_u32(&mut e, 0, 1);
+    assert_eq!(dispatch(CMD_DEV_FIFO17_1707, &mut e), Some(status::OK));
+    assert_eq!(&e[4..12], &[0u8; 8]);
 
     // CMD_DEV_FIFO17_1714
     assert_eq!(

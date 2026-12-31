@@ -52496,3 +52496,35 @@ fn gr_1208_accepts_zcull_context_bind() {
         Some(status::INVALID_PARAM_STRUCT)
     );
 }
+
+#[test]
+fn dev_fifo_1707_reports_graphics_zcull_context_properties() {
+    // 0x801707: 12 bytes, in engineId@0, out alignment@4 and size@8.
+    let mut p = [0u8; 12];
+    p[..4].copy_from_slice(&8u32.to_le_bytes());
+    assert_eq!(
+        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut p),
+        Some(status::OK)
+    );
+    assert_eq!(u32::from_le_bytes(p[4..8].try_into().unwrap()), 0x1000);
+    assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 0x4000);
+    // Other engines report 0/0; the sentinel inputs keep their errors.
+    let mut p = [0u8; 12];
+    p[..4].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut p),
+        Some(status::OK)
+    );
+    assert_eq!(&p[4..12], &[0u8; 8]);
+    let mut z = [0u8; 12];
+    assert_eq!(
+        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut z),
+        Some(status::INVALID_ADDRESS)
+    );
+    let mut f = [0u8; 12];
+    f[..4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    assert_eq!(
+        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut f),
+        Some(status::INVALID_ARGUMENT)
+    );
+}
