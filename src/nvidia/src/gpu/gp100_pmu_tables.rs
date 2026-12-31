@@ -1,12 +1,17 @@
 //! GP100 (Tesla P100): the PMU board-object groups stock 580 RM writes into the PMU
-//! super-surface, built from the card's VBIOS. Forked from `gv100_pmu_tables` (the nine
-//! PERF/PMGR groups have the same layouts and surface offsets on GP100).
+//! super-surface, built from the card's VBIOS. Forked from `gv100_pmu_tables`, not shared with
+//! it, because stock 580 writes GP100 differently from GV100 at the points marked [O] below
+//! (VPSTATE 12-bit fields and byte 1, the PSTATE clock scale, the VFE fuse id 0x0b, 78
+//! equations, the I2C device types it fills). Stock's bytes win there (AGENTS.md §4). The
+//! VPSTATE header check is shared with GV100 (`vpstate_header_is_valid`).
 //!
 //! Evidence: [O] — matched against the stock 580.196.07 super-surface of two Tesla
 //! P100-PCIE-16GB (VBIOS 86.00.41.00.06), read back from VRAM after a stock init with the card
 //! unbound (the surface holds its own VRAM address at +0x10600), and their VBIOS (PROM window).
 //! [O] constants are marked. Every VBIOS read is bounds-checked: a table this code does not
 //! understand yields `None`, never a panic.
+
+use super::gv100_pmu_tables::vpstate_header_is_valid;
 
 /// One group as stock sends it: board-object class, super-surface offset of the group,
 /// and the length of the region stock's command covers (zero-filled before writing).
@@ -94,8 +99,8 @@ impl<'a> Vbios<'a> {
             let t = bit + header_size + token_size * i;
             if *rom.get(t)? == 0x50 && *rom.get(t + 1)? == 2 {
                 // BIT token: id, version, data size (u16), data pointer (u16).
-                let size = usize::from(u16::from_le_bytes([*rom.get(t + 2)?, *rom.get(t + 3)?]));
-                let data = usize::from(u16::from_le_bytes([*rom.get(t + 4)?, *rom.get(t + 5)?]));
+                let size = usize::from(crate::le::get::u16(rom, t + 2)?);
+                let data = usize::from(crate::le::get::u16(rom, t + 4)?);
                 return Some(Self {
                     rom,
                     p: data,
@@ -113,15 +118,10 @@ impl<'a> Vbios<'a> {
         self.rom.get(at).copied()
     }
     fn u16(&self, at: usize) -> Option<u16> {
-        Some(u16::from_le_bytes([self.b(at)?, self.b(at + 1)?]))
+        crate::le::get::u16(self.rom, at)
     }
     fn u32(&self, at: usize) -> Option<u32> {
-        Some(u32::from_le_bytes([
-            self.b(at)?,
-            self.b(at + 1)?,
-            self.b(at + 2)?,
-            self.b(at + 3)?,
-        ]))
+        crate::le::get::u32(self.rom, at)
     }
     fn remap(&self, pointer: u32) -> Option<usize> {
         let p = if pointer <= self.base {
@@ -161,15 +161,13 @@ impl<S: FnMut(u32, u8)> Out<'_, S> {
         Some(())
     }
     fn u16(&mut self, at: usize, v: u16) -> Option<()> {
-        let b = v.to_le_bytes();
-        self.u8(at, b[0])?;
-        self.u8(at + 1, b[1])
+        self.u8(at, v as u8)?;
+        self.u8(at + 1, (v >> 8) as u8)
     }
     fn u32(&mut self, at: usize, v: u32) -> Option<()> {
-        let b = v.to_le_bytes();
         let mut i = 0;
         while i < 4 {
-            self.u8(at + i, b[i])?;
+            self.u8(at + i, (v >> (8 * i)) as u8)?;
             i += 1;
         }
         Some(())
@@ -555,7 +553,9 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         usize::from(vb.b(t + 4)?),
         usize::from(vb.b(t + 5)?),
     );
-    if ss < 4 || sn > 32 {
+    // Version 2.0, a header and base entry that are read as the layout says, a whole word per
+    // sub-entry: the same check as GV100 (stock's `_nv000271rm` reads the header this way).
+    if !vpstate_header_is_valid(vb.b(t)?, hs, es, ss) || sn > 32 {
         return None;
     }
     o.u32(0, 0x02 | 0x03 << 8 | 0x1b << 16)?; // E255; byte 1 = 3 here [O]
@@ -592,13 +592,17 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     o.u8(0x38, n as u8)?;
     let mut rec = t + hs;
     let mut i = 0;
+    // Present entries are emitted from index 0 on, in order: the mask and count above number
+    // them that way, so a gap (an absent entry) must not leave a hole in the records.
+    let mut k = 0;
     while i < n {
         if vb.b(rec)? == 0xff {
             rec += es + ss * sn;
             i += 1;
             continue;
         }
-        let e = HDR + i * STRIDE;
+        let e = HDR + k * STRIDE;
+        k += 1;
         o.u32(e, 3)?;
         let mut mask = 0u32;
         let mut d = 0;
@@ -684,6 +688,11 @@ fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         usize::from(vb.b(t + 2)?),
         usize::from(vb.b(t + 3)?),
     );
+    // Each entry's address is the byte after its type: an entry narrower than 2 bytes would
+    // read the next entry's type as the address.
+    if es < 2 {
+        return None;
+    }
     let (mut k, mut mask) = (0usize, 0u32);
     let mut i = 0;
     while i < n {
@@ -748,7 +757,8 @@ fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option
                     o.copy(e + 0x18, vb, v + 17, 4)?;
                     o.u32(e + 0x1c, vmax)?;
                 }
-                _ => {}
+                // A type with no layout here is refused, not kept as an empty object.
+                _ => return None,
             }
         }
         i += 1;
@@ -816,7 +826,8 @@ fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
                     o.u32(e + 0x20, 0x1000)?;
                     o.u8(e + 0x30, 0xff)?;
                 }
-                _ => {}
+                // A type with no layout here is refused, not kept as an empty object.
+                _ => return None,
             }
         }
         i += 1;
@@ -1319,16 +1330,14 @@ pub fn pwr_device_status_shape(vb: &Vbios<'_>) -> Option<(u32, u16)> {
 /// slots of 0x60) the sub-group header `01 ff ff 00`, count, mask 0; zero elsewhere.
 pub fn copy_out_byte(mask: u32, count: u16, i: usize) -> u8 {
     const SUB: usize = 0x10 + 32 * 0x60;
-    let m = mask.to_le_bytes();
-    let c = count.to_le_bytes();
     match i {
         0 | SUB => 0x01,
         1 => 0xff,
         2 => COPY_OUT.class,
         4 => pwr_device_slots(mask) as u8,
-        8..=11 => m[i - 8],
+        8..=11 => (mask >> (8 * (i - 8))) as u8,
         _ if i == SUB + 1 || i == SUB + 2 => 0xff,
-        _ if i == SUB + 4 || i == SUB + 5 => c[i - SUB - 4],
+        _ if i == SUB + 4 || i == SUB + 5 => (u32::from(count) >> (8 * (i - SUB - 4))) as u8,
         _ => 0,
     }
 }

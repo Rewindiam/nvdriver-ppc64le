@@ -875,3 +875,86 @@ fn polling_stops_on_contention_at_once_and_after_three_failures() {
     }
     assert_eq!(p.stopped, None);
 }
+
+/// Forwards to a fake port, but refuses the restore: the write of 0 to the override register
+/// (the value found, which the fake port reports as 0).
+struct FailRestore(Fake);
+
+impl RegisterIo for FailRestore {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.0.read32(offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if offset == override_reg(2) && value == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.0.write32(offset, value)
+    }
+}
+
+#[test]
+fn a_failed_restore_of_the_override_is_an_error_even_after_a_good_transfer() {
+    let mut f = FailRestore(fake());
+    f.0.devs[0].regs[3] = 0x1234;
+    assert_eq!(rd(&mut f, 0x40, 0x03), Err(BusError::Io));
+}
+
+/// Idle when first looked at; after our enable write another master holds SCL low.
+struct LowAfterEnable {
+    writes: Vec<u32>,
+}
+
+impl RegisterIo for LowAfterEnable {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if offset == cntl_reg(2) {
+            return Ok(0);
+        }
+        Ok(if self.writes.is_empty() {
+            SCL_IN | SDA_IN
+        } else {
+            SDA_IN
+        })
+    }
+    fn write32(&mut self, _offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.writes.push(value);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_line_held_low_after_our_enable_is_released_without_clocking() {
+    let mut f = LowAfterEnable { writes: Vec::new() };
+    assert_eq!(rd(&mut f, 0x40, 0x01), Err(BusError::NotIdle(SDA_IN)));
+    // The enable write, then the restore of the value found (0): no START, no SCL edge.
+    assert_eq!(f.writes, [ENABLE | SCL_OUT | SDA_OUT, 0]);
+}
+
+#[test]
+fn a_bus_error_on_the_second_sensor_refuses_polling() {
+    let mut l = p100_layout();
+    // Both board inputs on sensor 0; sensor 1 is the one with the error.
+    l.board = [
+        Input { sensor: 0, input: 0 },
+        Input { sensor: 0, input: 2 },
+    ];
+    let good = SensorProbe {
+        mfg: MFG_ID_TI,
+        die: DIE_ID_INA3221,
+        config: 0x7127,
+        inputs: [Reading::default(); 3],
+        error: None,
+    };
+    let mut p = Probe {
+        sensors: [
+            good,
+            SensorProbe {
+                error: Some(BusError::Busy(0x2000_0000)),
+                ..good
+            },
+        ],
+        board_mw: Some(30_000),
+    };
+    assert_eq!(poll_refusal(&l, &p), Some(PollRefusal::NotIdentified(1)));
+    p.sensors[1].error = None;
+    assert_eq!(poll_refusal(&l, &p), None);
+}

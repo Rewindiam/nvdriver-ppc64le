@@ -3,6 +3,130 @@ extern crate std;
 use std::vec;
 use std::vec::Vec;
 
+// ------------------------------------------------------------------ synthetic VBIOS images
+
+const BIT: usize = 0x40;
+const PDATA: usize = 0x100;
+
+/// A ROM with BIT 'P' v2 (data at `PDATA`, 0x80 bytes) whose slots in `slots` point at the
+/// given tables, a DCB whose I2C table (at 0x300) holds one device (type 0x4e, address 0x80)
+/// in entries of `i2c_es` bytes, and the extra `bytes` written at their offsets.
+fn image(i2c_es: u8, slots: &[(usize, usize)], bytes: &[(usize, &[u8])]) -> Vec<u8> {
+    let mut rom = vec![0u8; 0x1000];
+    rom[BIT..BIT + 6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+    rom[BIT + 8..BIT + 11].copy_from_slice(&[12, 6, 1]);
+    rom[BIT + 12..BIT + 18].copy_from_slice(&[b'P', 2, 0x80, 0, 0x00, 0x01]);
+    rom[0x36..0x38].copy_from_slice(&0x200u16.to_le_bytes());
+    rom[0x212..0x214].copy_from_slice(&0x300u16.to_le_bytes());
+    rom[0x300..0x304].copy_from_slice(&[0x20, 4, 1, i2c_es]);
+    rom[0x304..0x306].copy_from_slice(&[0x4e, 0x80]);
+    for &(slot, at) in slots {
+        rom[PDATA + slot..PDATA + slot + 4].copy_from_slice(&(at as u32).to_le_bytes());
+    }
+    for &(at, data) in bytes {
+        rom[at..at + data.len()].copy_from_slice(data);
+    }
+    rom
+}
+
+fn vbios(rom: &[u8]) -> Vbios<'_> {
+    Vbios::new(rom, BIT as u32, 0xffff, 0).unwrap()
+}
+
+fn group_index(class: u8) -> usize {
+    GROUPS.iter().position(|g| g.class == class).unwrap()
+}
+
+/// What `emit` writes for the group of `class`, or `None` when it refuses the table.
+fn run(rom: &[u8], class: u8) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; GROUPS[group_index(class)].region as usize];
+    emit(&vbios(rom), group_index(class), &mut |at, b| buf[at as usize] = b)?;
+    Some(buf)
+}
+
+fn u32_at(buf: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
+}
+
+#[test]
+fn vpstate_refuses_a_header_it_does_not_read_as_the_layout() {
+    // version, header, entry, count, sub-entry, sub-entries
+    let cases: [([u8; 6], bool); 5] = [
+        ([0x20, 11, 2, 1, 4, 2], true),
+        ([0x21, 11, 2, 1, 4, 2], false),
+        ([0x20, 10, 2, 1, 4, 2], false),
+        ([0x20, 11, 0, 1, 4, 2], false),
+        ([0x20, 11, 2, 1, 3, 2], false),
+    ];
+    for (header, ok) in cases {
+        let rom = image(1, &[(0x38, 0x400)], &[(0x400, &header[..])]);
+        assert_eq!(run(&rom, 0x1b).is_some(), ok, "{header:?}");
+    }
+}
+
+#[test]
+fn vpstate_emits_present_entries_from_index_zero_across_a_gap() {
+    // Three entries of 2 + 4 * 2 bytes after an 11-byte header: the first is absent (0xff).
+    let rom = image(
+        1,
+        &[(0x38, 0x400)],
+        &[
+            (0x400, &[0x20, 11, 2, 3, 4, 2][..]),
+            (0x40b, &[0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]),
+            (0x415, &[0, 0, 0x00, 0x01, 0, 0, 0, 0, 0, 0][..]),
+            (0x41f, &[0, 0, 0x00, 0x02, 0, 0, 0, 0, 0, 0][..]),
+        ],
+    );
+    let buf = run(&rom, 0x1b).expect("a VPSTATE table this code reads");
+    // Two present entries, numbered 0 and 1, so the mask is 0b11 and the records sit at
+    // index 0 and index 1 (0x40 and 0x150), not at their table positions 1 and 2.
+    assert_eq!(u32_at(&buf, 4), 2);
+    assert_eq!(buf[8], 0b11);
+    assert_eq!(u32_at(&buf, 0x40), 3);
+    assert_eq!(u32_at(&buf, 0x48), 1);
+    assert_eq!(u32_at(&buf, 0x150), 3);
+    assert_eq!(u32_at(&buf, 0x158), 1);
+    assert_eq!(u32_at(&buf, 0x260), 0);
+}
+
+#[test]
+fn i2c_devices_refuse_an_entry_too_narrow_to_hold_an_address() {
+    assert!(run(&image(1, &[], &[]), 0x2a).is_none());
+    let buf = run(&image(2, &[], &[]), 0x2a).expect("a two-byte entry");
+    assert_eq!(u32_at(&buf, 0x10), 0x4e);
+    assert_eq!(buf[8], 1);
+}
+
+#[test]
+fn pwr_equation_refuses_a_type_it_has_no_layout_for() {
+    let with = |ty: u8| {
+        image(
+            1,
+            &[(0x40, 0x400), (0x6c, 0x600)],
+            &[
+                (0x400, &[0x20, 4, 25, 1][..]),
+                (0x404, &[ty][..]),
+                (0x600, &[0x20, 4][..]),
+            ],
+        )
+    };
+    assert!(run(&with(0x05), 0x26).is_some());
+    assert!(run(&with(0xfe), 0x26).is_none());
+}
+
+#[test]
+fn pwr_sensor_refuses_a_type_it_has_no_layout_for() {
+    let with = |ty: u8| {
+        image(
+            1,
+            &[(0x28, 0x400)],
+            &[(0x400, &[0x20, 4, 13, 1][..]), (0x404, &[ty][..])],
+        )
+    };
+    assert!(run(&with(0x02), 0x27).is_some());
+    assert!(run(&with(0x09), 0x27).is_none());
+}
+
 /// Oracle report: NV_RS_P100_ORACLE=<dir> holding card-*/prom.bin and card-*/surface0-*.bin
 /// (stock super-surface). Prints every group's differing bytes; asserts nothing.
 #[test]

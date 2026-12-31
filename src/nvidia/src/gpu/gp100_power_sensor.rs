@@ -714,12 +714,20 @@ pub fn read_reg<R: RegisterIo, D: FnMut(u32)>(
     };
     match result {
         Ok(_) => {}
-        Err(BusError::Arbitration | BusError::NoControl { .. }) => lines.release(),
+        // Another master holds a line (or the port does not follow us): release, and clock
+        // nothing, as after an arbitration loss.
+        Err(BusError::Arbitration | BusError::NoControl { .. } | BusError::NotIdle(_)) => {
+            lines.release()
+        }
         Err(_) => lines.stop(),
     }
     let restore = found & (ENABLE | SCL_OUT | SDA_OUT);
-    let _ = lines.regs.write32(reg_ovr, restore);
-    result
+    let restored = lines.regs.write32(reg_ovr, restore).map_err(|_| BusError::Io);
+    // A failed restore leaves the override enabled: that is an error even after a good transfer.
+    match (result, restored) {
+        (Ok(_), Err(e)) => Err(e),
+        (result, _) => result,
+    }
 }
 
 fn transfer<R: RegisterIo, D: FnMut(u32)>(
@@ -903,6 +911,10 @@ pub fn probe<R: RegisterIo, D: FnMut(u32)>(regs: &mut R, layout: &Layout, delay:
 
 /// Whether the probe allows polling.
 pub fn poll_refusal(layout: &Layout, p: &Probe) -> Option<PollRefusal> {
+    // A bus error on either sensor, board input or not, means the port is not trustworthy.
+    if let Some(k) = p.sensors.iter().position(|s| s.error.is_some()) {
+        return Some(PollRefusal::NotIdentified(k as u8));
+    }
     for i in layout.board {
         let s = &p.sensors[usize::from(i.sensor)];
         if !s.identified() || s.error.is_some() {
