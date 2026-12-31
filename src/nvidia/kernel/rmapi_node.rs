@@ -6298,6 +6298,10 @@ unsafe fn rc_recover_fault_inner(
     expected_runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
+    // Carried from the export (run19): the master's inner reads these in the MMU_NACK drop/wait and
+    // ended-run stale guards; the tree's guards are the deferred master-sync (R3 map).
+    fault_word: u32,
+    restarts: u64,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -6545,6 +6549,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
     diag_out: *mut u32,
     retry_out: *mut bool,
 ) -> u32 {
+    /// What a debugger session reads for an Xid 31 of this path, which has no INFO word: the same
+    /// for every fault. Laid out as `kgmmuGetFaultInfoFromFaultPckt_GV100` (open-gpu-kernel-modules)
+    /// does: valid (31), HUB client (20), atomic access (19:16), replayable (7), no PDE (4:0).
+    const NO_MMU_FAULT_INFO: u32 = 0x8012_0080;
     if !retry_out.is_null() {
         // SAFETY: caller passed an optional writable `bool` out-pointer.
         unsafe { ptr::write(retry_out, false) };
@@ -6571,6 +6579,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             0,
             inst_ptr,
             xid_code,
+            NO_MMU_FAULT_INFO,
+            0,
             ch_out,
             tsg_out,
             diag_out,
@@ -6658,6 +6668,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
     runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
+    // The INFO word for Xid 31 and the warp ESR SM for Xid 13; the other Xids do not use it. The C
+    // caller passes warp_esr here; the tree's inner does not read it yet — the master's MMU_NACK
+    // drop/wait and ended-run stale paths are the deferred master-sync — see run19 R3.
+    fault_word: u32,
+    // The GPU's restart count at the fault — slot->restarts on the C side. Carried like fault_word;
+    // the master's restarted_since and error_of_ended_run guards read it — the tree's do not yet.
+    restarts: u64,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -6671,6 +6688,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             runtime_gen,
             inst_ptr,
             xid_code,
+            fault_word,
+            restarts,
             ch_out,
             tsg_out,
             diag_out,
@@ -6688,6 +6707,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             runtime_gen,
             inst_ptr,
             xid_code,
+            fault_word,
+            restarts,
             ch_out,
             tsg_out,
             diag_out,
