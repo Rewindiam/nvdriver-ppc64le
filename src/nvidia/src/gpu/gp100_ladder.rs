@@ -102,18 +102,18 @@ impl Rung {
 /// still the final gate before any voltage or clock request when they are allowed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
-    /// 0: the recorded tables apply at the addresses they were recorded at (default).
-    Recorded = 0,
-    /// 1: no recorded table is used; point steps and the automatic plan refuse.
-    Off = 1,
+    /// 1: the recorded tables apply at the addresses they were recorded at (opt-in).
+    Recorded = 1,
+    /// 0: no recorded table is used; point steps and the automatic plan refuse (default).
+    Off = 0,
 }
 
 impl Source {
     /// None for any other value (refused, nothing sent).
     pub const fn from_parameter(value: u32) -> Option<Self> {
         match value {
-            0 => Some(Self::Recorded),
-            1 => Some(Self::Off),
+            1 => Some(Self::Recorded),
+            0 => Some(Self::Off),
             _ => None,
         }
     }
@@ -472,7 +472,7 @@ pub enum NotThisCard {
     },
     /// The difference between the two rails' own words is not the ladder card's.
     Difference { uv: u32, ladder_uv: u32 },
-    /// The recorded per-card tables are withheld (`gp100_pmu_ladder` not 0).
+    /// The recorded per-card tables are withheld (`gp100_pmu_ladder` not 1).
     Disabled,
 }
 
@@ -1632,30 +1632,25 @@ mod tests {
 
     /// The source parameter selects the recorded tables or withholds them; other values are
     /// refused. The recorded cards are per-card even on the same board, so the address alone
-    /// cannot make another card the recorded one.
+    /// cannot make another card the recorded one. Written against the two cards of the first
+    /// recording (0a, 09); the tables at 01..03 belong to other recordings and are not leaned on.
     #[test]
     fn recorded_tables_are_per_card_and_can_be_withheld() {
-        assert_eq!(Source::from_parameter(0), Some(Source::Recorded));
-        assert_eq!(Source::from_parameter(1), Some(Source::Off));
+        assert_eq!(Source::from_parameter(1), Some(Source::Recorded));
+        assert_eq!(Source::from_parameter(0), Some(Source::Off));
         assert_eq!(Source::from_parameter(2), None);
         assert_eq!(Source::from_parameter(u32::MAX), None);
         assert_eq!(
-            ladder(0, 0x02, 0, 0).map(|r| r[0].target_uv),
-            Some([706_250, 712_500])
+            ladder(0, 0x0a, 0, 0).map(|r| r[0].target_uv),
+            Some([681_250, 687_500])
         );
         assert_eq!(
-            ladder(0, 0x03, 0, 0).map(|r| r[0].target_uv),
-            Some([706_250, 706_250])
-        );
-        assert_eq!(
-            ladder(0, 0x01, 0, 0).map(|r| r[0].target_uv),
+            ladder(0, 0x09, 0, 0).map(|r| r[0].target_uv),
             Some([712_500, 718_750])
         );
         let difference = |bus| evaluated_difference(&evaluated_range(0, bus, 0, 0).unwrap());
-        assert_eq!(difference(0x01), 4924);
-        assert_eq!(difference(0x02), 5027);
-        assert_eq!(difference(0x03), 5155);
         assert_eq!(difference(0x0a), 5533);
+        assert_eq!(difference(0x09), 4732);
     }
 
     /// The state step 9 left on a card: the read-backs, the boot clocks.
@@ -1684,8 +1679,6 @@ mod tests {
         assert_eq!((LADDER_0A.len(), LADDER_09.len()), (50, 47));
         assert_eq!(ladder(0, 0x0a, 0, 0).map(<[Rung]>::len), Some(50));
         assert_eq!(ladder(0, 0x09, 0, 0).map(<[Rung]>::len), Some(47));
-        assert_eq!(ladder(0, 0x02, 0, 0).map(<[Rung]>::len), Some(3));
-        assert_eq!(ladder(0, 0x03, 0, 0).map(<[Rung]>::len), Some(3));
         assert_eq!(ladder(0, 0x0b, 0, 0), None);
         assert_eq!(ladder(1, 0x0a, 0, 0), None);
         assert_eq!(ladder(0, 0x0a, 0, 1), None);

@@ -358,9 +358,9 @@ static unsigned int gp100_pmu_plan_top;
 module_param(gp100_pmu_plan_top, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_plan_top, "With gp100_pmu_perf only, how high the plan goes: 0 = stage 1 (2531000 kHz), then stage 2, NVIDIA's top point (graphics clock 2657000 kHz) in one more move, each target NVIDIA's highest voltage for it plus two 6.25 mV steps but at most the card's outer limit (card 0a 800 mV, card 09 843.75 mV); a stage 2 that does not arrive goes back to stage 1 and holds it; the guard window comes from stage 2; 1 = stage 1 only (the plan as first built); other values are refused and nothing is sent (default: 0)");
 unsigned int nv_rs_gp100_pmu_plan_top(void) { return gp100_pmu_plan_top; }
-static unsigned int gp100_pmu_ladder = 1;
+static unsigned int gp100_pmu_ladder = 0;
 module_param(gp100_pmu_ladder, uint, 0400);
-MODULE_PARM_DESC(gp100_pmu_ladder, "Tesla P100 (GP100) only, the recorded per-card tables (ladders, built-in plan, outer limits, first and second point voltages, evaluated rail-limit ranges): 0 = use them at the PCI addresses they were recorded at (opt-in); 1 = never use them (default) (a PCI address is not a card identity: another P100-PCIE-16GB at a recorded address is another card with its own voltages and rail limits); with none of gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub given, a card keeps its boot clocks and logs why (0x100 + 8), and explicit point steps 10..15 refuse before any voltage or clock request; other values are refused as given and withhold the tables too");
+MODULE_PARM_DESC(gp100_pmu_ladder, "Tesla P100 (GP100) only, the recorded per-card tables (ladders, built-in plan, outer limits, first and second point voltages, evaluated rail-limit ranges): 1 = use them at the PCI addresses they were recorded at (opt-in); 0 = never use them (default) (a PCI address is not a card identity: another P100-PCIE-16GB at a recorded address is another card with its own voltages and rail limits); with none of gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub given, a card keeps its boot clocks and logs why (0x100 + 8), and explicit point steps 10..15 refuse before any voltage or clock request; other values are refused as given and withhold the tables too");
 unsigned int nv_rs_gp100_pmu_ladder(void) { return gp100_pmu_ladder; }
 static unsigned int gp100_pmu_sample = 1;
 module_param(gp100_pmu_sample, uint, 0400);
@@ -2831,7 +2831,10 @@ int nv_rs_firmware_request_nowarn(struct nv_rs_pci *pci, const char *name, const
  * nv_rs_core::gpu::gp100_plan_default::Why). Rust calls this once per device and bind. reason 0:
  * the plan, a the bus; 1 no address; 2 no plan for the card, a domain << 16 | bus << 8 | devfn;
  * 3 gp100_pmu_plan_top refused, a its value; 4 the file not loaded, a the bus, b the errno; 5 the
- * file fails its checks, a the bus, b the check; 6 no slot. */
+ * file fails its checks, a the bus, b the check; 6 no slot; 7 not the board the ladders were made
+ * for, a vendor << 16 | device; 8 the recorded per-card tables are withheld
+ * (gp100_pmu_ladder=0), a the packed address as in reason 2; 9 gp100_pmu_ladder is a value this
+ * code refuses, a the value as given. */
 void nv_rs_gp100_plan_default_log(struct nv_rs_pci *pci, u32 reason, u32 a, u32 b)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
@@ -2865,6 +2868,14 @@ void nv_rs_gp100_plan_default_log(struct nv_rs_pci *pci, u32 reason, u32 a, u32 
     case 7:
         dev_warn(device, "GP100 clock plan: this card is not one the plan was made for (PCI %04x:%04x; the plan's ladders were made on Tesla P100 PCIe 16 GB boards, 10de:15f8), so the plan is off and the card keeps its boot clocks and boot voltage\n",
                  a >> 16, a & 0xffff);
+        break;
+    case 8:
+        dev_info(device, "GP100 clocks stay at their boot values: gp100_pmu_ladder=0 withholds the recorded per-card tables, so no clock plan applies to this card (%04x:%02x:%02x.%x)\n",
+                 a >> 16, (a >> 8) & 0xff, (a >> 3) & 0x1f, a & 7);
+        break;
+    case 9:
+        dev_info(device, "GP100 clocks stay at their boot values: gp100_pmu_ladder=%u is a value this code refuses, the recorded per-card tables are withheld and no clock plan applies\n",
+                 a);
         break;
     default:
         dev_info(device, "GP100 clocks stay at their boot values: the clock plan choice could not be recorded for this device (reason %u)\n", reason);
@@ -2919,15 +2930,6 @@ void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, 
         break;
     }
 }
-/* GP100 clock plan, a limit move that did not arrive (gp100_pmu.rs Rtos::lower_ceiling and
- * Rtos::failed_down; the card went back to the rung it held, checked). Rust calls this once per
- * event, never per tick; clocks in MHz as nvidia-smi shows them. event 1: a asked, b held.
- * event 2: a failed, b held, c the new highest clock. event 3: a failed, b held, c failures
- * in a row. Moves down that did not settle (the card went back up): event 4 a asked, b held;
- * event 5 the same for the idle drop. The card is not one the plan was made for (gp100_pmu.rs
- * Rtos::ladder_refused, before the first voltage request): event 6 a vendor << 16 | device;
- * event 7 a rail << 24 | its evaluated limit (uV), b..c the ladder card's range; event 8 a the
- * refusal code, b the word. */
 /* GP100 board power through NVIDIA's PMU firmware (gp100_pmgr.rs). kind: 1 not started (a = why,
  * b = gp100_pmgr, c = gp100_pmu_step), 2 the SETs answered (a = the SETs left out, bit stock
  * index - 5), 3 PMGR_LOAD answered (a as for 2), 4 the first reading (a = mW, b = mask, c = channel 0's first
@@ -3084,6 +3086,20 @@ void nv_rs_gp100_cap_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
     }
 }
 
+/* GP100 clock plan, a limit move that did not arrive (gp100_pmu.rs Rtos::lower_ceiling and
+ * Rtos::failed_down; the card went back to the rung it held, checked). Rust calls this once per
+ * event, never per tick; clocks in MHz as nvidia-smi shows them. event 1: a asked, b held.
+ * event 2: a failed, b held, c the new highest clock. event 3: a failed, b held, c failures
+ * in a row. Moves down that did not settle (the card went back up): event 4 a asked, b held;
+ * event 5 the same for the idle drop. The card is not one the plan was made for (gp100_pmu.rs
+ * Rtos::ladder_refused, before the first voltage request): event 6 a vendor << 16 | device;
+ * event 7 a rail << 24 | its evaluated limit (uV), b..c the ladder card's range; event 8 a the
+ * refusal code, b the value found (a limit or a difference); event 12 the recorded per-card
+ * tables are withheld (gp100_pmu_ladder=0), nothing was compared. Thermal (gp100_pmu.rs
+ * Rtos::thermal_tick): event 9 a temperature C at or above the threshold b for 3 readings in a
+ * row, c the new ceiling; event 10 a temperature, b threshold, c the seconds the ceiling held.
+ * A card warm at load holds the plan's first stage (Rtos::note_stage_low): event 11 a asked,
+ * b held, c temperature C (U32_MAX when it was not read). */
 void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
@@ -3138,6 +3154,9 @@ void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c
         else
             dev_warn(device, "GP100 clock plan: the card holds %u MHz where the plan's first stage asks for %u MHz, with both regulators at that stage's voltage, at %u C (seen on a card that is warm when the module loads); the stage is held as it is and the plan's top stage is not tried until the module is reloaded\n",
                      b, a, c);
+        break;
+    case 12:
+        dev_warn(device, "GP100 clock plan: the recorded per-card tables are withheld (gp100_pmu_ladder=0); no voltage or clock request was sent, the card keeps its boot clocks and boot voltage\n");
         break;
     default:
         dev_warn(device, "GP100 clock plan: limit move event %u (%u, %u, %u MHz)\n", event, a, b, c);

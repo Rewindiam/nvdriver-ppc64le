@@ -170,40 +170,37 @@ fn auto_without_valid_file_is_no_plan() {
     assert_eq!(choice.settings(), Settings::OFF);
 }
 
-/// `gp100_pmu_ladder=1` withholds every recorded per-card table, also at an address that
-/// matches a recorded card (a PCI address is not a card identity: bus 02 on another board is
-/// another physical card). 0 keeps the recorded tables; any other value is refused.
+/// `gp100_pmu_ladder=0` (the default) withholds every recorded per-card table, also at an
+/// address that matches a recorded card (a PCI address is not a card identity: another
+/// P100-PCIE-16GB at a recorded address is another card). 1 allows the recorded tables
+/// (opt-in); any other value is refused. Written against the two cards of the first recording
+/// (0a, 09); the tables at 01..03 belong to other recordings and are not leaned on.
 #[test]
 fn ladder_parameter_withholds_recorded_tables() {
     let bytes = image();
-    const CARD_02: Option<(u16, u8, u8, u8)> = Some((0, 0x02, 0, 0));
-    const CARD_03: Option<(u16, u8, u8, u8)> = Some((0, 0x03, 0, 0));
-    // Recorded tables allowed: both bus 02 (2657 captured in 171316) and bus 03 have a
-    // 2657000 stock point and build Stock; StageOne (parameter 1) builds too.
-    assert_eq!(check_card(CARD_02, P100_16GB, 0), Ok(()));
-    assert_eq!(check_card(CARD_02, P100_16GB, 1), Ok(()));
-    assert_eq!(check_card(CARD_03, P100_16GB, 0), Ok(()));
+    // Recorded tables allowed (`check_card` passes 1): both cards have a plan and build
+    // Stock (plan_top 0) and StageOne (plan_top 1).
+    assert_eq!(check_card(CARD_0A, P100_16GB, 0), Ok(()));
+    assert_eq!(check_card(CARD_0A, P100_16GB, 1), Ok(()));
+    assert_eq!(check_card(CARD_09, P100_16GB, 0), Ok(()));
+    assert_eq!(check_card(CARD_09, P100_16GB, 1), Ok(()));
     assert_eq!(
-        choose(ALL_AUTO, || check(CARD_02, 0, Ok(bytes.as_slice()))),
+        choose(ALL_AUTO, || check(CARD_0A, 0, Ok(bytes.as_slice()))),
         Choice::Plan
     );
     assert_eq!(
-        choose(ALL_AUTO, || check(CARD_03, 0, Ok(bytes.as_slice()))),
+        choose(ALL_AUTO, || check(CARD_09, 1, Ok(bytes.as_slice()))),
         Choice::Plan
     );
-    assert_eq!(
-        choose(ALL_AUTO, || check(CARD_02, 1, Ok(bytes.as_slice()))),
-        Choice::Plan
-    );
-    // Withheld: no plan at any recorded address, and no file is requested.
-    for (card, packed) in [(CARD_02, 0x0200), (CARD_0A, 0x0a00), (CARD_09, 0x0900)] {
+    // Withheld (the default, 0): no plan at any recorded address, and no file is requested.
+    for (card, packed) in [(CARD_0A, 0x0a00), (CARD_09, 0x0900)] {
         assert_eq!(
-            check_card_with_ladder(card, P100_16GB, 0, 1),
+            check_card_with_ladder(card, P100_16GB, 0, 0),
             Err(Refusal::new(Why::LadderOff, packed))
         );
         let requested = Cell::new(false);
         let choice = choose(ALL_AUTO, || {
-            check_card_with_ladder(card, P100_16GB, 0, 1)?;
+            check_card_with_ladder(card, P100_16GB, 0, 0)?;
             requested.set(true);
             check_image(Ok(bytes.as_slice()))
         });
@@ -212,13 +209,14 @@ fn ladder_parameter_withholds_recorded_tables() {
         assert_eq!(choice.note(), 0x100 + Why::LadderOff as u32);
         assert!(!requested.get());
     }
-    // An unknown value is refused as such; an unknown address still reads as no plan.
+    // An unknown value is refused as such; an unknown address still reads as no plan, with
+    // the recorded tables allowed (1), so the address is what refuses it.
     assert_eq!(
         check_card_with_ladder(CARD_0A, P100_16GB, 0, 2),
         Err(Refusal::new(Why::LadderValue, 2))
     );
     assert_eq!(
-        check_card_with_ladder(Some((0, 0x04, 0, 0)), P100_16GB, 0, 0),
+        check_card_with_ladder(Some((0, 0x04, 0, 0)), P100_16GB, 0, 1),
         Err(Refusal::new(Why::Card, 0x0400))
     );
     // Another board is still refused as a board, before the ladder value.
@@ -375,7 +373,7 @@ fn kernel_defaults_match_the_plan_settings() {
     assert_eq!(owner.matches("means 4, 15, 1, 1").count(), 4);
     for line in [
         "static unsigned int gp100_pmu_plan_top;",
-        "static unsigned int gp100_pmu_ladder = 1;",
+        "static unsigned int gp100_pmu_ladder = 0;",
         "static unsigned int gp100_pmu_point;",
         "static unsigned int gp100_pmu_margin;",
         "static unsigned int gp100_pmu_ctrl;",
@@ -385,13 +383,13 @@ fn kernel_defaults_match_the_plan_settings() {
         assert!(owner.contains(line), "{line}");
     }
     assert_eq!(PlanTop::from_parameter(0), Some(PlanTop::Stock));
-    assert_eq!(Source::from_parameter(0), Some(Source::Recorded));
+    assert_eq!(Source::from_parameter(1), Some(Source::Recorded));
     let kernel = include_str!("../../kernel/gp100_pmu.rs");
     assert!(kernel.contains("pub(crate) fn plan_settings(pci: *mut c_void) -> Settings {"));
     assert!(kernel.contains(
         "if plan_choice::marked(pci) {\n        Settings::PLAN\n    } else {\n        given_settings().explicit()\n    }"
     ));
-    assert!(kernel.contains("fn ladder_recorded() -> bool {\n    ladder_parameter() == 0\n}"));
+    assert!(kernel.contains("fn ladder_recorded() -> bool {\n    ladder_parameter() == 1\n}"));
     assert!(kernel.contains("let choice = plan_default::choose(given_settings(), || {"));
     assert!(kernel.contains("let plan_top = unsafe { nv_rs_gp100_pmu_plan_top() };"));
     assert!(kernel.contains(
@@ -417,12 +415,7 @@ fn refused_plan_top_with_the_explicit_four() {
     assert!(!checked.get());
     for bad in [2u32, 3, u32::MAX] {
         assert_eq!(PlanTop::from_parameter(bad), None);
-        for card in [
-            CARD_0A,
-            CARD_09,
-            Some((0, 0x02, 0, 0)),
-            Some((0, 0x03, 0, 0)),
-        ] {
+        for card in [CARD_0A, CARD_09] {
             assert_eq!(
                 check_card(card, P100_16GB, bad),
                 Err(Refusal::new(Why::PlanTop, bad))

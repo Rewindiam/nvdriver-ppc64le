@@ -1015,16 +1015,17 @@ mod replay_slots {
     }
 }
 
-/// `gp100_pmu_ladder` as given: 0 recorded per-card tables, 1 withheld, other values refused.
+/// `gp100_pmu_ladder` as given: 1 recorded per-card tables (opt-in), 0 withheld (the default),
+/// other values refused.
 fn ladder_parameter() -> u32 {
     unsafe { nv_rs_gp100_pmu_ladder() }
 }
 
 /// Whether the recorded per-card tables (ladder, plan, outer limit, first and second point
-/// voltages) may be used. Only 0 allows them; 1 withholds them and any other value is refused
-/// everywhere they would be consulted.
+/// voltages) may be used. Only 1 allows them; 0, the default, withholds them and any other
+/// value is refused everywhere they would be consulted.
 fn ladder_recorded() -> bool {
-    ladder_parameter() == 0
+    ladder_parameter() == 1
 }
 
 /// The four parameters as loaded (`plan_default::AUTO` where not given).
@@ -1379,7 +1380,11 @@ impl RtosStorage {
         let boot_vector = gp100_rtos::pmu_boot_vector(wpr_image).ok_or(-22)?;
         let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
         let known = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
-        let table = if known {
+        // The duty cap is a per-card recorded value too, so it sits behind the same switch as
+        // the tables: with them withheld (or an address that cannot be read) the fallback
+        // (`gp100_rtos::duty_cap`'s `_ => 62`) applies, never another card's recorded cap.
+        let recorded = ladder_recorded();
+        let table = if known && recorded {
             gp100_rtos::duty_cap(domain, bus, dev, func)
         } else {
             gp100_rtos::duty_cap(u16::MAX, 0, 0, 0)
@@ -1392,7 +1397,6 @@ impl RtosStorage {
         // the first voltage request (`Rtos::ladder_refused`).
         let (vendor, device) = pci_ids(pci);
         let board = ladder::ladder_board(vendor, device);
-        let recorded = ladder_recorded();
         let plan = match (perf, PlanTop::from_parameter(plan_top_parameter)) {
             (Some(Perf::UntilTeardown | Perf::TimeLimit), Some(top))
                 if known && board && recorded =>
@@ -2860,7 +2864,9 @@ impl Rtos {
             } => (5, 7, u32::from(rail) << 24 | uv & 0xff_ffff, low_uv, high_uv),
             // The message's "code 0x600" with the difference found (µV).
             ladder::NotThisCard::Difference { uv, .. } => (6, 8, 6 << 8, uv, 0),
-            ladder::NotThisCard::Disabled => (7, 8, 7, 0, 0),
+            // Withheld (`gp100_pmu_ladder` not 1): the card's values were never compared, so
+            // event 12 says so; event 8 stays for the comparison refusals above.
+            ladder::NotThisCard::Disabled => (7, 12, 7, 0, 0),
         };
         note(pci, note::REPLAY_REFUSED, 5);
         note(pci, note::REPLAY_REFUSED, code);

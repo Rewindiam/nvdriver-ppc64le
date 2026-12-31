@@ -52,7 +52,9 @@ autosuspend does not engage until DRM is unloaded or fixed.
 Production options used on the test host: `uvm_sysfs_compat=1 runtime_engines=1
 pci_target=0000:02:00.0,0000:03:00.0 gp100_cold_post=1 gp100_pmu_rtos=4 gp100_pmu_step=15
 gp100_pmu_perf=1 gp100_pmu_hub=1 gp100_pmu_plan_top=0 p100_hbm_ndiv=62 gp100_pmu_i2c=1
-gp100_pmu_ladder=0` (B state: `iommu=pt`, no `p2p_iommu`, no `rtd3_enable`).
+gp100_pmu_ladder=0` (B state: `iommu=pt`, no `p2p_iommu`, no `rtd3_enable`). At the time
+`gp100_pmu_ladder=0` was the opt-in for the recorded per-card tables; the encoding was later
+inverted, so the same run today is `gp100_pmu_ladder=1` (see Options and defaults).
 
 ### Master merge validation (2026-12-23, merge commit `7061a297`)
 
@@ -326,11 +328,12 @@ harnesses are updated in `0a1b0f2c`.
 
 | Commit | What | Author / PR |
 |---|---|---|
-| `81a102b8` | `gp100_pmu_ladder` defaults to 1 (recorded per-card tables are opt-in) | Rewindiam, PR #5 |
+| `9b4b1be40` | `gp100_pmu_ladder` added: withholds the recorded per-card tables unless opted in | Rewindiam |
+| `6c5974c45` | `gp100_pmu_ladder` defaults to 1 (recorded tables withheld unless opted in) | Rewindiam |
 | `92d59b5d` | Merge P13 LS PMU I2C board power: 7 commits from PR #2034 (GP104/Pascal INA3221 over LS PMU I2C RPC) + GP100 build fixes `8f0a9ec0` + GP100 port `6dc4c374`, `367c2dbe` (real PMU RTOS FBQ session, `gp100_pmu_i2c=1`) | forkymcforkface (PR #2034), Rewindiam (P13) |
 | `7d635602` | Merge D2 tests: 9 tests for PMU plan replay/ladder/image parsing/defaults | Rewindiam (`4bd599b6`) |
 | `145777e5` | `tools/gp100_pmu/`: capture per-card PMU data, build replay and ladder tables | Rewindiam, PR #6 (`434a55e5`) |
-| `32bb0c00` | Adapt default test to `gp100_pmu_ladder=1`, apply rustfmt | Rewindiam |
+| `e4d0246c1` | Adapt default test to `gp100_pmu_ladder=1`, apply rustfmt | Rewindiam |
 
 ## Deliberately not included
 
@@ -342,9 +345,12 @@ harnesses are updated in `0a1b0f2c`.
 
 ## Options and defaults
 
-- `gp100_pmu_ladder=1` (default): recorded per-card tables (ladders, built-in plan, outer
-  limits) are **withheld**; set `gp100_pmu_ladder=0` to opt in on cards for which the recorded
-  tables match (BDF + VBIOS).
+- `gp100_pmu_ladder=0` (default): recorded per-card tables (ladders, built-in plan, outer
+  limits) are **withheld**; set `gp100_pmu_ladder=1` to opt in on cards for which the recorded
+  tables match (BDF + VBIOS). Any other value is refused and withholds the tables too. (The
+  encoding was inverted from the 2026-12-23 records above and in the commits table: there `0`
+  was the opt-in and `1` the withholding default. The default behaviour — tables withheld —
+  is unchanged; only the value that selects it moved.)
 - `gp100_pmu_i2c=0` (default): opt-in board power over LS PMU I2C RPC. Requires the card's
   built-in clock plan (`gp100_pmu_rtos=4`, Stock plan). On our P100 (VBIOS 86.00.41.00.06)
   the VBIOS layout selects port 2, INA3221 addresses 0x40/0x41, inputs 0/2, offset 400 mA.
@@ -418,7 +424,8 @@ Final 1-hour mixed soak on KO `d75668a2` (2026-12-22 13:27-14:27 UTC): LLM 809 c
 errors=0, median 72.48 tok/s (min 47.53, max 78.45); 3D 12/12 cycles OK (GLES 24/24 passed:true,
 Vulkan 24/24 clear/compute/graphics True); Xid 0, health 200, power 57.53/62.11 W, 43/51 C.
 Remaining: longer 12-24 h soak, HBM66/L2 decode timing, D3cold, fan/idle power. `gp100_pmu_ladder=0`, `p100_hbm_ndiv=62`, `gp100_pmu_i2c=1`,
-`gp100_pmu_rtos=4` used on the test server.
+`gp100_pmu_rtos=4` used on the test server (`gp100_pmu_ladder=0` was the recorded-tables opt-in
+under the encoding at the time; after the inversion it is `gp100_pmu_ladder=1`).
 
 ## One-command build from this fork (verified 2026-12-22 14:41 UTC)
 
@@ -460,7 +467,7 @@ performed by the build; the installed production KO on the test server remains t
 ```
 make modules && make uvm-bridge && make modeset-bridge
 # options: ... gp100_pmu_rtos=4 gp100_pmu_step=15 gp100_pmu_perf=1 gp100_pmu_hub=1 gp100_pmu_plan_top=0
-#          p100_hbm_ndiv=62 gp100_pmu_i2c=1 gp100_pmu_ladder=0
+#          p100_hbm_ndiv=62 gp100_pmu_i2c=1 gp100_pmu_ladder=1
 ```
 
 Rollback: restore the previous `nvidia_rs.ko` and `/etc/modprobe.d/nvdriver.conf` from a

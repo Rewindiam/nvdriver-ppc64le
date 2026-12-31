@@ -3,7 +3,8 @@
 Standalone helpers for capturing GP100 P100 per-card PMU data and building the
 `gp100-replay-<bus>.bin` (GP1RPLY2) and ladder tables used with
 `gp100_pmu_step=15` (`gp100_pmu_rtos=4 gp100_pmu_perf=1 gp100_pmu_hub=1
-gp100_pmu_plan_top=0 gp100_pmu_ladder=0`; see the `gp100_pmu_ladder` change).
+gp100_pmu_plan_top=0 gp100_pmu_ladder=1`; the recorded tables are opt-in: `0`, the default,
+withholds them; see the `gp100_pmu_ladder` change).
 
 These scripts do not contain NVIDIA code, firmware, or stock-driver bytes. They
 read data from the card and driver distribution on the machine where they run.
@@ -31,8 +32,9 @@ then reloads `nvidia_rs` firmware/modules and restarts the inference service. Se
 capture window logs for the exact sequence.
 
 Recorded per-card tables are device-specific: a PCI address is not a card
-identity, so the driver withholds them by default (`gp100_pmu_ladder=1`) and
-only uses them with an explicit `=0` on the card they were captured from.
+identity, so the driver withholds them by default (`gp100_pmu_ladder=0` is the
+default) and only uses them with an explicit `=1` on the card they were
+captured from.
 
 The research queue sniffer used during development (`sniff_lpq.py`) is not
 included.
