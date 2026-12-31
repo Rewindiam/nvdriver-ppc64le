@@ -5456,8 +5456,10 @@ Existing entries keep their original numbers.
   of the runqueue — `OK` also for the video engines and SEC2 — and answers `0x57` for an engine that is not there.
 - **nvdriver:** on a GP100 it answers the graphics engine (1) with its dedicated GRCE (11) and the GRCE with the
   graphics engine; the two async copy engines (9, 10) get an empty list while their LCE exists, and `0x57` when the
-  LCE is stubbed, as stock does. Every other engine (video, SEC2, ...) is NOT_SUPPORTED, and an active NVLink mask is
-  NOT_SUPPORTED: a P100-SXM2 board has NVLink links and its partner layout is not modelled, so it is refused. The
+  LCE is stubbed, as stock does; an async CE query does not depend on the dedicated GRCE (COPY2), which only the GR
+  and GRCE queries need — they are NOT_SUPPORTED without it. Every other engine (video, SEC2, ...) is NOT_SUPPORTED,
+  and an active NVLink mask is NOT_SUPPORTED: a P100-SXM2 board has NVLink links and its partner layout is not
+  modelled, so it is refused. The
   `partnershipClassId` must be a FIFO class of the GP100 class database: an unlisted class is INVALID_CLASS and a
   listed non-FIFO class is NOT_SUPPORTED. No stock record of this control's class gate exists; the statuses follow
   the repository's lookup-miss convention (INVALID_CLASS) and the FIFO-class requirement of the control.

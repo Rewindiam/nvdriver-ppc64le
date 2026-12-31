@@ -7774,20 +7774,27 @@ pub fn gp100_engine_partnerlist(
         return status::NOT_SUPPORTED;
     }
     let present = (!mapping.stubbed()) & 0x07;
-    if present & 0x04 == 0 {
-        return status::NOT_SUPPORTED;
-    }
     let partners: &[u32] = match engine {
-        1 => &[11],
+        1 | 11 => {
+            // The GR <-> GRCE partnership needs the dedicated GRCE (COPY2, LCE2).
+            if present & 0x04 == 0 {
+                return status::NOT_SUPPORTED;
+            }
+            if engine == 1 {
+                &[11]
+            } else {
+                &[1]
+            }
+        }
         9 | 10 => {
-            // An async CE keeps its empty list only while its own LCE exists; a stubbed LCE
-            // is an engine that is not there (stock: `0x57`), not an engine without partners.
+            // An async CE depends only on its own LCE, not on COPY2: it keeps its empty list
+            // while that LCE exists, and a stubbed LCE is an engine that is not there
+            // (stock: `0x57`), not an engine without partners.
             if present & (1 << (engine - 9)) == 0 {
                 return status::OBJECT_NOT_FOUND;
             }
             &[]
         }
-        11 => &[1],
         _ => return status::NOT_SUPPORTED,
     };
     let mut listed = false;

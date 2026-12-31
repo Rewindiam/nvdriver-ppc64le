@@ -5472,6 +5472,39 @@ fn gp100_ce_caps_v2_and_engine_partnerlist() {
         status::OK
     );
     assert_eq!(u32::from_le_bytes(p[0x10..0x14].try_into().unwrap()), 11);
+    // An async CE depends only on its own LCE, not on COPY2: with CE0 and CE1 present and
+    // COPY2 (LCE2) absent, engine 9 and 10 keep their empty list; only the GR/GRCE queries
+    // need the dedicated GRCE.
+    let mut async_regs = [0x0fu32; 11];
+    async_regs[0] = 0;
+    async_regs[1] = 1;
+    async_regs[9] = 0;
+    async_regs[10] = 0;
+    let async_map = CeMapping::from_registers_for_arch(arch, &async_regs).unwrap();
+    assert_eq!(async_map.stubbed() & 0x07, 0x04);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&9u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &async_map, &mut p),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 0);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&10u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &async_map, &mut p),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0xc..0x10].try_into().unwrap()), 0);
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&1u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+    assert_eq!(
+        gp100_engine_partnerlist(arch, stage, 0, &async_map, &mut p),
+        status::NOT_SUPPORTED
+    );
     let mut p = [0u8; 143];
     assert_eq!(
         gp100_engine_partnerlist(arch, stage, 0, &map, &mut p),
