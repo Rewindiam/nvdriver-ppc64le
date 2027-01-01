@@ -12083,12 +12083,16 @@ impl LiveEngine {
     /// Check the mapped buffers of the root supplied to the MMU writers.
     #[inline(never)]
     pub fn gr_reserved_overlap(&self, pde3: u64, va_base: u64, va_end: u64) -> bool {
-        pde3 != 0 && va_base < va_end && self.native_space_pdbs
+        if pde3 == 0 || va_base >= va_end {
+            return false;
+        }
+        self.native_space_pdbs
             .as_slice()
             .iter()
             .chain(self.native_space_pdb_quarantine.as_slice().iter())
-            .find(|&&(_, root)| root == pde3)
-            .is_some_and(|&(id, _)| self.native_gr_reserved_extent(id).overlaps(va_base, va_end - 1))
+            .any(|&(id, root)| {
+                root == pde3 && self.native_gr_reserved_extent(id).overlaps(va_base, va_end - 1)
+            })
     }
 
     fn append_single_runlist_channel(&mut self, gpu: u32, channel: nv_rs_core::fifo::RunlistChannel) -> NvStatus {
@@ -27793,10 +27797,17 @@ mod tests {
         );
         assert_eq!(eng.native_gr_reserved_extent(0), GrRanges::default());
         assert_eq!(eng.native_gr_reserved_extent(space_id + 1), GrRanges::default());
-        assert!(!eng.gr_reserved_overlap(0x1234_0000, GOLDEN_BUNDLE_CB_VA, GOLDEN_BUNDLE_CB_VA + 0x1000));
-        assert!(eng
-            .gr_reserved_overlap(root, GOLDEN_BUNDLE_CB_VA, GOLDEN_BUNDLE_CB_VA + 0x1000));
-        assert!(!eng.gr_reserved_overlap(root, GOLDEN_BUNDLE_CB_VA + 0x5000, GOLDEN_BUNDLE_CB_VA + 0x6000));
+        assert!(!eng.gr_reserved_overlap(
+            0x1234_0000,
+            GOLDEN_BUNDLE_CB_VA,
+            GOLDEN_BUNDLE_CB_VA + 0x1000
+        ));
+        assert!(eng.gr_reserved_overlap(root, GOLDEN_BUNDLE_CB_VA, GOLDEN_BUNDLE_CB_VA + 0x1000));
+        assert!(!eng.gr_reserved_overlap(
+            root,
+            GOLDEN_BUNDLE_CB_VA + 0x5000,
+            GOLDEN_BUNDLE_CB_VA + 0x6000
+        ));
 
         // The golden context leaf survives: it is mapped, and neither a client map nor a
         // client clear over its range touches it.
@@ -27849,8 +27860,14 @@ mod tests {
             status::INVALID_ARGUMENT
         );
         assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
-        assert_ne!(eng.map_vram_in_pdb_full(root, 0x2000_0000, 0x40_0000, 0x1000, 0, false, false, false), status::INVALID_ARGUMENT);
-        assert_eq!(eng.unmap_in_pdb_checked(root, 0x2000_0000, 0x1000, false), status::OK);
+        assert_ne!(
+            eng.map_vram_in_pdb_full(root, 0x2000_0000, 0x40_0000, 0x1000, 0, false, false, false),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            eng.unmap_in_pdb_checked(root, 0x2000_0000, 0x1000, false),
+            status::OK
+        );
 
         // Releasing the root removes the reservation; a different space's root is unaffected.
         eng.pagepool_phys = 0x50_0000;
