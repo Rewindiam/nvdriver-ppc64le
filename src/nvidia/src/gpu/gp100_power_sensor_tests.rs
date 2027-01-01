@@ -224,6 +224,34 @@ fn a_table_that_runs_past_32_bits_is_refused() {
     assert_eq!(parse_layout(&mut read), Err(Refusal::Overflow));
 }
 
+/// A table pointer whose 4-byte header would run past 0xffff_ffff is refused, not a panic.
+#[test]
+fn table_pointers_at_the_top_of_the_address_space_are_refused() {
+    for top in [0xffff_fffeu32, 0xffff_fffd] {
+        let rom_with = |perf_off: usize| {
+            let mut img = Image::p100();
+            img.rom[perf_off..perf_off + 4].copy_from_slice(&top.to_le_bytes());
+            img.rom
+        };
+        // Power sensor table pointer (BIT P +0x28).
+        let rom = rom_with(PERF + 0x28);
+        let mut read = |off: u32| rom.get(off as usize).copied();
+        assert_eq!(
+            parse_layout(&mut read),
+            Err(Refusal::Overflow),
+            "power sensor at {top:#x}"
+        );
+        // Topology table pointer (BIT P +0x3c).
+        let rom = rom_with(PERF + 0x3c);
+        let mut read = |off: u32| rom.get(off as usize).copied();
+        assert_eq!(
+            parse_layout(&mut read),
+            Err(Refusal::Overflow),
+            "topology at {top:#x}"
+        );
+    }
+}
+
 // ------------------------------------------------------------------ the arithmetic
 
 /// Register words for a current through 2 mΩ and a bus voltage.

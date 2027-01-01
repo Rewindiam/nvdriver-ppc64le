@@ -151,6 +151,8 @@ fn b(rom: &mut impl Rom, at: u32) -> Result<u8, Refusal> {
 /// `(version, header, entry size, count)` of a table whose first four bytes are version,
 /// header, then entry size and count (`size_first`) or count and entry size.
 fn table_head(rom: &mut impl Rom, at: u32, size_first: bool) -> Result<(u8, u8, u8, u8), Refusal> {
+    // The four header bytes lie at `at..=at + 3`; checked once so the reads below cannot wrap.
+    at.checked_add(3).ok_or(Refusal::Overflow)?;
     let (v, h) = (b(rom, at)?, b(rom, at + 1)?);
     let (x, y) = (b(rom, at + 2)?, b(rom, at + 3)?);
     Ok(if size_first {
