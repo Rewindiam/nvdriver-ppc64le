@@ -685,8 +685,12 @@ fn gpu_016c(params: &mut [u8]) -> NvStatus {
 /// context buffer (`a35890`: `cmpq $0, struct+0x30`). Other engines keep 0. `u32@0 == 0` ->
 /// `INVALID_ADDRESS`, `0xffffffff` -> `INVALID_ARGUMENT`. The fixed 0x4000 size and the
 /// 0/0 reply for other engines are stock divergence SD-5277b.
+///
+/// GP100-only: these context sizes are REA-verified on GP100/P100 only, so `Gpu::control`
+/// intercepts `0x00801707` behind `gpu.is_gp100()` and this handler is unreachable for other
+/// chips, which keep the stock `NOT_SUPPORTED`. `dispatch` deliberately does not route here.
 #[inline(never)]
-fn dev_fifo_1707(params: &mut [u8]) -> NvStatus {
+pub(crate) fn dev_fifo_1707(params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -784,7 +788,9 @@ fn internal_0a04(params: &mut [u8]) -> NvStatus {
 pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     let st = match cmd {
         CMD_DEV_GPU_0294 | CMD_GPU_0140 => zero_and_return(params, 4, status::OK),
-        CMD_DEV_FIFO17_1707 => dev_fifo_1707(params),
+        // 0x00801707 is intercepted in `Gpu::control` behind `gpu.is_gp100()`; the GP100 ZCULL
+        // context sizes are verified there only, so this chip-blind dispatch must not route it
+        // (other chips keep the stock NOT_SUPPORTED, SD-5277b).
         CMD_DEV_FIFO17_1714 => dev_fifo_1714(params),
         CMD_DEV_INTERNAL_2007 => {
             if params.is_empty() {
