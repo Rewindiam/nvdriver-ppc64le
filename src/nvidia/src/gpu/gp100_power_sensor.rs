@@ -2,7 +2,8 @@
 //! TI INA3221 power monitors over the PMGR I2C port's bit-bang register. The sensors are read
 //! only: the bytes this code puts on the bus are a device address and the register pointer of a
 //! read-only register. The port is driven through its override register, the only register this
-//! code writes, which is restored to the value found (module parameter `gp100_pwr_sensor`, report 35).
+//! code writes, which is restored to the value found (report 35). Nothing here reads a module
+//! parameter yet; the mode values are defined below for the stacked power-cap PR to select.
 //!
 //! **Where the sensors are** (both P100 VBIOS images, 86.00.41.00.06 and 86.00.4d.00.01, have the
 //! same bytes here; formats as nouveau reads them, `nvkm/subdev/bios/{dcb,i2c,extdev,iccsense}.c`):
@@ -132,6 +133,9 @@ impl<F: FnMut(u32) -> Option<u8>> Rom for F {
     }
 }
 
+// Not `nv_rs_core::le::u16`: that reads a slice that is already in memory, and this reads through
+// the `Rom` trait, one byte at a time, where each byte can fail separately. The two-byte array
+// here is a scalar conversion, not a `copy`/`fill` that LLVM would lower to `memcpy`.
 fn u16_at(rom: &mut impl Rom, at: u32) -> Result<u16, Refusal> {
     let lo = rom.byte(at).ok_or(Refusal::Unreadable)?;
     let hi = rom.byte(at + 1).ok_or(Refusal::Unreadable)?;
