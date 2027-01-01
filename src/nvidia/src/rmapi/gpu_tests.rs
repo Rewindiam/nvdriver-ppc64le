@@ -25647,7 +25647,10 @@ mod pr10_tests {
             0,
             "a client map over a native GR buffer must be refused"
         );
-        assert!(node.classes.find_dma_map(cl, 0x7102, 0x3e01, gr_base).is_none());
+        assert!(node
+            .classes
+            .find_dma_map(cl, 0x7102, 0x3e01, gr_base)
+            .is_none());
         assert!(
             !node
                 .classes
@@ -25697,10 +25700,12 @@ mod pr10_tests {
             "default-space mapping at `va` must survive the native-space free"
         );
         assert!(
-            !eng.unmap_sparse_log.iter().any(|&(g, pdb, v, size, _)| g == gpu_id
-                && pdb == native_pdb
-                && v < gr_end
-                && v + size > gr_base),
+            !eng.unmap_sparse_log
+                .iter()
+                .any(|&(g, pdb, v, size, _)| g == gpu_id
+                    && pdb == native_pdb
+                    && v < gr_end
+                    && v + size > gr_base),
             "the sparse free must leave the native GR buffer mapped: {:?}",
             eng.unmap_sparse_log
         );
