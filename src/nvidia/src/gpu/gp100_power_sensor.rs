@@ -1,7 +1,8 @@
 //! Tesla P100 PCIe 16 GB (GP100, `10de:15f8`) board power, read by the host from the board's two
-//! TI INA3221 power monitors over the PMGR I2C port's bit-bang register. Read only: the only bytes
-//! this code can put on the bus are a device address and the register pointer of a read-only
-//! register (module parameter `gp100_pwr_sensor`, report 35).
+//! TI INA3221 power monitors over the PMGR I2C port's bit-bang register. The sensors are read
+//! only: the bytes this code puts on the bus are a device address and the register pointer of a
+//! read-only register. The port is driven through its override register, the only register this
+//! code writes, which is restored to the value found (module parameter `gp100_pwr_sensor`, report 35).
 //!
 //! **Where the sensors are** (both P100 VBIOS images, 86.00.41.00.06 and 86.00.4d.00.01, have the
 //! same bytes here; formats as nouveau reads them, `nvkm/subdev/bios/{dcb,i2c,extdev,iccsense}.c`):
@@ -110,6 +111,8 @@ pub enum Refusal {
     Topology,
     /// A board input has no shunt, or one outside 0.25..=16 mΩ.
     Shunt,
+    /// A table runs past the 32-bit address space.
+    Overflow,
 }
 
 impl Refusal {
@@ -155,6 +158,13 @@ fn table_head(rom: &mut impl Rom, at: u32, size_first: bool) -> Result<(u8, u8, 
     } else {
         (v, h, y, x)
     })
+}
+
+/// Refuses a table whose header and entries would run past 32 bits from `at`.
+fn table_end(at: u32, hdr: u8, size: u8, count: u8) -> Result<(), Refusal> {
+    let len = u32::from(hdr) + u32::from(count) * u32::from(size);
+    at.checked_add(len).ok_or(Refusal::Overflow)?;
+    Ok(())
 }
 
 /// The data offset of BIT token `P` version 2 when it is at least `min` bytes long.
@@ -226,6 +236,8 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
     if st == 0 || st_ver != 0x20 || st_size < 13 || st_count == 0 || st_count > 16 {
         return Err(Refusal::SensorTable);
     }
+    // Every entry and field read below lies under this end, so the sums in `entry` cannot wrap.
+    table_end(st, st_hdr, st_size, st_count)?;
     let entry = |i: u8| st + u32::from(st_hdr) + u32::from(i) * u32::from(st_size);
     let mut rails = [0u8; 2];
     let mut n = 0usize;
@@ -285,6 +297,8 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
     if tp == 0 || tp_ver != 0x20 || tp_size < 16 || u32::from(tp_count) <= TOPOLOGY_BOARD[1] {
         return Err(Refusal::Topology);
     }
+    // As for the power sensor table: every channel and field read below lies under this end.
+    table_end(tp, tp_hdr, tp_size, tp_count)?;
     let channel = |i: u32| tp + u32::from(tp_hdr) + i * u32::from(tp_size);
     let total = channel(TOPOLOGY_TOTAL);
     let board_offset_ma = u16_at(rom, total + 10)?;

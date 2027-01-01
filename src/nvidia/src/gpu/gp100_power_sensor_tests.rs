@@ -206,6 +206,24 @@ fn layouts_that_are_not_the_recorded_one_are_refused() {
     assert_eq!(parse_layout(&mut holed), Err(Refusal::Unreadable));
 }
 
+#[test]
+fn a_table_that_runs_past_32_bits_is_refused() {
+    let mut img = Image::p100();
+    let top = 0xffff_fff0u32;
+    img.rom[PERF + 0x28..PERF + 0x2c].copy_from_slice(&top.to_le_bytes());
+    // The power sensor table's header sits at the top of the address space; nothing past it reads.
+    let head = [0x20u8, 8, 21, 3];
+    let rom = &img.rom;
+    let mut read = |off: u32| -> Option<u8> {
+        if off >= top {
+            head.get((off - top) as usize).copied()
+        } else {
+            rom.get(off as usize).copied()
+        }
+    };
+    assert_eq!(parse_layout(&mut read), Err(Refusal::Overflow));
+}
+
 // ------------------------------------------------------------------ the arithmetic
 
 /// Register words for a current through 2 mΩ and a bus voltage.
