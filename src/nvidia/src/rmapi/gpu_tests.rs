@@ -25648,6 +25648,16 @@ mod pr10_tests {
             "a client map over a native GR buffer must be refused"
         );
         assert!(node.classes.find_dma_map(cl, 0x7102, 0x3e01, gr_base).is_none());
+        assert!(
+            !node
+                .classes
+                .memory
+                .dma_mappings
+                .iter()
+                .flatten()
+                .any(|m| m.client == cl && m.space == 0x9101 && m.base == gr_base),
+            "a refused client map must leave no transactional dma_mappings record"
+        );
 
         // Free the sparse reservation: its PTEs are cleared only in the native root.
         eng.unmap_sparse_log.clear();
