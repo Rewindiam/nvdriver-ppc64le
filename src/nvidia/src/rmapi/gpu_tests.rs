@@ -29904,6 +29904,8 @@ mod pr10_tests {
                 0,
                 false,
                 false,
+                false,
+                false,
             )
             .expect("fallback VA in device B's root");
         assert_eq!(va, 0x11_0000);
@@ -30181,6 +30183,8 @@ mod pr10_tests {
                 None,
                 crate::mmu::v2_map::VA_LIMIT,
                 true,
+                true,
+                false,
                 false,
             )
             .expect("dynamic VA in the default GSP space");
@@ -30203,6 +30207,8 @@ mod pr10_tests {
             None,
             crate::mmu::v2_map::VA_LIMIT,
             true,
+            true,
+            false,
             false,
         ));
         assert!(!node.classes.dma_va_available(
@@ -30216,6 +30222,8 @@ mod pr10_tests {
             None,
             crate::mmu::v2_map::VA_LIMIT,
             true,
+            true,
+            false,
             false,
         ));
         assert_eq!(
@@ -30280,12 +30288,135 @@ mod pr10_tests {
                 crate::mmu::v2_map::VA_LIMIT,
                 true,
                 true,
+                false,
+                true,
             )
             .expect("externally owned dynamic VA");
         assert_eq!(
             ext_va,
             memory::GSP_KERNEL_CTX_VA_BASE,
             "an externally owned space keeps the kernel context reservation"
+        );
+    }
+
+    /// A native (non-GSP-RM) GV100 target reserves the kernel context range
+    /// `[0xf0_0000_0000, 0xff_ffff_ffff]` too: the final map guard rejects that range on
+    /// every target that reserves it (`reserves_kernel_ctx_va` covers GV100 and Pascal and
+    /// later without GSP-RM), so the dynamic search skips it even with `gsp_reserved ==
+    /// false`. With everything below it taken by a `dma_maps` record, the dynamic mapping
+    /// moves above `0xff_ffff_ffff` instead of landing in the reservation; the availability
+    /// check agrees and leaves the VA table alone.
+    #[test]
+    fn dynamic_va_skips_kernel_context_reservation_on_native_gv100_too() {
+        let mut node = shared_dir_node(1, false);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let who = caller(21, false, 0b11);
+        let cl = root(&mut node, &who);
+        let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+        assert!(node
+            .gpus
+            .facts(gpu)
+            .is_some_and(|f| f.is_gv100() && !f.uses_gsp_rm()));
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                cl,
+                0x101,
+                CLASS_DEVICE,
+                &mut device_block(cl)
+            ),
+            0
+        );
+        let dir = crate::rmapi::channel::PageDir {
+            address: 0x3000_0000,
+            entries: 512,
+            sysmem: false,
+        };
+        assert_eq!(
+            node.classes
+                .set_device_default_directory(cl, 0x101, Some(dir)),
+            status::OK
+        );
+        let dev_sid = node.classes.device_default_space_id(cl, 0x101);
+        // Occupy every dynamic byte below the kernel context reservation on the default
+        // root `(gpu, pdb 0x3000_0000, dev_sid)` with one pending-cleanup `dma_maps` record.
+        let first_dyn = 0x1_2000_0000u64;
+        let before_ctx = memory::GSP_KERNEL_CTX_VA_BASE - 1;
+        let occupied = before_ctx + 1 - first_dyn;
+        let rec = DmaMapRecord {
+            client: cl,
+            dma: 0x7001,
+            memory: 0x3e01,
+            resolved_mem: 0x3e01,
+            gpu,
+            space_pdb: dir.address,
+            space_id: dev_sid,
+            va: first_dyn,
+            size: occupied,
+            phys_gpu: gpu,
+            phys_size: occupied,
+            phys_backing: None,
+            pending_cleanup: true,
+            hw_mapped: false,
+            mem_mapper: false,
+            dma_sparse: false,
+            made: None,
+        };
+        assert!(node.classes.reserve_unconfirmed_dma_map(rec).is_some());
+        // A dynamic 64 KiB mapping in the default space skips the kernel context range on
+        // the native target: `kernel_ctx_reserved` comes from `reserves_kernel_ctx_va`
+        // (GV100 reserves it without GSP-RM), not from `gsp_reserved`.
+        let (alloc_va, _slot) = node
+            .classes
+            .alloc_dma_va(
+                cl,
+                0,
+                0x7002,
+                0x3e02,
+                gpu,
+                dir.address,
+                dev_sid,
+                0x1_0000,
+                0x1_0000,
+                None,
+                crate::mmu::v2_map::VA_LIMIT,
+                false,
+                true,
+                false,
+                false,
+            )
+            .expect("dynamic VA in the native GV100 default space");
+        assert_eq!(
+            alloc_va,
+            memory::GSP_KERNEL_CTX_VA_LAST + 1,
+            "dynamic VA must move above the kernel context reservation on a native target"
+        );
+        // The availability check agrees: the span up to `VA_LIMIT` does not fit above the
+        // taken range, and the check does not change the VA table.
+        let count = node.classes.memory.dma_mappings.iter().flatten().count();
+        assert!(!node.classes.dma_va_available(
+            cl,
+            0,
+            0x7003,
+            gpu,
+            dir.address,
+            dev_sid,
+            crate::mmu::v2_map::VA_LIMIT - alloc_va,
+            None,
+            crate::mmu::v2_map::VA_LIMIT,
+            false,
+            true,
+            false,
+            false,
+        ));
+        assert_eq!(
+            node.classes.memory.dma_mappings.iter().flatten().count(),
+            count
         );
     }
 
@@ -30448,6 +30579,8 @@ mod pr10_tests {
                 None,
                 b_limit,
                 true,
+                true,
+                false,
                 false,
             ),
             "the orphan of B's root occupies every byte of B's window"
@@ -30471,6 +30604,8 @@ mod pr10_tests {
             None,
             b_limit,
             true,
+            true,
+            false,
             false,
         );
         assert!(
@@ -34202,6 +34337,8 @@ mod pr10_tests {
                 0x1_0000,
                 None,
                 crate::mmu::v2_map::VA_LIMIT,
+                false,
+                false,
                 false,
                 false,
             )
@@ -38796,6 +38933,8 @@ mod pr10_tests {
                 crate::mmu::v2_map::VA_LIMIT,
                 false,
                 false,
+                false,
+                false,
             )
             .expect("dynamic VA alloc must succeed outside quarantined range");
         assert!(
@@ -39468,6 +39607,8 @@ mod pr10_tests {
                 0,
                 false,
                 false,
+                false,
+                false,
             )
             .expect("fallback VA");
         assert!(
@@ -39487,6 +39628,8 @@ mod pr10_tests {
                 0x1_0000,
                 crate::mmu::v2_map::VA_LIMIT,
                 0,
+                false,
+                false,
                 false,
                 false,
             )
@@ -39509,6 +39652,8 @@ mod pr10_tests {
                 0x1_0000,
                 crate::mmu::v2_map::VA_LIMIT,
                 0,
+                false,
+                false,
                 false,
                 false,
             )
@@ -39534,13 +39679,16 @@ mod pr10_tests {
                 0,
                 false,
                 false,
+                false,
+                false,
             )
             .expect("small-space fallback VA");
         assert_eq!(small_fallback, crate::rmapi::vaspace::VA_START_MIN);
         assert!(node
             .classes
             .alloc_space_dma_va(
-                gpu_id, false, 0x56, 0x56, 0, 0, 0x1_0000, 0x1_0000, 0x10_0000, 0, false, false
+                gpu_id, false, 0x56, 0x56, 0, 0, 0x1_0000, 0x1_0000, 0x10_0000, 0, false, false,
+                false, false
             )
             .is_none());
 
@@ -53035,7 +53183,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     let len_252gib = 252 * (1u64 << 30);
     let va = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x71, 0x11, 0, 0, len_252gib, 0x1_0000, below, 0, false, false,
+            gpu_id, false, 0x71, 0x11, 0, 0, len_252gib, 0x1_0000, below, 0, false, false, false,
+            false,
         )
         .expect("252 GiB must fit in [VA_START_MIN, 256 GiB)");
     assert_eq!(va, crate::rmapi::vaspace::VA_START_MIN);
@@ -53046,7 +53195,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     let above = FALLBACK_VA_BASE + 1;
     let va = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x72, 0x12, 0, 0, len_252gib, 0x1_0000, above, 0, false, false,
+            gpu_id, false, 0x72, 0x12, 0, 0, len_252gib, 0x1_0000, above, 0, false, false, false,
+            false,
         )
         .expect("252 GiB must fit in the low window even when limit is just above 256 GiB");
     assert_eq!(va, crate::rmapi::vaspace::VA_START_MIN);
@@ -53056,6 +53206,7 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     let va = classes
         .alloc_space_dma_va(
             gpu_id, false, 0x73, 0x13, 0, 0, 0x1_0000, 0x1_0000, high_limit, 0, false, false,
+            false, false,
         )
         .expect("small mapping in the high window");
     assert_eq!(va, FALLBACK_VA_BASE, "prefers the high window when it fits");
@@ -53063,7 +53214,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     // falls back to the low window instead of failing.
     let va = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x73, 0x13, 0, 0, 0x1_0000, 0x1_0000, above, 0, false, false,
+            gpu_id, false, 0x73, 0x13, 0, 0, 0x1_0000, 0x1_0000, above, 0, false, false, false,
+            false,
         )
         .expect("small mapping falls back to the low window");
     assert_eq!(va, crate::rmapi::vaspace::VA_START_MIN);
@@ -53073,7 +53225,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     let at = FALLBACK_VA_BASE;
     let va = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x74, 0x14, 0, 0, len_252gib, 0x1_0000, at, 0, false, false,
+            gpu_id, false, 0x74, 0x14, 0, 0, len_252gib, 0x1_0000, at, 0, false, false, false,
+            false,
         )
         .expect("252 GiB must fit at limit == 256 GiB");
     assert_eq!(va, crate::rmapi::vaspace::VA_START_MIN);
@@ -53084,7 +53237,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     let too_big = FALLBACK_VA_BASE;
     assert!(classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x75, 0x15, 0, 0, too_big, 0x1_0000, above, 0, false, false
+            gpu_id, false, 0x75, 0x15, 0, 0, too_big, 0x1_0000, above, 0, false, false, false,
+            false
         )
         .is_none());
     // The same size fits when the limit covers it above FALLBACK_VA_BASE.
@@ -53100,6 +53254,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
             0x1_0000,
             FALLBACK_VA_BASE + too_big - 1,
             0,
+            false,
+            false,
             false,
             false,
         )
@@ -53124,6 +53280,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
             0,
             false,
             false,
+            false,
+            false,
         )
         .expect("a mapping crossing the 256 GiB boundary must be placed in the full interval");
     assert_eq!(va, crate::rmapi::vaspace::VA_START_MIN);
@@ -53146,6 +53304,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
             high_start,
             false,
             false,
+            false,
+            false,
         )
         .expect("dynamic VA at or above the explicit start");
     assert_eq!(va, high_start, "no window may start below vasStart");
@@ -53164,6 +53324,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
                 high_start,
                 false,
                 false,
+                false,
+                false,
             )
             .is_none(),
         "limit below the explicit space start must not allocate"
@@ -53175,7 +53337,7 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     let gsp_limit = 0x3_0000_0000 - 1;
     let gsp = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x77, 0x17, 0, 0, span, 0x1_0000, gsp_limit, 0, true, false,
+            gpu_id, false, 0x77, 0x17, 0, 0, span, 0x1_0000, gsp_limit, 0, true, true, false, false,
         )
         .expect("mapping overlapping the split-VAS reservation is bumped above it");
     assert!(
@@ -53190,7 +53352,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     let ctx_limit = memory::GSP_KERNEL_CTX_VA_LAST + ctx_span + 0x2_0000; // page rounding slack
     let ctx = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x78, 0x18, 0, 0, ctx_span, 0x1_0000, ctx_limit, 0, true, false,
+            gpu_id, false, 0x78, 0x18, 0, 0, ctx_span, 0x1_0000, ctx_limit, 0, true, true, false,
+            false,
         )
         .expect("mapping overlapping the kernel-context reservation is bumped above it");
     assert!(
@@ -53200,7 +53363,8 @@ fn alloc_space_dma_va_falls_back_below_256_gib_when_high_window_is_too_small() {
     assert_eq!(ctx, memory::GSP_KERNEL_CTX_VA_LAST + 1);
     let ext = classes
         .alloc_space_dma_va(
-            gpu_id, false, 0x79, 0x19, 0, 0, ctx_span, 0x1_0000, ctx_limit, 0, true, true,
+            gpu_id, false, 0x79, 0x19, 0, 0, ctx_span, 0x1_0000, ctx_limit, 0, true, true, false,
+            true,
         )
         .expect("externally owned space keeps the kernel-context range");
     assert_eq!(ext, FALLBACK_VA_BASE);

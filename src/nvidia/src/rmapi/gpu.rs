@@ -8446,6 +8446,9 @@ fn push_matching_dma_maps_in<A: RmAlloc>(
 
 /// Resolves `(gpu, is_explicit_new, space_pdb, space_id)` for a virtual object or DMA mapping
 /// `(obj_client, obj_handle, obj_gpu, owner)` using O(1) hash indices over `spaces` and `entries`.
+/// `fallback_client_device` borrows the fallback device: an owned `Entry` moved through the
+/// per-object resolve calls grows the kernel object's 136-byte struct copies into `memcpy`
+/// libcalls the module loader refuses (the object gate rejects them).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn resolve_hw_root_in<const N: usize, A: RmAlloc>(
@@ -8460,7 +8463,7 @@ fn resolve_hw_root_in<const N: usize, A: RmAlloc>(
     obj_handle: u32,
     obj_gpu: u32,
     owner: u32,
-    fallback_client_device: Option<(u32, Entry)>,
+    fallback_client_device: Option<(u32, &Entry)>,
 ) -> Option<(u32, bool, u64, u64)> {
     if obj_client == 0 {
         return None;
@@ -8532,7 +8535,7 @@ fn resolve_hw_root_in<const N: usize, A: RmAlloc>(
     let dev = find_ancestor_device(obj_handle).or_else(|| {
         if let Some((fc, fdev)) = fallback_client_device {
             if obj_client == fc && (obj_gpu == 0 || fdev.gpu_id == obj_gpu) {
-                return Some(fdev);
+                return Some(*fdev);
             }
         }
         if devices_live == 0 {
@@ -12233,7 +12236,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Some(removed)
     }
 
-    fn flush_unstamped_virtual_roots(&mut self, fallback_client_device: Option<(u32, Entry)>) {
+    fn flush_unstamped_virtual_roots(&mut self, fallback_client_device: Option<(u32, &Entry)>) {
         if !self.memory.has_unstamped_virtuals() {
             return;
         }
@@ -12415,8 +12418,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// [`Self::reserve_dma_map`]).
     ///
     /// Returns the allocated `(base, slot)`, or `Some((0, 0))` for a successful
-    /// [`DmaVaSearch::Available`] check. On a GSP-RM target the dynamic search skips the
-    /// kernel context reservation unless `externally_owned`.
+    /// [`DmaVaSearch::Available`] check. The search skips exactly the ranges the final
+    /// map guard rejects ([`memory::push_dynamic_va_reserved`]): the split-VAS server
+    /// range on a GSP-RM target, the kernel context range on every target that reserves
+    /// it, and the RM GR global range while a live GR global VA occupies the target
+    /// directory, each unless the space is externally owned.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn dma_va_search(
@@ -12431,6 +12437,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         shared_gpu: Option<(u32, u64)>,
         limit: u64,
         gsp_reserved: bool,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
         externally_owned: bool,
         search: DmaVaSearch,
     ) -> Option<(u64, usize)> {
@@ -12492,6 +12500,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     limit,
                     start,
                     gsp_reserved,
+                    kernel_ctx_reserved,
+                    gr_global_reserved,
                     externally_owned,
                     gpu,
                     target_explicit_new,
@@ -12505,6 +12515,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         limit,
                         start,
                         gsp_reserved,
+                        kernel_ctx_reserved,
+                        gr_global_reserved,
                         externally_owned,
                         gpu,
                         target_explicit_new,
@@ -12604,6 +12616,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 limit,
                 start,
                 gsp_reserved,
+                kernel_ctx_reserved,
+                gr_global_reserved,
                 externally_owned,
                 target_root,
                 hw_space,
@@ -12617,6 +12631,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     limit,
                     start,
                     gsp_reserved,
+                    kernel_ctx_reserved,
+                    gr_global_reserved,
                     externally_owned,
                     target_root,
                     hw_space,
@@ -12630,6 +12646,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Allocates a dynamic DMA VA range checking reservations across all handles sharing the
     /// same hardware root / `space_id` as well as all live and pending-cleanup `dma_maps` records
     /// on the same `(gpu, space_pdb, space_id)` root (aligning with [`Self::reserve_dma_map`]).
+    /// `kernel_ctx_reserved` / `gr_global_reserved` tell the search which final-map-guard
+    /// reserved ranges to skip (see [`Self::dma_va_search`]).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn alloc_dma_va(
@@ -12646,6 +12664,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         shared_gpu: Option<(u32, u64)>,
         limit: u64,
         gsp_reserved: bool,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
         externally_owned: bool,
     ) -> Option<(u64, usize)> {
         #[cfg(test)]
@@ -12663,6 +12683,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             shared_gpu,
             limit,
             gsp_reserved,
+            kernel_ctx_reserved,
+            gr_global_reserved,
             externally_owned,
             DmaVaSearch::Allocate {
                 memory,
@@ -12688,6 +12710,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         shared_gpu: Option<(u32, u64)>,
         limit: u64,
         gsp_reserved: bool,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
         externally_owned: bool,
     ) -> bool {
         self.dma_va_search(
@@ -12701,6 +12725,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             shared_gpu,
             limit,
             gsp_reserved,
+            kernel_ctx_reserved,
+            gr_global_reserved,
             externally_owned,
             DmaVaSearch::Available,
         )
@@ -12834,7 +12860,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     obj_handle,
                     obj_gpu,
                     owner,
-                    Some((client, device)),
+                    Some((client, &device)),
                 ) else {
                     return false;
                 };
@@ -14914,7 +14940,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// mappings, avoiding all existing `dma_maps`, `Backing::Virtual` and
     /// `Backing::QuarantinedVirtual` allocations of the same hardware root (`gpu`,
     /// `explicit_new`, `space_pdb`, `space_id`). An independent root's reservation does
-    /// not occupy this space.
+    /// not occupy this space. `kernel_ctx_reserved` / `gr_global_reserved` add the final
+    /// map guard's reserved ranges ([`memory::push_dynamic_va_reserved`]) so the fallback
+    /// search never returns an address the guard would refuse.
     #[allow(clippy::too_many_arguments)]
     pub fn alloc_space_dma_va(
         &self,
@@ -14929,6 +14957,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         limit: u64,
         start: u64,
         gsp_reserved: bool,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
         externally_owned: bool,
     ) -> Option<u64> {
         const FALLBACK_VA_BASE: u64 = 0x40_0000_0000;
@@ -14940,14 +14970,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if limit < eff_start {
             return None;
         }
-        // On a GSP-RM target the server-managed [0x1_0000_0000, 0x1_2000_0000)
-        // region and the kernel context range [0xf0_0000_0000, 0xff_ffff_ffff] are
-        // not available to a dynamic mapping; an externally owned space keeps the
-        // kernel context range. The shared `push_dynamic_va_reserved` policy is the
-        // single source of truth for these reservations.
+        // The final map guard rejects the split-VAS server range
+        // [0x1_0000_0000, 0x1_2000_0000) on a GSP-RM target, the kernel context
+        // range [0xf0_0000_0000, 0xff_ffff_ffff] on every target that reserves it,
+        // and the RM GR global range [0x1_0000_0000, 0x1_01ff_ffff] on a non-GSP
+        // target with a live GR global VA; an externally owned space keeps the
+        // kernel context and GR global ranges. The shared
+        // `push_dynamic_va_reserved` policy is the single source of truth for these
+        // reservations. The split-VAS and GR global ranges are mutually exclusive
+        // (GSP vs non-GSP target), so at most two extents are pushed.
         let mut reserved = [(0u64, 0u64); 2];
         let mut reserved_len = 0usize;
-        if gsp_reserved {
+        {
             let mut push = |ext: memory::Extent| {
                 if reserved_len == reserved.len() {
                     return false;
@@ -14956,7 +14990,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 reserved_len += 1;
                 true
             };
-            if !memory::push_dynamic_va_reserved(externally_owned, &mut push) {
+            if !memory::push_dynamic_va_reserved(
+                gsp_reserved,
+                kernel_ctx_reserved,
+                gr_global_reserved,
+                externally_owned,
+                &mut push,
+            ) {
                 return None;
             }
         }
@@ -17466,7 +17506,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Some((device.gpu_id, target_space_pdb, target_space_id))
         };
         self.classes
-            .flush_unstamped_virtual_roots(Some((object.client, device)));
+            .flush_unstamped_virtual_roots(Some((object.client, &device)));
         let range = if self.classes.memory.can_use_virt_root_index() {
             match self.classes.virtual_alloc_indexed(
                 &mut reply,
@@ -23893,6 +23933,8 @@ mod waiter_tests {
                 crate::mmu::v2_map::VA_LIMIT,
                 false,
                 false,
+                false,
+                false,
             )
             .expect("va while both pdb=0");
         assert!(va_shared > ext_a.last);
@@ -23924,6 +23966,8 @@ mod waiter_tests {
                 crate::mmu::v2_map::VA_LIMIT,
                 false,
                 false,
+                false,
+                false,
             )
             .expect("isolated va after late PDB bind");
         assert_eq!(va_iso, ext_a.base);
@@ -23945,6 +23989,8 @@ mod waiter_tests {
                 0x20_0000,
                 None,
                 crate::mmu::v2_map::VA_LIMIT,
+                false,
+                false,
                 false,
                 false,
             )
@@ -24095,6 +24141,8 @@ mod waiter_tests {
                 0x20_0000,
                 None,
                 crate::mmu::v2_map::VA_LIMIT,
+                false,
+                false,
                 false,
                 false,
             )

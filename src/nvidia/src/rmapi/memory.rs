@@ -1812,23 +1812,50 @@ pub(crate) const GSP_RESERVED_VA_LAST: u64 = 0x1_1fff_ffff;
 pub(crate) const GSP_KERNEL_CTX_VA_BASE: u64 = 0x0000_00f0_0000_0000;
 /// Last byte of the region GSP-RM keeps for the kernel context buffers.
 pub(crate) const GSP_KERNEL_CTX_VA_LAST: u64 = 0x0000_00ff_ffff_ffff;
+/// Start of the RM GR global circular-buffer VA range (`[0x1_0000_0000,
+/// 0x1_01ff_ffff]`) that the final map guard rejects on a non-GSP target while a
+/// live RM-managed GR object or retained per-TSG GR context occupies the target
+/// page directory (`rm_reserved_va_conflict`).
+pub(crate) const GR_GLOBAL_VA_BASE: u64 = 0x1_0000_0000;
+/// Last byte of the RM GR global circular-buffer VA range.
+pub(crate) const GR_GLOBAL_VA_LAST: u64 = 0x1_01ff_ffff;
 
-/// Pushes the GSP-RM reservations a dynamic (un-ranged) DMA VA search must avoid: the
-/// split-VAS server range always, and the kernel context range unless the target space
-/// is externally owned (UVM supplies its page tables). Returns `false` when `push`
-/// refuses an extent.
+/// Pushes the reserved ranges the final map guard rejects for a dynamic DMA VA search,
+/// so the search never returns an address the guard would refuse and retries at a
+/// useful one instead: the split-VAS server range on a GSP-RM target, the kernel
+/// context range on every target that reserves it (GSP-RM, GV100, Pascal and later)
+/// and the RM GR global range on a non-GSP target with a live GR global VA, each
+/// unless the target space is externally owned (UVM supplies its page tables).
+/// Returns `false` when `push` refuses an extent.
 pub(crate) fn push_dynamic_va_reserved(
+    gsp_reserved: bool,
+    kernel_ctx_reserved: bool,
+    gr_global_reserved: bool,
     externally_owned: bool,
     push: &mut impl FnMut(Extent) -> bool,
 ) -> bool {
-    push(Extent {
-        base: GSP_RESERVED_VA_BASE,
-        last: GSP_RESERVED_VA_LAST,
-    }) && (externally_owned
-        || push(Extent {
+    (if gsp_reserved {
+        push(Extent {
+            base: GSP_RESERVED_VA_BASE,
+            last: GSP_RESERVED_VA_LAST,
+        })
+    } else {
+        true
+    }) && (if kernel_ctx_reserved && !externally_owned {
+        push(Extent {
             base: GSP_KERNEL_CTX_VA_BASE,
             last: GSP_KERNEL_CTX_VA_LAST,
-        }))
+        })
+    } else {
+        true
+    }) && (if gr_global_reserved && !externally_owned {
+        push(Extent {
+            base: GR_GLOBAL_VA_BASE,
+            last: GR_GLOBAL_VA_LAST,
+        })
+    } else {
+        true
+    })
 }
 
 /// 4.5 GiB base of the primary dynamic VA window.
@@ -8816,21 +8843,30 @@ impl<A: RmAlloc> Table<A> {
         Some((align, span, windows))
     }
 
-    /// Sorts and merges the occupancy collected in `self.scratch`, adds the GSP-RM
-    /// reservations of a dynamic DMA VA search, and returns the first aligned free block
-    /// of the first `windows` entry that holds `span` as `(base, span)`.
+    /// Sorts and merges the occupancy collected in `self.scratch`, adds the reserved ranges
+    /// the final map guard rejects for this search ([`push_dynamic_va_reserved`]), and
+    /// returns the first aligned free block of the first `windows` entry that holds `span`
+    /// as `(base, span)`.
     fn finish_dma_va_search(
         &mut self,
         windows: [(u64, u64); 2],
         align: u64,
         span: u64,
         gsp_reserved: bool,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
         externally_owned: bool,
     ) -> Option<(u64, u64)> {
-        if gsp_reserved {
+        {
             let scratch = &mut self.scratch;
             let mut push = |ext: Extent| scratch.try_push(ext);
-            if !push_dynamic_va_reserved(externally_owned, &mut push) {
+            if !push_dynamic_va_reserved(
+                gsp_reserved,
+                kernel_ctx_reserved,
+                gr_global_reserved,
+                externally_owned,
+                &mut push,
+            ) {
                 return None;
             }
         }
@@ -8862,8 +8898,10 @@ impl<A: RmAlloc> Table<A> {
     /// (`0x57`) on an un-ranged virtual memory handle (e.g. `0x70` `NV01_MEMORY_VIRTUAL`),
     /// above GSP-RM's `[0x1_0000_0000, 0x1_2000_0000)` reserved range, checking reservations
     /// across all handles sharing the same `space_id` via `same_space`. With `gsp_reserved`
-    /// the GSP-RM kernel context range is excluded too unless `externally_owned`.
-    /// Returns `(base, slot)` on success.
+    /// the historical GSP-RM behavior applies: the server range and the kernel context
+    /// range (unless `externally_owned`) are excluded. Production searches choose each
+    /// final-map-guard reserved range individually through
+    /// [`Self::alloc_dma_va_in_space_with_extra`]. Returns `(base, slot)` on success.
     #[allow(clippy::too_many_arguments)]
     pub fn alloc_dma_va_in_space(
         &mut self,
@@ -8891,6 +8929,8 @@ impl<A: RmAlloc> Table<A> {
             limit,
             start,
             gsp_reserved,
+            gsp_reserved,
+            false,
             externally_owned,
             TargetRoot::NONE,
             None,
@@ -8914,6 +8954,8 @@ impl<A: RmAlloc> Table<A> {
         limit: u64,
         start: u64,
         gsp_reserved: bool,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
         externally_owned: bool,
         target_root: TargetRoot,
         hw_space: Option<(u32, u64, u64)>,
@@ -8992,7 +9034,15 @@ impl<A: RmAlloc> Table<A> {
                 return None;
             }
         }
-        self.finish_dma_va_search(windows, align, span, gsp_reserved, externally_owned)
+        self.finish_dma_va_search(
+            windows,
+            align,
+            span,
+            gsp_reserved,
+            kernel_ctx_reserved,
+            gr_global_reserved,
+            externally_owned,
+        )
     }
 
     /// Whether [`Self::alloc_dma_va_in_space_with_extra`] would find a VA. Read-only: the
@@ -9005,6 +9055,8 @@ impl<A: RmAlloc> Table<A> {
         limit: u64,
         start: u64,
         gsp_reserved: bool,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
         externally_owned: bool,
         target_root: TargetRoot,
         hw_space: Option<(u32, u64, u64)>,
@@ -9017,6 +9069,8 @@ impl<A: RmAlloc> Table<A> {
             limit,
             start,
             gsp_reserved,
+            kernel_ctx_reserved,
+            gr_global_reserved,
             externally_owned,
             target_root,
             hw_space,
@@ -9040,6 +9094,8 @@ impl<A: RmAlloc> Table<A> {
         limit: u64,
         start: u64,
         gsp_reserved: bool,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
         externally_owned: bool,
         target_root: TargetRoot,
         hw_space: Option<(u32, u64, u64)>,
@@ -9052,6 +9108,8 @@ impl<A: RmAlloc> Table<A> {
             limit,
             start,
             gsp_reserved,
+            kernel_ctx_reserved,
+            gr_global_reserved,
             externally_owned,
             target_root,
             hw_space,
@@ -9089,6 +9147,8 @@ impl<A: RmAlloc> Table<A> {
         limit: u64,
         start: u64,
         gsp_reserved: bool,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
         externally_owned: bool,
         gpu: u32,
         explicit_new: bool,
@@ -9114,7 +9174,15 @@ impl<A: RmAlloc> Table<A> {
                 return None;
             }
         }
-        self.finish_dma_va_search(windows, align, span, gsp_reserved, externally_owned)
+        self.finish_dma_va_search(
+            windows,
+            align,
+            span,
+            gsp_reserved,
+            kernel_ctx_reserved,
+            gr_global_reserved,
+            externally_owned,
+        )
     }
 
     /// Whether [`Self::alloc_dma_va_indexed`] would find a VA. Read-only: the VA table is
@@ -9126,6 +9194,8 @@ impl<A: RmAlloc> Table<A> {
         limit: u64,
         start: u64,
         gsp_reserved: bool,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
         externally_owned: bool,
         gpu: u32,
         explicit_new: bool,
@@ -9138,6 +9208,8 @@ impl<A: RmAlloc> Table<A> {
             limit,
             start,
             gsp_reserved,
+            kernel_ctx_reserved,
+            gr_global_reserved,
             externally_owned,
             gpu,
             explicit_new,
@@ -9164,6 +9236,8 @@ impl<A: RmAlloc> Table<A> {
         limit: u64,
         start: u64,
         gsp_reserved: bool,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
         externally_owned: bool,
         gpu: u32,
         explicit_new: bool,
@@ -9176,6 +9250,8 @@ impl<A: RmAlloc> Table<A> {
             limit,
             start,
             gsp_reserved,
+            kernel_ctx_reserved,
+            gr_global_reserved,
             externally_owned,
             gpu,
             explicit_new,
@@ -11667,6 +11743,8 @@ pub(super) mod tests {
             VA_LIMIT,
             0,
             true,
+            true,
+            false,
             false,
             TargetRoot::NONE,
             None,
@@ -11679,6 +11757,8 @@ pub(super) mod tests {
             VA_LIMIT,
             0,
             true,
+            true,
+            false,
             false,
             TargetRoot::NONE,
             None,
@@ -11787,6 +11867,8 @@ pub(super) mod tests {
                 0,
                 false,
                 false,
+                false,
+                false,
                 1,
                 false,
                 0x1_0000_0000,
@@ -11811,6 +11893,8 @@ pub(super) mod tests {
             0,
             false,
             false,
+            false,
+            false,
             TargetRoot::NONE,
             None,
             |c, _h, _g, s| c == 1 && s == 0x10,
@@ -11822,6 +11906,8 @@ pub(super) mod tests {
             None,
             LIMIT,
             0,
+            false,
+            false,
             false,
             false,
             TargetRoot::NONE,
@@ -11856,6 +11942,8 @@ pub(super) mod tests {
                 VA_LIMIT,
                 0,
                 true,
+                true,
+                false,
                 false,
                 1,
                 true,
@@ -11876,6 +11964,8 @@ pub(super) mod tests {
                 VA_LIMIT,
                 0,
                 true,
+                true,
+                false,
                 false,
                 1,
                 true,
@@ -11890,6 +11980,8 @@ pub(super) mod tests {
             VA_LIMIT,
             0,
             true,
+            true,
+            false,
             false,
             1,
             true,
@@ -11902,6 +11994,8 @@ pub(super) mod tests {
             VA_LIMIT,
             0,
             true,
+            true,
+            false,
             false,
             1,
             true,
@@ -11921,6 +12015,8 @@ pub(super) mod tests {
                 VA_LIMIT,
                 0,
                 true,
+                true,
+                false,
                 true,
                 1,
                 true,
@@ -11944,6 +12040,8 @@ pub(super) mod tests {
                 0,
                 true,
                 true,
+                false,
+                true,
                 1,
                 true,
                 0,
@@ -11952,6 +12050,91 @@ pub(super) mod tests {
             )
             .expect("indexed externally owned VA in the kernel context reservation");
         assert_eq!(ext_ctx, GSP_KERNEL_CTX_VA_BASE);
+    }
+
+    /// On a non-GSP target the final map guard rejects the RM GR global circular-buffer
+    /// range `[0x1_0000_0000, 0x1_01ff_ffff]` while a live RM-managed GR object or a
+    /// retained per-TSG GR context occupies the target page directory
+    /// (`rm_reserved_va_conflict`). The dynamic DMA VA search skips exactly that range
+    /// too (`gr_global_reserved`): a space starting at the range base allocates at the
+    /// base without the flag and above `0x1_01ff_ffff` with it, instead of landing in the
+    /// range and being refused by the guard; an externally owned space keeps the range.
+    #[test]
+    fn dynamic_dma_va_skips_the_rm_gr_global_reservation_when_active() {
+        // A space starting at the GR global range base with a 4.25 GiB limit: the dynamic
+        // window is [0x1_0000_0000, 0x1_1000_0000) and the range sits at its start.
+        let limit = 0x1_1000_0000u64;
+        let start = GR_GLOBAL_VA_BASE;
+        let mut table = Table::<DefaultAlloc>::new();
+        // Without the flag the range is available: the first allocation lands at its base.
+        let (at_base, _) = table
+            .alloc_dma_va_in_space_with_extra(
+                1,
+                0x10,
+                0x70,
+                0x80,
+                0x1_0000,
+                0x1_0000,
+                None,
+                limit,
+                start,
+                false,
+                false,
+                false,
+                false,
+                TargetRoot::NONE,
+                None,
+                |c, _h, _g, s| c == 1 && s == 0x10,
+                |_| true,
+            )
+            .expect("GR global range usable when no live GR global VA");
+        assert_eq!(at_base, GR_GLOBAL_VA_BASE);
+        // With `gr_global_reserved` the allocation skips the range to useful VA above it.
+        let (above, _) = table
+            .alloc_dma_va_in_space_with_extra(
+                2,
+                0x10,
+                0x71,
+                0x81,
+                0x1_0000,
+                0x1_0000,
+                None,
+                limit,
+                start,
+                false,
+                false,
+                true,
+                false,
+                TargetRoot::NONE,
+                None,
+                |c, _h, _g, s| c == 2 && s == 0x10,
+                |_| true,
+            )
+            .expect("dynamic VA above the GR global reservation");
+        assert_eq!(above, GR_GLOBAL_VA_LAST + 1);
+        // An externally owned space keeps the range.
+        let (ext, _) = table
+            .alloc_dma_va_in_space_with_extra(
+                3,
+                0x10,
+                0x72,
+                0x82,
+                0x1_0000,
+                0x1_0000,
+                None,
+                limit,
+                start,
+                false,
+                false,
+                true,
+                true,
+                TargetRoot::NONE,
+                None,
+                |c, _h, _g, s| c == 3 && s == 0x10,
+                |_| true,
+            )
+            .expect("externally owned dynamic VA");
+        assert_eq!(ext, GR_GLOBAL_VA_BASE);
     }
 
     #[test]
@@ -16967,6 +17150,8 @@ pub(super) mod tests {
                 0,
                 false,
                 false,
+                false,
+                false,
                 1,
                 false,
                 0x1_0000_0000,
@@ -16992,6 +17177,8 @@ pub(super) mod tests {
                 0,
                 false,
                 false,
+                false,
+                false,
                 1,
                 false,
                 0x1_0000_0000,
@@ -17011,6 +17198,8 @@ pub(super) mod tests {
                 0x20_0000,
                 crate::mmu::v2_map::VA_LIMIT,
                 0,
+                false,
+                false,
                 false,
                 false,
                 1,

@@ -2719,6 +2719,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         fixed_va: Option<u64>,
         virt_unranged: bool,
         video_or_system: bool,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
     ) -> Option<(u64, Option<(usize, Option<memory::DmaMapping>)>)> {
         let policy = DmaVaPolicy::new(
             self.gpus.facts(gpu),
@@ -2758,6 +2760,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             policy.shared_gpu,
             space_limit,
             policy.is_gsp,
+            kernel_ctx_reserved,
+            gr_global_reserved,
             policy.externally_owned,
         ) {
             return Some((alloc_va, Some((slot, None))));
@@ -2781,6 +2785,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             space_limit,
             space_start,
             policy.is_gsp,
+            kernel_ctx_reserved,
+            gr_global_reserved,
             policy.externally_owned,
         )?;
         Some((alloc_va, None))
@@ -2806,6 +2812,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         space_limit: u64,
         space_start: u64,
         map_len_for_va: u64,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
     ) -> Result<(), NvStatus> {
         let policy = DmaVaPolicy::new(
             self.gpus.facts(gpu),
@@ -2824,6 +2832,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             policy.shared_gpu,
             space_limit,
             policy.is_gsp,
+            kernel_ctx_reserved,
+            gr_global_reserved,
             policy.externally_owned,
         ) {
             true
@@ -2843,6 +2853,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     space_limit,
                     space_start,
                     policy.is_gsp,
+                    kernel_ctx_reserved,
+                    gr_global_reserved,
                     policy.externally_owned,
                 )
                 .is_some()
@@ -2868,7 +2880,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `NV_ESC_RM_MAP_MEMORY_DMA`. The fixed path validates its VA and reserves its mapping
     /// record next, the dynamic path chooses a VA first: in both cases every check before
     /// the mapping record and a `dma_mappings` slot are settled before the promotion, so a
-    /// failed map does not leave the object promoted. Returns `OK` when the map may go on.
+    /// failed map does not leave the object promoted. `kernel_ctx_reserved` /
+    /// `gr_global_reserved` are the final map guard's reserved ranges the dynamic search
+    /// must skip. Returns `OK` when the map may go on.
     #[inline(never)]
     fn preflight_and_promote_map(
         &mut self,
@@ -2876,6 +2890,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         mem: &mut memory::Object,
         p: &MapPromotionCheck,
+        kernel_ctx_reserved: bool,
+        gr_global_reserved: bool,
     ) -> NvStatus {
         let storage_ready = if p.fixed_va != u64::MAX {
             let mut attempt = 0;
@@ -2925,6 +2941,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 p.space_limit,
                 p.space_start,
                 p.map_len_for_va,
+                kernel_ctx_reserved,
+                gr_global_reserved,
             ) {
                 Ok(()) => true,
                 Err(st) => return st,
@@ -3130,7 +3148,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
-    /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes, [`nvos46`]).
+    /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes, [`nvos46`])
+    /// reserved-range conflicts of the final map guard: the kernel context range on every
+    /// target that reserves it, and the RM GR global range on a non-GSP target with a live
+    /// GR global VA. The dynamic searches skip exactly these ranges
+    /// ([`memory::push_dynamic_va_reserved`]), so a dynamic mapping never reaches a
+    /// conflict here; the guard stays for fixed VAs and as the final check.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn rm_reserved_va_conflict(
@@ -3144,10 +3167,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         va_lo: u64,
         va_hi: u64,
     ) -> bool {
-        (va_lo <= 0x0000_00ff_ffff_ffff && va_hi >= 0x0000_00f0_0000_0000)
+        (va_lo <= memory::GSP_KERNEL_CTX_VA_LAST && va_hi >= memory::GSP_KERNEL_CTX_VA_BASE)
             || (!is_gsp_rm
-                && va_lo <= 0x1_01ff_ffff
-                && va_hi >= 0x1_0000_0000
+                && va_lo <= memory::GR_GLOBAL_VA_LAST
+                && va_hi >= memory::GR_GLOBAL_VA_BASE
                 && classes.has_active_rm_gr_global_va(
                     engine,
                     client,
@@ -3407,15 +3430,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let gsp = f.is_gsp_rm() || f.uses_gsp_rm();
             gsp || f.is_gv100() || f.arch()[0] >= 0x130
         });
-        if !is_gsp && reserves_kernel_ctx_va && !externally_owned {
-            let _ = self.classes.retry_and_check_rm_gr_global_va(
+        // The final map guard (`rm_reserved_va_conflict`) rejects [0x1_0000_0000,
+        // 0x1_01ff_ffff] on a non-GSP target while a live RM-managed GR object or a
+        // retained per-TSG GR context occupies the target page directory. Retry pending
+        // releases of quarantined contexts and remember the answer so the dynamic search
+        // and the promotion preflight skip the range too, instead of returning an address
+        // the guard would refuse.
+        let gr_global_reserved = !is_gsp
+            && reserves_kernel_ctx_va
+            && !externally_owned
+            && self.classes.retry_and_check_rm_gr_global_va(
                 engine,
                 client,
                 va_space_handle,
                 gpu,
                 space_pdb,
             );
-        }
         if let Some(va_raw) = fixed_va
             && map_len_aligned != 0
             && reserves_kernel_ctx_va
@@ -3485,7 +3515,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 fixed_va: fixed_va.unwrap_or(u64::MAX),
                 flags,
             };
-            let st = self.preflight_and_promote_map(os, engine, &mut plan.mem, &check);
+            let st = self.preflight_and_promote_map(
+                os,
+                engine,
+                &mut plan.mem,
+                &check,
+                reserves_kernel_ctx_va,
+                gr_global_reserved,
+            );
             if st != status::OK {
                 return st;
             }
@@ -3513,6 +3550,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             fixed_va,
             virt_range.is_none(),
             matches!(backing, Backing::Video { .. } | Backing::System { .. }),
+            reserves_kernel_ctx_va,
+            gr_global_reserved,
         ) else {
             return status::NO_MEMORY;
         };
