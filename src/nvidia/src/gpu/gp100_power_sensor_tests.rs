@@ -125,10 +125,9 @@ fn prom_window_reader_gives_the_same_layout() {
 /// give the same port, sensors, shunts, board inputs and 400 mA offset as the recorded shape.
 /// Set `NV_RS_P100_VBIOS_ORACLE` to the directory holding the two dumps.
 #[test]
+#[ignore = "set NV_RS_P100_VBIOS_ORACLE to the directory holding the two P100 VBIOS dumps"]
 fn p100_vbios_dumps_give_the_recorded_layout() {
-    let Ok(dir) = std::env::var("NV_RS_P100_VBIOS_ORACLE") else {
-        return;
-    };
+    let dir = std::env::var("NV_RS_P100_VBIOS_ORACLE").expect("set NV_RS_P100_VBIOS_ORACLE");
     for name in ["card0-prom.bin", "card1-prom.bin"] {
         let bytes = std::fs::read(std::path::Path::new(&dir).join(name))
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -866,6 +865,11 @@ fn polling_stops_on_contention_at_once_and_after_three_failures() {
     let mut p = Poller::default();
     p.book(Err(BusError::Arbitration));
     assert_eq!(p.stopped, Some(8));
+    // The port may still be driven: no further poll.
+    let mut p = Poller::default();
+    p.book(Err(BusError::Unrestored));
+    assert_eq!(p.stopped, Some(9));
+    assert_eq!(p.book(Ok(Some(30_000))), None);
     // A good sample in between resets the run.
     let mut p = Poller::default();
     for _ in 0..10 {
@@ -896,7 +900,37 @@ impl RegisterIo for FailRestore {
 fn a_failed_restore_of_the_override_is_an_error_even_after_a_good_transfer() {
     let mut f = FailRestore(fake());
     f.0.devs[0].regs[3] = 0x1234;
-    assert_eq!(rd(&mut f, 0x40, 0x03), Err(BusError::Io));
+    assert_eq!(rd(&mut f, 0x40, 0x03), Err(BusError::Unrestored));
+}
+
+#[test]
+fn a_failed_restore_outranks_a_failed_transfer() {
+    // No device at 0x40: the transfer fails with NoAck, and the restore fails too.
+    let mut f = FailRestore(Fake::new(2, &[0x41]));
+    assert_eq!(rd(&mut f, 0x40, 0x01), Err(BusError::Unrestored));
+    f.0.check_transactions();
+}
+
+#[test]
+fn a_failed_stop_after_a_good_read_is_an_error() {
+    // SCL is held low from the rise that follows the NACK on the last byte, so the STOP's
+    // clock cannot go high.
+    let mut f = fake();
+    f.devs[0].regs[3] = 0x1234;
+    f.scl_stuck_from_rise = Some(47);
+    assert_eq!(rd(&mut f, 0x40, 0x03), Err(BusError::Stretch));
+    f.check_transactions();
+}
+
+#[test]
+fn another_master_holding_sda_on_the_final_nack_is_arbitration() {
+    // The 46th rising edge is the NACK after the last data byte: SDA is low for it from there.
+    let mut f = fake();
+    f.other_low_from_rise = Some(46);
+    assert_eq!(rd(&mut f, 0x40, 0x01), Err(BusError::Arbitration));
+    f.close();
+    f.check_transactions();
+    assert_eq!(f.writes.last(), Some(&(0xd054, 0)));
 }
 
 /// Idle when first looked at; after our enable write another master holds SCL low.

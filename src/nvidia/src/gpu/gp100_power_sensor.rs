@@ -479,6 +479,8 @@ pub enum BusError {
     Arbitration,
     /// No ACK for the byte at this position (0 address, 1 pointer, 2 read address).
     NoAck(u8),
+    /// The override register could not be written back: the port may still be driven.
+    Unrestored,
 }
 
 impl BusError {
@@ -493,9 +495,11 @@ impl BusError {
             Self::Stretch => 7,
             Self::Arbitration => 8,
             Self::NoAck(n) => 0x10 + n as u32,
+            Self::Unrestored => 9,
         }
     }
-    /// Errors that mean someone else may be using the bus: stop at once.
+    /// Errors that mean someone else may be using the bus, or the port may still be driven:
+    /// stop at once.
     pub const fn contention(self) -> bool {
         matches!(
             self,
@@ -504,6 +508,7 @@ impl BusError {
                 | Self::NotIdle(_)
                 | Self::Arbitration
                 | Self::NoControl { .. }
+                | Self::Unrestored
         )
     }
 }
@@ -630,24 +635,24 @@ impl<R: RegisterIo, D: FnMut(u32)> Lines<'_, R, D> {
             self.set(false, false)?;
             self.clock_high()?;
         } else {
-            if !self.sda {
-                self.set(false, true)?;
-            }
-            self.clock_high()?;
+            // A NACK is a 1 bit out: SDA is released and must read high.
+            self.bit_out(true)?;
         }
         Ok(v)
     }
 
-    /// STOP: SCL low, SDA low, SCL high, SDA high. Best effort: errors are ignored.
-    fn stop(&mut self) {
+    /// STOP: SCL low, SDA low, SCL high, SDA high. Every step is tried, even after one fails;
+    /// the first error is returned.
+    fn stop(&mut self) -> Result<(), BusError> {
+        let mut first: Result<(), BusError> = Ok(());
         if self.scl {
-            let _ = self.set(false, self.sda);
+            first = first.and(self.set(false, self.sda).map(|_| ()));
         }
         if self.sda {
-            let _ = self.set(false, false);
+            first = first.and(self.set(false, false).map(|_| ()));
         }
-        let _ = self.clock_high();
-        let _ = self.set(true, true);
+        first = first.and(self.clock_high().map(|_| ()));
+        first.and(self.set(true, true).map(|_| ()))
     }
 
     /// Lets go of both lines without driving anything low (after an arbitration loss).
@@ -719,18 +724,18 @@ pub fn read_reg<R: RegisterIo, D: FnMut(u32)>(
         Err(BusError::Arbitration | BusError::NoControl { .. } | BusError::NotIdle(_)) => {
             lines.release()
         }
-        Err(_) => lines.stop(),
+        // Best effort: the transfer's error is what the caller sees.
+        Err(_) => {
+            let _ = lines.stop();
+        }
     }
+    // The value found (read before any write) is put back whatever happened. A failed write
+    // leaves the port driven, and that outranks the transfer's own error.
     let restore = found & (ENABLE | SCL_OUT | SDA_OUT);
-    let restored = lines
-        .regs
-        .write32(reg_ovr, restore)
-        .map_err(|_| BusError::Io);
-    // A failed restore leaves the override enabled: that is an error even after a good transfer.
-    match (result, restored) {
-        (Ok(_), Err(e)) => Err(e),
-        (result, _) => result,
+    if lines.regs.write32(reg_ovr, restore).is_err() {
+        return Err(BusError::Unrestored);
     }
+    result
 }
 
 fn transfer<R: RegisterIo, D: FnMut(u32)>(
@@ -751,7 +756,7 @@ fn transfer<R: RegisterIo, D: FnMut(u32)>(
     }
     let msb = lines.byte_in(true)?;
     let lsb = lines.byte_in(false)?;
-    lines.stop();
+    lines.stop()?;
     Ok(u16::from(msb) << 8 | u16::from(lsb))
 }
 
