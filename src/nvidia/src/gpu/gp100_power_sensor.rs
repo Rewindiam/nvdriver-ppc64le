@@ -432,7 +432,9 @@ pub const BOARD_MAX_MW: u32 = 350_000;
 
 /// Board power as NVIDIA's channel 0 computes it: both inputs plus `offset_ma` at their
 /// current-weighted bus voltage. `None` when a bus voltage is not 12 V or the result is above
-/// [`BOARD_MAX_MW`].
+/// [`BOARD_MAX_MW`]. Stock divergence SD-5468: stock RM/GSP reaches the same number through the
+/// board-object summation path over the Power Topology Table; the VBIOS table is read directly
+/// here (see docs/STOCK_DIVERGENCES.md).
 pub fn board_mw(layout: &Layout, readings: [Reading; 2]) -> Option<u32> {
     let mut mw = 0u64;
     let mut ma = 0u64;

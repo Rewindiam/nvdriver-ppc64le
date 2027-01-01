@@ -7753,3 +7753,16 @@ Existing entries keep their original numbers.
   with a VBIOS that is not among these.
 - **Code:** `src/nvidia/src/gpu/vfe_eval.rs` (`evaluate`, `boot_uv`; comment `Stock divergence SD-5563`).
 - **Status:** open.
+
+
+## GP100 board power
+
+### SD-5468: Board power computed in-kernel from the VBIOS topology table instead of the stock RM/GSP summation path
+
+- **Stock:** 580 RM computes board power through the power board-object built from the VBIOS Power Topology Table 2.0 (BIT P v2, `perf+0x3c`): the type-2 (SUMMATION) channel's `dependentChMask` is the transitive closure over its relationship channels, and RM/GSP sums the inputs through that board-object path (source: REA of the stock 580.178.04 captures recorded in the `gp100_pmu_tables.rs` tables work, #5250/#5050; VBIOS 86.00.41.00.06 (Dell 38wwd) table at file offset `0xbffc`: ch0 type=2, u16@+10 = 400).
+- **nvdriver:** `gp100_power_sensor.rs` reads the same VBIOS table directly: `board_mw` sums the two type-1 inputs named by topology channels 3 and 4 (rail/input at +14/+15) plus the fixed offset u16 at topology channel 0 +10 (400 mA on the P100); no board-object summation path is used for the `power.draw` value.
+- **Why:** Kernel-only clean-room reproduction of stock power.draw without the GSP board-object machinery; same table, same formula. Verified: `power.draw` reports real watts on both Tesla P100-PCIE-16GB through this path (idle 57–61 W, 250–270 W/card under load; the NVML reading matches the hwmon `power1_average` reading of the same INA3221 data); the sensor-path parity rests on the static REA of the 580.178.04 object and the stock 580.196.07 super-surface captures.
+- **Stock's likely reason:** Guess: the board-object abstraction lets RM/GSP reconfigure the summation topology at runtime; the fixed +10 offset compensates quiescent board current (gate drives, aux rails) that the two sense inputs do not cover. No source.
+- **Suspect it when:** `power.draw` differs from stock by a near-constant ~4.8 W (= 400 mA x 12 V) or tracks only one of the two inputs (offset field or rail/input mapping wrong).
+- **Code:** `src/nvidia/src/gpu/gp100_power_sensor.rs` (`board_mw`, comment `stock divergence SD-5468`).
+- **Status:** open.
