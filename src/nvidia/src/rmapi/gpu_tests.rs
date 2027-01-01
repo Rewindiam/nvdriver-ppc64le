@@ -25620,6 +25620,35 @@ mod pr10_tests {
         assert!(node.classes.find_dma_map(cl, 0x7101, 0x4201, va).is_some());
         assert!(node.classes.find_dma_map(cl, 0x7102, 0x3e01, va).is_some());
 
+        // A GR global buffer inside this native root's sparse range: a client map over it is
+        // refused before any PTE is touched, and the sparse free below keeps it mapped.
+        let gr_base = va + 0x4000;
+        let gr_end = gr_base + 0x1000;
+        eng.native_gr = memory::GrRanges([
+            Some(memory::Extent {
+                base: gr_base,
+                last: gr_end - 1,
+            }),
+            None,
+            None,
+        ]);
+        let mut gr_map = map_top;
+        gr_map[0x30..0x38].copy_from_slice(&gr_base.to_le_bytes());
+        assert_ne!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut gr_map,
+                &mut []
+            ),
+            0,
+            "a client map over a native GR buffer must be refused"
+        );
+        assert!(node.classes.find_dma_map(cl, 0x7102, 0x3e01, gr_base).is_none());
+
         // Free the sparse reservation: its PTEs are cleared only in the native root.
         eng.unmap_sparse_log.clear();
         let mut free_top = [0u8; 16];
@@ -25656,6 +25685,25 @@ mod pr10_tests {
         assert!(
             node.classes.find_dma_map(cl, 0x7101, 0x4201, va).is_some(),
             "default-space mapping at `va` must survive the native-space free"
+        );
+        assert!(
+            !eng.unmap_sparse_log.iter().any(|&(g, pdb, v, size, _)| g == gpu_id
+                && pdb == native_pdb
+                && v < gr_end
+                && v + size > gr_base),
+            "the sparse free must leave the native GR buffer mapped: {:?}",
+            eng.unmap_sparse_log
+        );
+        assert!(
+            eng.unmap_sparse_log
+                .iter()
+                .any(|&(g, pdb, v, size, restore)| g == gpu_id
+                    && pdb == native_pdb
+                    && v == gr_end
+                    && size == 0x1_0000 - 0x5000
+                    && !restore),
+            "the sparse free must clear the range after the native GR buffer: {:?}",
+            eng.unmap_sparse_log
         );
     }
 
