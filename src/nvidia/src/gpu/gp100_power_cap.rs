@@ -93,7 +93,7 @@ pub enum Decision {
     /// The ceiling was released: the cap was cleared (`mean_mw` 0) or a step up reached the
     /// rung held without the governor.
     Released { mean_mw: u32 },
-    /// Over the cap at the floor rung: held there (once per stay).
+    /// Over the cap at the floor rung: held there, the ceiling set to it (warned once per stay).
     Floor { rung: usize, mean_mw: u32 },
     /// No reading for `LOST_S` seconds: the ceiling is held, never raised (once per loss).
     Lost { ceiling: Option<usize> },
@@ -185,6 +185,7 @@ impl Governor {
         (sum / count as u64) as u32
     }
 
+    // Stock divergence SD-5469: the cap is kept host-side (see the module doc).
     pub fn tick(&mut self, input: Input) -> Decision {
         let Some(cap) = input.cap_mw else {
             let released = self.ceiling != NONE;
@@ -271,6 +272,9 @@ impl Governor {
         if mean > cap {
             self.below_s = 0;
             if base <= input.floor {
+                // The ceiling holds at the floor while over the cap, so the limit moves cannot
+                // climb past it (the warning below is only about the stay).
+                self.ceiling = compact(input.floor);
                 if self.floor_warned {
                     return Decision::None;
                 }

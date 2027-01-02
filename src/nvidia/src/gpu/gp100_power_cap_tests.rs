@@ -133,7 +133,8 @@ fn the_floor_holds_and_warns_once() {
             mean_mw: 200_000
         }]
     );
-    assert_eq!(governor.ceiling(), None);
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+    assert_eq!(governor.apply(TOP), FLOOR);
     // Stepping down onto the floor, then over again: one warning there too.
     let mut governor = Governor::NEW;
     run(&mut governor, 5, input(200_000, FLOOR + 1));
@@ -269,16 +270,34 @@ fn the_floor_warning_resets_after_leaving_the_floor() {
             mean_mw: 200_000
         }]
     );
-    // Leave the floor (an application-clock or load change takes the card up), then return.
-    assert!(run(
-        &mut governor,
-        2,
-        Input {
-            free: TOP,
-            ..input(40_000, FLOOR + 2)
-        }
-    )
-    .is_empty());
+    // Leave the floor: the load drops and, after the hold, the governor steps up one rung.
+    let quiet = Input {
+        free: TOP,
+        ..input(100_000, FLOOR)
+    };
+    assert_eq!(
+        run(&mut governor, 60, quiet),
+        [Decision::Up {
+            from: FLOOR,
+            to: FLOOR + 1,
+            mean_mw: 100_000
+        }]
+    );
+    assert_eq!(governor.ceiling(), Some(FLOOR + 1));
+    // The card moves up and goes over the cap again, then steps back down to the floor.
+    let back = Input {
+        free: TOP,
+        ..input(200_000, FLOOR + 1)
+    };
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, back),
+        [Decision::Down {
+            from: FLOOR + 1,
+            to: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    // Back at the floor over the cap: the new stay warns again.
     assert_eq!(
         run(&mut governor, WINDOW as u32, at_floor),
         [Decision::Floor {
@@ -289,13 +308,12 @@ fn the_floor_warning_resets_after_leaving_the_floor() {
 }
 
 #[test]
-fn leaving_the_floor_without_a_reading_resets_the_warning() {
+fn a_lost_reading_at_the_floor_keeps_the_warning_for_the_stay() {
     let mut governor = Governor::NEW;
     let at_floor = Input {
         free: FLOOR,
         ..input(200_000, FLOOR)
     };
-    // Over cap at the floor: one warning for this stay.
     assert_eq!(
         run(&mut governor, WINDOW as u32, at_floor),
         [Decision::Floor {
@@ -303,22 +321,19 @@ fn leaving_the_floor_without_a_reading_resets_the_warning() {
             mean_mw: 200_000
         }]
     );
-    // The card leaves the floor while readings are missing: the warning belongs
-    // to the stay, so it resets even though no reading confirmed the departure.
-    let missing_away = Input {
+    // Readings lost at the floor: the ceiling holds and the warning is not repeated.
+    let lost = Input {
         reading_mw: None,
-        free: TOP,
-        ..input(0, FLOOR + 2)
+        ..at_floor
     };
-    assert!(run(&mut governor, 1, missing_away).is_empty());
-    // Back over the cap at the floor: the new stay warns again.
     assert_eq!(
-        run(&mut governor, WINDOW as u32, at_floor),
-        [Decision::Floor {
-            rung: FLOOR,
-            mean_mw: 200_000
+        run(&mut governor, LOST_S, lost),
+        [Decision::Lost {
+            ceiling: Some(FLOOR)
         }]
     );
+    assert!(run(&mut governor, WINDOW as u32, at_floor).is_empty());
+    assert_eq!(governor.ceiling(), Some(FLOOR));
 }
 
 #[test]
