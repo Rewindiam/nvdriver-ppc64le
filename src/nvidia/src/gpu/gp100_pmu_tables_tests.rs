@@ -250,13 +250,7 @@ fn pwr_device_smasks_relationship_entries_not_the_channels_they_name() {
 #[test]
 fn pstate_refuses_a_header_shorter_than_the_fields_it_reads() {
     // version, header, bytes per sub-entry, count, sub-entry, sub-entries
-    let with_header = |hs: u8| {
-        image(
-            1,
-            &[(0x00, 0x400)],
-            &[(0x400, &[0x10, hs, 3, 1, 6, 0][..])],
-        )
-    };
+    let with_header = |hs: u8| image(1, &[(0x00, 0x400)], &[(0x400, &[0x10, hs, 3, 1, 6, 0][..])]);
     assert!(run(&with_header(0), 0x1c).is_none());
     assert!(run(&with_header(6), 0x1c).is_some());
 }

@@ -818,9 +818,9 @@ fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
                     o.u32(e, u32::from(dev_ty))?;
                     o.u32(e + 4, 0x1000)?;
                     o.u8(e + 0x0c, dev as u8)?; // the I2C device slot (its VBIOS index)
-                    // Three INA3221 channel records at +0x0e + 4c: u16 1 ([O] constant),
-                    // then VBIOS bytes 5+2c / 6+2c; config word (VBIOS 11..12) at +0x1a.
-                    // The PMU constructor (fw ~0x1165f) reads exactly these u16 offsets.
+                                                // Three INA3221 channel records at +0x0e + 4c: u16 1 ([O] constant),
+                                                // then VBIOS bytes 5+2c / 6+2c; config word (VBIOS 11..12) at +0x1a.
+                                                // The PMU constructor (fw ~0x1165f) reads exactly these u16 offsets.
                     let mut c = 0;
                     while c < 3 {
                         o.u16(e + 0x0e + 4 * c, 1)?;
