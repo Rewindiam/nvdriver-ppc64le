@@ -779,7 +779,7 @@ fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option
         }
         i += 1;
     }
-    o.e32_header(0x26, mask.count_ones() as u16, mask, 0)
+    o.e32_header(0x26, pwr_device_slots(mask), mask, 0)
 }
 
 fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
@@ -1346,6 +1346,7 @@ pub fn request_byte(cmd: usize, i: usize) -> u8 {
 /// PWR_DEVICE group slot count: the highest device index + 1. [O] 8 on the reference board
 /// (mask 0x83); 16 for mask 0x83ff on a PCIe board in #136, where the hard-coded 8 made the
 /// PMU fault in the device walk and the derived count let the group SET return status 0.
+/// PWR_EQUATION uses the same slot span, so a populated slot above a gap is not left out.
 pub fn pwr_device_slots(mask: u32) -> u16 {
     (32 - mask.leading_zeros()) as u16
 }

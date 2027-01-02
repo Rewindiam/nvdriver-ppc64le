@@ -53,13 +53,14 @@ fn u32_at(buf: &[u8], at: usize) -> u32 {
 #[test]
 fn vpstate_refuses_a_header_it_does_not_read_as_the_layout() {
     // version, header, entry, count, sub-entry, sub-entries
-    let cases: [([u8; 6], bool); 6] = [
+    let cases: [([u8; 6], bool); 7] = [
         ([0x20, 12, 2, 1, 4, 2], true),
         ([0x20, 11, 2, 1, 4, 2], false),
-        ([0x21, 11, 2, 1, 4, 2], false),
+        ([0x21, 12, 2, 1, 4, 2], false),
         ([0x20, 10, 2, 1, 4, 2], false),
-        ([0x20, 11, 0, 1, 4, 2], false),
-        ([0x20, 11, 2, 1, 3, 2], false),
+        ([0x20, 12, 0, 1, 4, 2], false),
+        ([0x20, 12, 2, 1, 3, 2], false),
+        ([0x20, 11, 2, 1, 4, 2], false),
     ];
     for (header, ok) in cases {
         let rom = image(1, &[(0x38, 0x400)], &[(0x400, &header[..])]);
@@ -162,6 +163,24 @@ fn pwr_equation_refuses_a_type_it_has_no_layout_for() {
     };
     assert!(run(&with(0x05), 0x26).is_some());
     assert!(run(&with(0xfe), 0x26).is_none());
+}
+
+#[test]
+fn pwr_equation_header_spans_to_its_highest_populated_slot() {
+    // Two entries of 25 bytes; only entry 1 (type 0x05) is populated, so the mask is 0b10 and
+    // the slot span is 2, not the population count of 1.
+    let rom = image(
+        1,
+        &[(0x40, 0x400), (0x6c, 0x600)],
+        &[
+            (0x400, &[0x20, 4, 25, 2][..]),
+            (0x41d, &[0x05][..]),
+            (0x600, &[0x20, 4][..]),
+        ],
+    );
+    let buf = run(&rom, 0x26).expect("a sparse PWR_EQUATION table");
+    assert_eq!(u16::from_le_bytes([buf[4], buf[5]]), 2);
+    assert_eq!(u32_at(&buf, 8), 0b10);
 }
 
 #[test]
