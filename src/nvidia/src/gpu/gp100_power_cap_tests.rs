@@ -560,6 +560,74 @@ fn a_lost_reading_before_any_ceiling_warns_once() {
     assert_eq!(run(&mut governor, 300, lost).len(), 1);
 }
 
+/// A wait granted for one ceiling does not carry over when the ceiling drops while the card
+/// still holds the same rung: the new target gets its own full window before the next step.
+#[test]
+fn a_new_ceiling_while_the_card_holds_gets_its_own_wait() {
+    let mut governor = Governor::NEW;
+    let at = |free| Input {
+        free,
+        ..input(160_000, TOP - 3)
+    };
+    // Over the cap at TOP - 3: one step down, the ceiling at TOP - 4.
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at(TOP)),
+        [Decision::Down {
+            from: TOP - 3,
+            to: TOP - 4,
+            mean_mw: 160_000
+        }]
+    );
+    // The card still holds TOP - 3: one full window waits for the ceiling.
+    assert!(run(&mut governor, WINDOW as u32, at(TOP)).is_empty());
+    // The limit drops to TOP - 5 while the card still holds TOP - 3. The first full window
+    // after the drop waits for the new target; it does not step from the old wait.
+    assert!(run(&mut governor, WINDOW as u32, at(TOP - 5)).is_empty());
+    // The second full window at the same rung is the refused move: one step below TOP - 5.
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at(TOP - 5)),
+        [Decision::Down {
+            from: TOP - 5,
+            to: TOP - 6,
+            mean_mw: 160_000
+        }]
+    );
+}
+
+/// A stay at the floor is warned again after the card has left it for a higher rung and come
+/// back: the warning is reset on arrival, not only when the effective ceiling has left the floor.
+#[test]
+fn leaving_the_floor_and_coming_back_warns_again() {
+    let mut governor = Governor::NEW;
+    let at_floor = Input {
+        free: FLOOR,
+        ..input(200_000, FLOOR)
+    };
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at_floor),
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    // The card goes to FLOOR + 1 while the ceiling stays at the floor: a refused move, and the
+    // stay's warning is not repeated.
+    let above = Input {
+        free: FLOOR,
+        ..input(200_000, FLOOR + 1)
+    };
+    assert!(run(&mut governor, 2 * WINDOW as u32, above).is_empty());
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+    // Back at the floor: a new stay, warned again.
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at_floor),
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+}
+
 /// A cap change restarts the window but keeps the ceiling: without it the step up would never
 /// bind again (a cleared ceiling makes the governor hold anywhere) and the card would not come
 /// back to the rung it held without the cap.
