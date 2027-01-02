@@ -1,7 +1,9 @@
 //! Tesla P100 PCIe 16 GB (GP100, `10de:15f8`) board power, read by the host from the board's two
-//! TI INA3221 power monitors over the PMGR I2C port's bit-bang register. Read only: the only bytes
-//! this code can put on the bus are a device address and the register pointer of a read-only
-//! register (module parameter `gp100_pwr_sensor`, report 35).
+//! TI INA3221 power monitors over the PMGR I2C port's bit-bang register. The sensors are read
+//! only: the bytes this code puts on the bus are a device address and the register pointer of a
+//! read-only register. The port is driven through its override register, the only register this
+//! code writes, which is restored to the value found (report 35). Nothing here reads a module
+//! parameter yet; the mode values are defined below for the stacked power-cap PR to select.
 //!
 //! **Where the sensors are** (both P100 VBIOS images, 86.00.41.00.06 and 86.00.4d.00.01, have the
 //! same bytes here; formats as nouveau reads them, `nvkm/subdev/bios/{dcb,i2c,extdev,iccsense}.c`):
@@ -110,6 +112,8 @@ pub enum Refusal {
     Topology,
     /// A board input has no shunt, or one outside 0.25..=16 mΩ.
     Shunt,
+    /// A table runs past the 32-bit address space.
+    Overflow,
 }
 
 impl Refusal {
@@ -129,6 +133,9 @@ impl<F: FnMut(u32) -> Option<u8>> Rom for F {
     }
 }
 
+// Not `nv_rs_core::le::u16`: that reads a slice that is already in memory, and this reads through
+// the `Rom` trait, one byte at a time, where each byte can fail separately. The two-byte array
+// here is a scalar conversion, not a `copy`/`fill` that LLVM would lower to `memcpy`.
 fn u16_at(rom: &mut impl Rom, at: u32) -> Result<u16, Refusal> {
     let lo = rom.byte(at).ok_or(Refusal::Unreadable)?;
     let hi = rom.byte(at + 1).ok_or(Refusal::Unreadable)?;
@@ -148,6 +155,8 @@ fn b(rom: &mut impl Rom, at: u32) -> Result<u8, Refusal> {
 /// `(version, header, entry size, count)` of a table whose first four bytes are version,
 /// header, then entry size and count (`size_first`) or count and entry size.
 fn table_head(rom: &mut impl Rom, at: u32, size_first: bool) -> Result<(u8, u8, u8, u8), Refusal> {
+    // The four header bytes lie at `at..=at + 3`; checked once so the reads below cannot wrap.
+    at.checked_add(3).ok_or(Refusal::Overflow)?;
     let (v, h) = (b(rom, at)?, b(rom, at + 1)?);
     let (x, y) = (b(rom, at + 2)?, b(rom, at + 3)?);
     Ok(if size_first {
@@ -155,6 +164,13 @@ fn table_head(rom: &mut impl Rom, at: u32, size_first: bool) -> Result<(u8, u8, 
     } else {
         (v, h, y, x)
     })
+}
+
+/// Refuses a table whose header and entries would run past 32 bits from `at`.
+fn table_end(at: u32, hdr: u8, size: u8, count: u8) -> Result<(), Refusal> {
+    let len = u32::from(hdr) + u32::from(count) * u32::from(size);
+    at.checked_add(len).ok_or(Refusal::Overflow)?;
+    Ok(())
 }
 
 /// The data offset of BIT token `P` version 2 when it is at least `min` bytes long.
@@ -226,6 +242,8 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
     if st == 0 || st_ver != 0x20 || st_size < 13 || st_count == 0 || st_count > 16 {
         return Err(Refusal::SensorTable);
     }
+    // Every entry and field read below lies under this end, so the sums in `entry` cannot wrap.
+    table_end(st, st_hdr, st_size, st_count)?;
     let entry = |i: u8| st + u32::from(st_hdr) + u32::from(i) * u32::from(st_size);
     let mut rails = [0u8; 2];
     let mut n = 0usize;
@@ -285,6 +303,8 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
     if tp == 0 || tp_ver != 0x20 || tp_size < 16 || u32::from(tp_count) <= TOPOLOGY_BOARD[1] {
         return Err(Refusal::Topology);
     }
+    // As for the power sensor table: every channel and field read below lies under this end.
+    table_end(tp, tp_hdr, tp_size, tp_count)?;
     let channel = |i: u32| tp + u32::from(tp_hdr) + i * u32::from(tp_size);
     let total = channel(TOPOLOGY_TOTAL);
     let board_offset_ma = u16_at(rom, total + 10)?;
@@ -479,6 +499,8 @@ pub enum BusError {
     Arbitration,
     /// No ACK for the byte at this position (0 address, 1 pointer, 2 read address).
     NoAck(u8),
+    /// The override register could not be written back: the port may still be driven.
+    Unrestored,
 }
 
 impl BusError {
@@ -493,9 +515,11 @@ impl BusError {
             Self::Stretch => 7,
             Self::Arbitration => 8,
             Self::NoAck(n) => 0x10 + n as u32,
+            Self::Unrestored => 9,
         }
     }
-    /// Errors that mean someone else may be using the bus: stop at once.
+    /// Errors that mean someone else may be using the bus, or the port may still be driven:
+    /// stop at once.
     pub const fn contention(self) -> bool {
         matches!(
             self,
@@ -504,6 +528,7 @@ impl BusError {
                 | Self::NotIdle(_)
                 | Self::Arbitration
                 | Self::NoControl { .. }
+                | Self::Unrestored
         )
     }
 }
@@ -630,24 +655,24 @@ impl<R: RegisterIo, D: FnMut(u32)> Lines<'_, R, D> {
             self.set(false, false)?;
             self.clock_high()?;
         } else {
-            if !self.sda {
-                self.set(false, true)?;
-            }
-            self.clock_high()?;
+            // A NACK is a 1 bit out: SDA is released and must read high.
+            self.bit_out(true)?;
         }
         Ok(v)
     }
 
-    /// STOP: SCL low, SDA low, SCL high, SDA high. Best effort: errors are ignored.
-    fn stop(&mut self) {
+    /// STOP: SCL low, SDA low, SCL high, SDA high. Every step is tried, even after one fails;
+    /// the first error is returned.
+    fn stop(&mut self) -> Result<(), BusError> {
+        let mut first: Result<(), BusError> = Ok(());
         if self.scl {
-            let _ = self.set(false, self.sda);
+            first = first.and(self.set(false, self.sda).map(|_| ()));
         }
         if self.sda {
-            let _ = self.set(false, false);
+            first = first.and(self.set(false, false).map(|_| ()));
         }
-        let _ = self.clock_high();
-        let _ = self.set(true, true);
+        first = first.and(self.clock_high().map(|_| ()));
+        first.and(self.set(true, true).map(|_| ()))
     }
 
     /// Lets go of both lines without driving anything low (after an arbitration loss).
@@ -719,18 +744,18 @@ pub fn read_reg<R: RegisterIo, D: FnMut(u32)>(
         Err(BusError::Arbitration | BusError::NoControl { .. } | BusError::NotIdle(_)) => {
             lines.release()
         }
-        Err(_) => lines.stop(),
+        // Best effort: the transfer's error is what the caller sees.
+        Err(_) => {
+            let _ = lines.stop();
+        }
     }
+    // The value found (read before any write) is put back whatever happened. A failed write
+    // leaves the port driven, and that outranks the transfer's own error.
     let restore = found & (ENABLE | SCL_OUT | SDA_OUT);
-    let restored = lines
-        .regs
-        .write32(reg_ovr, restore)
-        .map_err(|_| BusError::Io);
-    // A failed restore leaves the override enabled: that is an error even after a good transfer.
-    match (result, restored) {
-        (Ok(_), Err(e)) => Err(e),
-        (result, _) => result,
+    if lines.regs.write32(reg_ovr, restore).is_err() {
+        return Err(BusError::Unrestored);
     }
+    result
 }
 
 fn transfer<R: RegisterIo, D: FnMut(u32)>(
@@ -751,7 +776,7 @@ fn transfer<R: RegisterIo, D: FnMut(u32)>(
     }
     let msb = lines.byte_in(true)?;
     let lsb = lines.byte_in(false)?;
-    lines.stop();
+    lines.stop()?;
     Ok(u16::from(msb) << 8 | u16::from(lsb))
 }
 

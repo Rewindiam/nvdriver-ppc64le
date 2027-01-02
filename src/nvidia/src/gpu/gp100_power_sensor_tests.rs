@@ -125,10 +125,9 @@ fn prom_window_reader_gives_the_same_layout() {
 /// give the same port, sensors, shunts, board inputs and 400 mA offset as the recorded shape.
 /// Set `NV_RS_P100_VBIOS_ORACLE` to the directory holding the two dumps.
 #[test]
+#[ignore = "set NV_RS_P100_VBIOS_ORACLE to the directory holding the two P100 VBIOS dumps"]
 fn p100_vbios_dumps_give_the_recorded_layout() {
-    let Ok(dir) = std::env::var("NV_RS_P100_VBIOS_ORACLE") else {
-        return;
-    };
+    let dir = std::env::var("NV_RS_P100_VBIOS_ORACLE").expect("set NV_RS_P100_VBIOS_ORACLE");
     for name in ["card0-prom.bin", "card1-prom.bin"] {
         let bytes = std::fs::read(std::path::Path::new(&dir).join(name))
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -205,6 +204,52 @@ fn layouts_that_are_not_the_recorded_one_are_refused() {
         }
     };
     assert_eq!(parse_layout(&mut holed), Err(Refusal::Unreadable));
+}
+
+#[test]
+fn a_table_that_runs_past_32_bits_is_refused() {
+    let mut img = Image::p100();
+    let top = 0xffff_fff0u32;
+    img.rom[PERF + 0x28..PERF + 0x2c].copy_from_slice(&top.to_le_bytes());
+    // The power sensor table's header sits at the top of the address space; nothing past it reads.
+    let head = [0x20u8, 8, 21, 3];
+    let rom = &img.rom;
+    let mut read = |off: u32| -> Option<u8> {
+        if off >= top {
+            head.get((off - top) as usize).copied()
+        } else {
+            rom.get(off as usize).copied()
+        }
+    };
+    assert_eq!(parse_layout(&mut read), Err(Refusal::Overflow));
+}
+
+/// A table pointer whose 4-byte header would run past 0xffff_ffff is refused, not a panic.
+#[test]
+fn table_pointers_at_the_top_of_the_address_space_are_refused() {
+    for top in [0xffff_fffeu32, 0xffff_fffd] {
+        let rom_with = |perf_off: usize| {
+            let mut img = Image::p100();
+            img.rom[perf_off..perf_off + 4].copy_from_slice(&top.to_le_bytes());
+            img.rom
+        };
+        // Power sensor table pointer (BIT P +0x28).
+        let rom = rom_with(PERF + 0x28);
+        let mut read = |off: u32| rom.get(off as usize).copied();
+        assert_eq!(
+            parse_layout(&mut read),
+            Err(Refusal::Overflow),
+            "power sensor at {top:#x}"
+        );
+        // Topology table pointer (BIT P +0x3c).
+        let rom = rom_with(PERF + 0x3c);
+        let mut read = |off: u32| rom.get(off as usize).copied();
+        assert_eq!(
+            parse_layout(&mut read),
+            Err(Refusal::Overflow),
+            "topology at {top:#x}"
+        );
+    }
 }
 
 // ------------------------------------------------------------------ the arithmetic
@@ -866,6 +911,11 @@ fn polling_stops_on_contention_at_once_and_after_three_failures() {
     let mut p = Poller::default();
     p.book(Err(BusError::Arbitration));
     assert_eq!(p.stopped, Some(8));
+    // The port may still be driven: no further poll.
+    let mut p = Poller::default();
+    p.book(Err(BusError::Unrestored));
+    assert_eq!(p.stopped, Some(9));
+    assert_eq!(p.book(Ok(Some(30_000))), None);
     // A good sample in between resets the run.
     let mut p = Poller::default();
     for _ in 0..10 {
@@ -896,7 +946,37 @@ impl RegisterIo for FailRestore {
 fn a_failed_restore_of_the_override_is_an_error_even_after_a_good_transfer() {
     let mut f = FailRestore(fake());
     f.0.devs[0].regs[3] = 0x1234;
-    assert_eq!(rd(&mut f, 0x40, 0x03), Err(BusError::Io));
+    assert_eq!(rd(&mut f, 0x40, 0x03), Err(BusError::Unrestored));
+}
+
+#[test]
+fn a_failed_restore_outranks_a_failed_transfer() {
+    // No device at 0x40: the transfer fails with NoAck, and the restore fails too.
+    let mut f = FailRestore(Fake::new(2, &[0x41]));
+    assert_eq!(rd(&mut f, 0x40, 0x01), Err(BusError::Unrestored));
+    f.0.check_transactions();
+}
+
+#[test]
+fn a_failed_stop_after_a_good_read_is_an_error() {
+    // SCL is held low from the rise that follows the NACK on the last byte, so the STOP's
+    // clock cannot go high.
+    let mut f = fake();
+    f.devs[0].regs[3] = 0x1234;
+    f.scl_stuck_from_rise = Some(47);
+    assert_eq!(rd(&mut f, 0x40, 0x03), Err(BusError::Stretch));
+    f.check_transactions();
+}
+
+#[test]
+fn another_master_holding_sda_on_the_final_nack_is_arbitration() {
+    // The 46th rising edge is the NACK after the last data byte: SDA is low for it from there.
+    let mut f = fake();
+    f.other_low_from_rise = Some(46);
+    assert_eq!(rd(&mut f, 0x40, 0x01), Err(BusError::Arbitration));
+    f.close();
+    f.check_transactions();
+    assert_eq!(f.writes.last(), Some(&(0xd054, 0)));
 }
 
 /// Idle when first looked at; after our enable write another master holds SCL low.

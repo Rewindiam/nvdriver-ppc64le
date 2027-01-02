@@ -566,6 +566,11 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         let mut i = 0;
         while i < n {
             if vb.b(r)? != 0xff {
+                // Present entries must come first: the named indices below and the records
+                // number entries by VBIOS position, so a present entry after a gap is refused.
+                if i != valid {
+                    return None;
+                }
                 valid += 1;
             }
             r += es + ss * sn;
@@ -592,8 +597,8 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     o.u8(0x38, n as u8)?;
     let mut rec = t + hs;
     let mut i = 0;
-    // Present entries are emitted from index 0 on, in order: the mask and count above number
-    // them that way, so a gap (an absent entry) must not leave a hole in the records.
+    // Present entries are a prefix (checked above), so record k is VBIOS entry k and the named
+    // indices above still name it.
     let mut k = 0;
     while i < n {
         if vb.b(rec)? == 0xff {
@@ -693,34 +698,32 @@ fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     if es < 2 {
         return None;
     }
-    let (mut k, mut mask) = (0usize, 0u32);
+    let (mut count, mut mask) = (0usize, 0u32);
     let mut i = 0;
     while i < n {
         let d = t + hs + i * es;
         let ty = vb.b(d)?;
         if ty != 0xff {
-            if k >= 32 {
+            // The slot is the entry's VBIOS index, which the power sensor table names.
+            if i >= 32 {
                 return None;
             }
+            count += 1;
             // [O] GP100: stock counts every present entry but fills only the device types it
             // drives (INA3221 0x4e, and 0x45 as on GV100); 0x44 and 0x98 entries stay empty.
-            if ty != 0x4e && ty != 0x45 {
-                k += 1;
-                i += 1;
-                continue;
+            if ty == 0x4e || ty == 0x45 {
+                let e = 0x10 + i * 0x10;
+                o.u32(e, u32::from(ty))?; // device type (0x4e INA3221, 0x45 ...)
+                o.u8(e + 5, i as u8)?;
+                o.u16(e + 6, u16::from(vb.b(d + 1)?))?; // 8-bit I2C address
+                o.u32(e + 8, 0xc28)?; // [O] constants, unexplained
+                o.u32(e + 0x0c, 2)?;
+                mask |= 1 << i;
             }
-            let e = 0x10 + k * 0x10;
-            o.u32(e, u32::from(ty))?; // device type (0x4e INA3221, 0x45 ...)
-            o.u8(e + 5, k as u8)?;
-            o.u16(e + 6, u16::from(vb.b(d + 1)?))?; // 8-bit I2C address
-            o.u32(e + 8, 0xc28)?; // [O] constants, unexplained
-            o.u32(e + 0x0c, 2)?;
-            mask |= 1 << k;
-            k += 1;
         }
         i += 1;
     }
-    o.e32_header(0x2a, k as u16, mask, 2) // [O] byte 6 = 2
+    o.e32_header(0x2a, count as u16, mask, 2) // [O] byte 6 = 2
 }
 
 fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
@@ -799,6 +802,7 @@ fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
                     }
                     o.u32(e, u32::from(vb.b(i2c + ihs + dev * ies)?))?;
                     o.u32(e + 4, 0x1000)?;
+                    o.u8(e + 0x0c, dev as u8)?; // the I2C device slot (its VBIOS index)
                     // Three INA3221 channel records at +0x0e + 4c: u16 1 ([O] constant),
                     // then VBIOS bytes 5+2c / 6+2c; config word (VBIOS 11..12) at +0x1a.
                     // The PMU constructor (fw ~0x1165f) reads exactly these u16 offsets.

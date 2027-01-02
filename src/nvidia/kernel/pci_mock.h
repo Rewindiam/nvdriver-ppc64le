@@ -65,6 +65,10 @@ struct mutex {int placeholder;};
 #define DEFINE_MUTEX(name) struct mutex name = {0}
 static void mutex_init(struct mutex*m){(void)m;}
 static void mutex_lock(struct mutex*m){(void)m;}
+#define jiffies 0UL
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+static inline void usleep_range(unsigned long lo, unsigned long hi) {(void)lo;(void)hi;}
+static inline bool mutex_trylock(struct mutex*m){(void)m;return true;}
 static void mutex_unlock(struct mutex*m){(void)m;}
 #define mutex_destroy(m) ((void)(m))
 static u64 mock_now_ns;
@@ -480,6 +484,19 @@ static u32 readl(const void *address)
     return *(const u32 *)address;
 #endif
 }
+static u8 readb(const void *address)
+{
+    mmio_reads++;
+    assert(address >= (void *)mmio && (const char *)address < (const char *)mmio + sizeof mmio);
+    return *(const u8 *)address;
+}
+static void writeb(u8 value, void *address)
+{
+    mmio_writes++;
+    assert(address >= (void *)mmio && (char *)address < (char *)mmio + sizeof mmio);
+    *(u8 *)address = value;
+}
+static inline void memcpy_toio(void *dst, const void *src, size_t len) { memcpy(dst, src, len); }
 static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)mmio&&(char*)address<(char*)mmio+sizeof mmio);*(u32*)address=value;}
 static inline void writel_relaxed(u32 value, void *address) { writel(value, address); }
 static inline void iounmap(void *addr) { (void)addr; }

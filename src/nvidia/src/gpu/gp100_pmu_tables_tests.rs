@@ -67,8 +67,9 @@ fn vpstate_refuses_a_header_it_does_not_read_as_the_layout() {
 }
 
 #[test]
-fn vpstate_emits_present_entries_from_index_zero_across_a_gap() {
-    // Three entries of 2 + 4 * 2 bytes after an 11-byte header: the first is absent (0xff).
+fn vpstate_refuses_a_present_entry_after_a_gap() {
+    // Three entries of 2 + 4 * 2 bytes after an 11-byte header: the first is absent (0xff), so
+    // the present entries would not sit at the VBIOS positions the named indices name.
     let rom = image(
         1,
         &[(0x38, 0x400)],
@@ -79,9 +80,24 @@ fn vpstate_emits_present_entries_from_index_zero_across_a_gap() {
             (0x41f, &[0, 0, 0x00, 0x02, 0, 0, 0, 0, 0, 0][..]),
         ],
     );
-    let buf = run(&rom, 0x1b).expect("a VPSTATE table this code reads");
-    // Two present entries, numbered 0 and 1, so the mask is 0b11 and the records sit at
-    // index 0 and index 1 (0x40 and 0x150), not at their table positions 1 and 2.
+    assert!(run(&rom, 0x1b).is_none());
+}
+
+#[test]
+fn vpstate_numbers_present_entries_by_their_vbios_position() {
+    // Two present entries and an absent third: the mask is 0b11, and record k is VBIOS entry k
+    // (0x40 and 0x150), so a named index of 1 names the second record.
+    let rom = image(
+        1,
+        &[(0x38, 0x400)],
+        &[
+            (0x400, &[0x20, 11, 2, 3, 4, 2][..]),
+            (0x40b, &[0, 0, 0x00, 0x01, 0, 0, 0, 0, 0, 0][..]),
+            (0x415, &[0, 0, 0x00, 0x02, 0, 0, 0, 0, 0, 0][..]),
+            (0x41f, &[0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]),
+        ],
+    );
+    let buf = run(&rom, 0x1b).expect("a VPSTATE table with a trailing absent entry");
     assert_eq!(u32_at(&buf, 4), 2);
     assert_eq!(buf[8], 0b11);
     assert_eq!(u32_at(&buf, 0x40), 3);
@@ -89,6 +105,37 @@ fn vpstate_emits_present_entries_from_index_zero_across_a_gap() {
     assert_eq!(u32_at(&buf, 0x150), 3);
     assert_eq!(u32_at(&buf, 0x158), 1);
     assert_eq!(u32_at(&buf, 0x260), 0);
+}
+
+#[test]
+fn pwr_sensors_name_their_i2c_device_by_vbios_index() {
+    // I2C table: entry 0 absent, entries 1 and 2 are INA3221s at 0x80 and 0x82. Sensor 0 names
+    // device 1 and sensor 1 names device 2; each record keeps its device index at +0x0c.
+    let mut rom = image(
+        2,
+        &[(0x28, 0x400)],
+        &[
+            (0x400, &[0x20, 4, 13, 2][..]),
+            (0x404, &[1, 1][..]),
+            (0x411, &[1, 2][..]),
+        ],
+    );
+    rom[0x302] = 3;
+    rom[0x304..0x306].copy_from_slice(&[0xff, 0x00]);
+    rom[0x306..0x308].copy_from_slice(&[0x4e, 0x80]);
+    rom[0x308..0x30a].copy_from_slice(&[0x4e, 0x82]);
+    let sensors = run(&rom, 0x27).expect("two I2C power sensors");
+    assert_eq!(u32_at(&sensors, 0x20), 0x4e);
+    assert_eq!(sensors[0x20 + 0x0c], 1);
+    assert_eq!(u32_at(&sensors, 0x20 + 0x3f0), 0x4e);
+    assert_eq!(sensors[0x20 + 0x3f0 + 0x0c], 2);
+    // The I2C slots are the VBIOS indices too: slot 0 absent, slots 1 and 2 hold the devices.
+    let i2c = run(&rom, 0x2a).expect("the I2C devices");
+    assert_eq!(i2c[8], 0b110);
+    assert_eq!(u32_at(&i2c, 0x10), 0);
+    assert_eq!(u32_at(&i2c, 0x20), 0x4e);
+    assert_eq!(i2c[0x20 + 5], 1);
+    assert_eq!(i2c[0x30 + 5], 2);
 }
 
 #[test]
