@@ -48732,6 +48732,29 @@ fn ce_caps_v2_gives_one_engine_of_the_all_caps_reply() {
     assert_eq!(ask(GP100, 9), Ok(0x0364));
 }
 
+/// `0x20800147` on a GP100 through the subdevice control, as a caller sends it: the default
+/// PCIe map answers the GR/GRCE pair and the empty list of an async CE; a GPU whose copy
+/// engines were not loaded refuses, and an invalidated map is `INVALID_STATE`.
+#[test]
+fn gp100_engine_partnerlist_through_the_subdevice_control() {
+    const PARTNERLIST: u32 = 0x2080_0147;
+    let mut sub = Gp100Subdevice::new();
+    let mut query = |ce: CeState, engine: u32| {
+        sub.facts().ce = ce;
+        let mut params = std::vec![0u8; 144];
+        params[..4].copy_from_slice(&engine.to_le_bytes());
+        params[4..8].copy_from_slice(&0xc06fu32.to_le_bytes());
+        let rc = sub.control(PARTNERLIST, &mut params);
+        (rc, word(&params, 0xc), word(&params, 0x10))
+    };
+    assert_eq!(query(CeState::Unknown, 1), (status::OK.0, 1, 11));
+    assert_eq!(query(CeState::Unknown, 11), (status::OK.0, 1, 1));
+    assert_eq!(query(CeState::Unknown, 9), (status::OK.0, 0, 0));
+    assert_eq!(query(CeState::Unknown, 10), (status::OK.0, 0, 0));
+    assert_eq!(query(CeState::NotLoaded, 1).0, status::NOT_SUPPORTED.0);
+    assert_eq!(query(CeState::Invalidated, 1).0, status::INVALID_STATE.0);
+}
+
 #[test]
 fn perf_boost_validates_cmd_and_duration_like_stock_580() {
     use super::channel_tests::RecordingEngine;
