@@ -53,8 +53,9 @@ fn u32_at(buf: &[u8], at: usize) -> u32 {
 #[test]
 fn vpstate_refuses_a_header_it_does_not_read_as_the_layout() {
     // version, header, entry, count, sub-entry, sub-entries
-    let cases: [([u8; 6], bool); 5] = [
-        ([0x20, 11, 2, 1, 4, 2], true),
+    let cases: [([u8; 6], bool); 6] = [
+        ([0x20, 12, 2, 1, 4, 2], true),
+        ([0x20, 11, 2, 1, 4, 2], false),
         ([0x21, 11, 2, 1, 4, 2], false),
         ([0x20, 10, 2, 1, 4, 2], false),
         ([0x20, 11, 0, 1, 4, 2], false),
@@ -68,16 +69,16 @@ fn vpstate_refuses_a_header_it_does_not_read_as_the_layout() {
 
 #[test]
 fn vpstate_refuses_a_present_entry_after_a_gap() {
-    // Three entries of 2 + 4 * 2 bytes after an 11-byte header: the first is absent (0xff), so
+    // Three entries of 2 + 4 * 2 bytes after a 12-byte header: the first is absent (0xff), so
     // the present entries would not sit at the VBIOS positions the named indices name.
     let rom = image(
         1,
         &[(0x38, 0x400)],
         &[
-            (0x400, &[0x20, 11, 2, 3, 4, 2][..]),
-            (0x40b, &[0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]),
-            (0x415, &[0, 0, 0x00, 0x01, 0, 0, 0, 0, 0, 0][..]),
-            (0x41f, &[0, 0, 0x00, 0x02, 0, 0, 0, 0, 0, 0][..]),
+            (0x400, &[0x20, 12, 2, 3, 4, 2][..]),
+            (0x40c, &[0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]),
+            (0x416, &[0, 0, 0x00, 0x01, 0, 0, 0, 0, 0, 0][..]),
+            (0x420, &[0, 0, 0x00, 0x02, 0, 0, 0, 0, 0, 0][..]),
         ],
     );
     assert!(run(&rom, 0x1b).is_none());
@@ -91,10 +92,10 @@ fn vpstate_numbers_present_entries_by_their_vbios_position() {
         1,
         &[(0x38, 0x400)],
         &[
-            (0x400, &[0x20, 11, 2, 3, 4, 2][..]),
-            (0x40b, &[0, 0, 0x00, 0x01, 0, 0, 0, 0, 0, 0][..]),
-            (0x415, &[0, 0, 0x00, 0x02, 0, 0, 0, 0, 0, 0][..]),
-            (0x41f, &[0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]),
+            (0x400, &[0x20, 12, 2, 3, 4, 2][..]),
+            (0x40c, &[0, 0, 0x00, 0x01, 0, 0, 0, 0, 0, 0][..]),
+            (0x416, &[0, 0, 0x00, 0x02, 0, 0, 0, 0, 0, 0][..]),
+            (0x420, &[0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]),
         ],
     );
     let buf = run(&rom, 0x1b).expect("a VPSTATE table with a trailing absent entry");
@@ -225,6 +226,124 @@ fn pwr_device_smasks_relationship_entries_not_the_channels_they_name() {
     // ch1 over entries [1,2] -> ch 2 (entry 2 is empty, no bit).
     assert_eq!(u32_at(&buf, 0x30 + 0x20), 0b10_0100);
     assert_eq!(u32_at(&buf, 0x30 + 0x150 + 0x20), 0b100);
+}
+
+#[test]
+fn pstate_refuses_a_header_shorter_than_the_fields_it_reads() {
+    // version, header, bytes per sub-entry, count, sub-entry, sub-entries
+    let with_header = |hs: u8| {
+        image(
+            1,
+            &[(0x00, 0x400)],
+            &[(0x400, &[0x10, hs, 3, 1, 6, 0][..])],
+        )
+    };
+    assert!(run(&with_header(0), 0x1c).is_none());
+    assert!(run(&with_header(6), 0x1c).is_some());
+}
+
+#[test]
+fn vfe_refuses_a_header_without_byte_6_and_a_type_it_has_no_layout_for() {
+    // One variable of `var_type` and one equation of `equ_type` after a `hdr`-byte header.
+    let vfe_rom = |hdr: u8, var_type: u8, equ_type: u8| {
+        let mut var = vec![0u8; 22];
+        var[0] = var_type;
+        let mut equ = vec![0u8; 24];
+        equ[0] = equ_type;
+        let (v, e) = (0x400 + usize::from(hdr), 0x400 + usize::from(hdr) + 22);
+        image(
+            1,
+            &[(0x20, 0x400)],
+            &[(0x400, &[0, hdr, 22, 1, 24, 1][..]), (v, &var), (e, &equ)],
+        )
+    };
+    // Byte 6 is the group-header field, so a 6-byte header would read variable 0's type there.
+    assert!(run(&vfe_rom(6, 0, 0), 0x19).is_none());
+    assert!(run(&vfe_rom(7, 0, 0), 0x19).is_some());
+    assert!(run(&vfe_rom(7, 0xfe, 0), 0x19).is_none());
+    assert!(run(&vfe_rom(7, 0, 0xfe), 0x1a).is_none());
+    // Type 4 is counted but not sent: the one equation type with no object.
+    assert!(run(&vfe_rom(7, 0, 4), 0x1a).is_some());
+}
+
+#[test]
+fn pwr_sensor_refuses_a_device_that_emits_no_i2c_object() {
+    let with_device = |ty: u8| {
+        let mut rom = image(
+            2,
+            &[(0x28, 0x400)],
+            &[(0x400, &[0x20, 4, 13, 1][..]), (0x404, &[1, 0][..])],
+        );
+        rom[0x304] = ty;
+        rom
+    };
+    assert!(run(&with_device(0x4e), 0x27).is_some());
+    assert!(run(&with_device(0x44), 0x27).is_none());
+}
+
+#[test]
+fn pwr_device_refuses_a_relationship_stride_below_six() {
+    let with_stride = |rel_es: u8| {
+        let mut table = vec![0x20, 6, 22, 1, rel_es, 1];
+        let mut ch = vec![0u8; 22];
+        ch[0] = 0x01;
+        table.extend_from_slice(&ch);
+        table.extend_from_slice(&[0u8; 6]);
+        image(1, &[(0x3c, 0x400)], &[(0x400, &table)])
+    };
+    assert!(run(&with_stride(6), 0x28).is_some());
+    assert!(run(&with_stride(5), 0x28).is_none());
+}
+
+#[test]
+fn pwr_device_keeps_the_normalized_coefficient_and_the_vbios_scale_apart() {
+    let mut table = vec![0x20, 6, 22, 1, 0, 0];
+    let mut ch = vec![0u8; 22];
+    ch[0] = 0x01;
+    ch[6..8].copy_from_slice(&0x2000u16.to_le_bytes());
+    table.extend_from_slice(&ch);
+    let rom = image(1, &[(0x3c, 0x400)], &[(0x400, &table)]);
+    let buf = run(&rom, 0x28).expect("a PWR_DEVICE table with one channel");
+    assert_eq!(u32_at(&buf, 0x30 + 0x0c), 0x1000);
+    assert_eq!(u32_at(&buf, 0x30 + 0x18), 0x2000);
+}
+
+#[test]
+fn pwr_policy_refuses_populated_entries_above_its_sixteen_slots() {
+    let with_rows = |rows: usize| {
+        let mut policy = vec![0x30, 0x1f, 42, rows as u8, 0, 0];
+        policy.resize(0x1f, 0);
+        for _ in 0..rows {
+            let mut entry = vec![0u8; 42];
+            entry[0] = 0x04;
+            policy.extend_from_slice(&entry);
+        }
+        image(
+            1,
+            &[(0x2c, 0x400), (0x4c, 0x800), (0x44, 0x820)],
+            &[(0x400, &policy), (0x800, &[0, 0, 3, 0][..])],
+        )
+    };
+    assert!(run(&with_rows(16), 0x29).is_some());
+    assert!(run(&with_rows(17), 0x29).is_none());
+}
+
+#[test]
+fn tgp_limits_read_only_the_3x_policy_layout() {
+    let with_version = |version: u8| {
+        let mut table = vec![version, 0x0c, 14, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut entry = vec![0u8; 14];
+        entry[2..6].copy_from_slice(&100_000u32.to_le_bytes());
+        entry[6..10].copy_from_slice(&250_000u32.to_le_bytes());
+        entry[10..14].copy_from_slice(&250_000u32.to_le_bytes());
+        table.extend_from_slice(&entry);
+        image(1, &[(0x2c, 0x400)], &[(0x400, &table)])
+    };
+    assert_eq!(
+        pwr_policy_tgp_limits(&vbios(&with_version(0x30))),
+        Some((100_000, 250_000, 250_000))
+    );
+    assert_eq!(pwr_policy_tgp_limits(&vbios(&with_version(0x20))), None);
 }
 
 /// Oracle report: NV_RS_P100_ORACLE=<dir> holding card-*/prom.bin and card-*/surface0-*.bin

@@ -408,6 +408,10 @@ fn vfe_var<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     let f = vfe(vb)?;
     const HDR: usize = 0x30;
     const STRIDE: usize = 0x1e0;
+    // Byte 6 is the group-header field read below; a 6-byte header would make it variable 0's type.
+    if f.hdr < 7 {
+        return None;
+    }
     let mut n = 0usize;
     let mut i = 0;
     while i < f.var_n {
@@ -435,7 +439,8 @@ fn vfe_var<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
             0x04 => 7,
             0x05 => 2,
             0x06 => 3,
-            _ => 0,
+            // A variable type with no PMU type here is refused, not sent as type 0.
+            _ => return None,
         };
         o.u32(e, pmu_type)?;
         o.copy(e + 4, vb, v + 1, 8)?;
@@ -496,10 +501,12 @@ fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
             0x01 => 3,
             0x02 => 2,
             0x03 => 1,
-            _ => {
+            // [O] type 4 is counted but not sent; any other type has no layout here.
+            0x04 => {
                 i += 1;
                 continue;
             }
+            _ => return None,
         };
         mask[i / 8] |= 1 << (i % 8);
         let e = HDR + i * STRIDE;
@@ -555,7 +562,8 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     );
     // Version 2.0, a header and base entry that are read as the layout says, a whole word per
     // sub-entry: the same check as GV100 (stock's `_nv000271rm` reads the header this way).
-    if !vpstate_header_is_valid(vb.b(t)?, hs, es, ss) || sn > 32 {
+    // GP100 also reads header byte 11 (named index 15), so it needs a 12-byte header.
+    if !vpstate_header_is_valid(vb.b(t)?, hs, es, ss) || hs < 12 || sn > 32 {
         return None;
     }
     o.u32(0, 0x02 | 0x03 << 8 | 0x1b << 16)?; // E255; byte 1 = 3 here [O]
@@ -641,7 +649,7 @@ fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     );
     // Each sub-entry takes 12 bytes from +0x14 of its record: refuse a count that would
     // spill into the next record (the group-wide bounds check would not catch it).
-    if bs < 3 || ss < 6 || n > 32 || 0x14 + sn * 12 > STRIDE {
+    if hs < 6 || bs < 3 || ss < 6 || n > 32 || 0x14 + sn * 12 > STRIDE {
         return None;
     }
     o.u32(0, 0x01 | 0x04 << 8 | 0x1c << 16)?; // E32; byte 1 = 4 here [O]
@@ -686,6 +694,11 @@ fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
 
 // ------------------------------------------------------------------- PMGR
 
+/// The I2C device types that emit an object (see `i2c_dev`); others stay empty.
+fn i2c_emits(ty: u8) -> bool {
+    ty == 0x4e || ty == 0x45
+}
+
 fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let t = vb.dcb_i2c_devices()?;
     let (hs, n, es) = (
@@ -711,7 +724,7 @@ fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
             count += 1;
             // [O] GP100: stock counts every present entry but fills only the device types it
             // drives (INA3221 0x4e, and 0x45 as on GV100); 0x44 and 0x98 entries stay empty.
-            if ty == 0x4e || ty == 0x45 {
+            if i2c_emits(ty) {
                 let e = 0x10 + i * 0x10;
                 o.u32(e, u32::from(ty))?; // device type (0x4e INA3221, 0x45 ...)
                 o.u8(e + 5, i as u8)?;
@@ -797,10 +810,12 @@ fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
                 0x01 => {
                     // I2C sensor: PMU type = the I2C device's type (0x4e INA3221).
                     let dev = usize::from(vb.b(v + 1)?);
-                    if dev >= in_ {
+                    let dev_ty = vb.b(i2c + ihs + dev * ies)?;
+                    // The named device must emit an I2C object (`i2c_dev`) within its 32 slots.
+                    if dev >= in_ || dev >= 32 || !i2c_emits(dev_ty) {
                         return None;
                     }
-                    o.u32(e, u32::from(vb.b(i2c + ihs + dev * ies)?))?;
+                    o.u32(e, u32::from(dev_ty))?;
                     o.u32(e + 4, 0x1000)?;
                     o.u8(e + 0x0c, dev as u8)?; // the I2C device slot (its VBIOS index)
                     // Three INA3221 channel records at +0x0e + 4c: u16 1 ([O] constant),
@@ -884,7 +899,8 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     } else {
         (0, 0)
     };
-    if rel_n > 32 {
+    // A declared relationship section with a stride below 6 is unsupported, not absent.
+    if rel_n > 32 || (rel_n > 0 && rel_es < 6) {
         return None;
     }
 
@@ -910,10 +926,10 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     }
 
     // Power Topology Table 2.0 (`6b` header + `n` channels + `rel_n` `2b1d` relationships).
-    // When `rel_es >= 6 && rel_n > 0`, the sub-group at `0x30 + 32*0x150` is populated
+    // When `rel_n > 0` (its stride checked above), the sub-group at `0x30 + 32*0x150` is populated
     // directly from the VBIOS PWR_CHRELATIONSHIP entries (`type`, `chIdx`, `weight`).
     let (mut smask, mut top) = (0u32, 0u16);
-    let has_rel_table = rel_es >= 6 && rel_n > 0;
+    let has_rel_table = rel_n > 0;
     let mut subgroup_safe = true;
     if has_rel_table {
         let rel_base = t + hs + n * es;
@@ -1049,8 +1065,9 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             let e = 0x30 + i * 0x150;
             o.u32(e, if ty == 0x01 { 3 } else { 1 })?;
             o.u32(e + 4, u32::from(vb.b(v + 1)?))?;
-            o.u32(e + 0x0c, u32::from(vb.u16(v + 6)?))?;
-            o.u32(e + 0x18, 0x1000)?; // FXP4.12 1.0 (+0x1c is 0 in stock V100 PCIe capture)
+            // Normalized coefficient at +0x0c and the VBIOS scale at +0x18, as GV100 writes them.
+            o.u32(e + 0x0c, 0x1000)?; // FXP4.12 1.0 (+0x1c is 0 in stock V100 PCIe capture)
+            o.u32(e + 0x18, u32::from(vb.u16(v + 6)?))?;
             o.u8(e + 0x30, vb.b(v + 14)?)?;
             o.u8(e + 0x31, vb.b(v + 15)?)?;
             if ty == 0x02 {
@@ -1127,7 +1144,8 @@ pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
         usize::from(vb.b(t + 2)?),
         usize::from(vb.b(t + 3)?),
     );
-    if hs <= 0x0a || es < 14 || n > 32 {
+    // The 3.x layout (header version 0x30) keeps tgpPolicyIdx at +0x0a; 2.x differs.
+    if vb.b(t)? != 0x30 || hs <= 0x0a || es < 14 || n > 32 {
         return None;
     }
     let tgp_idx = usize::from(vb.b(t + 0x0a)?);
@@ -1198,6 +1216,10 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             o.u8(e + 0xca, vb.b(v + 16)?)?;
         }
         i += 1;
+    }
+    // The header declares 16 slots: a populated entry above them would fall outside the span.
+    if mask >> 16 != 0 {
+        return None;
     }
     o.e32_header(0x29, 16, mask, 0)?;
     // Header extras. Derived: +0x24/+0x26 = VBIOS header u16s at 4/6; +0x28 mask of
