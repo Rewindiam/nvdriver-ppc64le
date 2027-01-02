@@ -934,8 +934,14 @@ fn a_bus_error_on_the_second_sensor_refuses_polling() {
     let mut l = p100_layout();
     // Both board inputs on sensor 0; sensor 1 is the one with the error.
     l.board = [
-        Input { sensor: 0, input: 0 },
-        Input { sensor: 0, input: 2 },
+        Input {
+            sensor: 0,
+            input: 0,
+        },
+        Input {
+            sensor: 0,
+            input: 2,
+        },
     ];
     let good = SensorProbe {
         mfg: MFG_ID_TI,

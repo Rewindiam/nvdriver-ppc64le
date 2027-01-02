@@ -722,7 +722,10 @@ pub fn read_reg<R: RegisterIo, D: FnMut(u32)>(
         Err(_) => lines.stop(),
     }
     let restore = found & (ENABLE | SCL_OUT | SDA_OUT);
-    let restored = lines.regs.write32(reg_ovr, restore).map_err(|_| BusError::Io);
+    let restored = lines
+        .regs
+        .write32(reg_ovr, restore)
+        .map_err(|_| BusError::Io);
     // A failed restore leaves the override enabled: that is an error even after a good transfer.
     match (result, restored) {
         (Ok(_), Err(e)) => Err(e),
