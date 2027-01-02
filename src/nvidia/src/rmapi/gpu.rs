@@ -7595,17 +7595,12 @@ pub fn ce_all_caps_for_arch(
                 let cap: u16 = if arch[1] == 0 && active_nvlink_mask == 0 {
                     // GP100 PCIe (verified on 2x Tesla P100-PCIE-16GB stock 580.178.04, #286):
                     // CE0=0x0364 (SYSMEM_READ), CE1=0x0368 (SYSMEM_WRITE), CE2=0x0361 (GRCE),
-                    // no BL_SIZE_GT_64K (0x80) bit.
+                    // no BL_SIZE_GT_64K (0x80) bit. CE2 has no shared form: the mapping keeps a
+                    // GRCE word only for LCE0 and LCE1 (`GRCE_COUNT`), and stock reports 0x0361.
                     match lce {
                         0 => 0x0364,
                         1 => 0x0368,
-                        2 => {
-                            if mapping.grce_shared(2) {
-                                0x0363
-                            } else {
-                                0x0361
-                            }
-                        }
+                        2 => 0x0361,
                         _ => 0x0360,
                     }
                 } else if arch[1] != 0 {
@@ -7700,17 +7695,22 @@ pub fn ce_all_caps_for_arch(
     }
 }
 
+/// The copy-engine map of this GPU: the loaded one, or the architecture default while the load
+/// has not been seen. No map is NOT_SUPPORTED, an invalidated one INVALID_STATE.
+fn ce_mapping_of(gpu: &GpuFacts) -> Result<CeMapping, NvStatus> {
+    match gpu.ce {
+        CeState::Loaded(mapping) => Ok(mapping),
+        CeState::Unknown => CeMapping::default_for_arch(gpu.arch()).ok_or(status::NOT_SUPPORTED),
+        CeState::NotLoaded => Err(status::NOT_SUPPORTED),
+        CeState::Invalidated => Err(status::INVALID_STATE),
+    }
+}
+
 /// [`ce_all_caps_for_arch`] for the copy-engine state of this GPU.
 fn ce_all_caps_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
-    let mapping = match gpu.ce {
-        CeState::Loaded(mapping) => Some(mapping),
-        CeState::Unknown => CeMapping::default_for_arch(gpu.arch()),
-        CeState::NotLoaded => None,
-        CeState::Invalidated => return status::INVALID_STATE,
-    };
-    match mapping {
-        Some(mapping) => ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params),
-        None => status::NOT_SUPPORTED,
+    match ce_mapping_of(gpu) {
+        Ok(mapping) => ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params),
+        Err(refused) => refused,
     }
 }
 
@@ -7816,6 +7816,21 @@ pub fn gp100_engine_partnerlist(
         put(params, 0x10 + 4 * i, p);
     }
     status::OK
+}
+
+/// [`gp100_engine_partnerlist`] for the class stage and copy-engine state of this GPU. Out of
+/// line: inlined into the control dispatch, its two copy-engine maps pushed that function's
+/// frame past the 1024-byte bound of `tools/check_kernel_module.py`.
+#[inline(never)]
+fn gp100_engine_partnerlist_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    let Some(stage) = gpu.class_stage() else {
+        return status::NOT_SUPPORTED;
+    };
+    let mapping = match ce_mapping_of(gpu) {
+        Ok(mapping) => mapping,
+        Err(refused) => return refused,
+    };
+    gp100_engine_partnerlist(gpu.arch(), stage, gpu.active_nvlink_mask, &mapping, params)
 }
 
 /// GV100 `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` facts: the present mask and the cap word of each
@@ -20932,30 +20947,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // Stock divergence SD-5249: other engines and active NVLink are refused. P100-SXM2
             // with active links is unmodelled and refused.
             ctrl_ext3::CMD_GPU_0147 if gpu.is_gp100() => {
-                let Some(stage) = gpu.class_stage() else {
-                    return status::NOT_SUPPORTED;
-                };
-                match gpu.ce {
-                    CeState::Loaded(mapping) => gp100_engine_partnerlist(
-                        gpu.arch(),
-                        stage,
-                        gpu.active_nvlink_mask,
-                        &mapping,
-                        params,
-                    ),
-                    CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
-                        Some(mapping) => gp100_engine_partnerlist(
-                            gpu.arch(),
-                            stage,
-                            gpu.active_nvlink_mask,
-                            &mapping,
-                            params,
-                        ),
-                        None => status::NOT_SUPPORTED,
-                    },
-                    CeState::NotLoaded => status::NOT_SUPPORTED,
-                    CeState::Invalidated => status::INVALID_STATE,
-                }
+                gp100_engine_partnerlist_loaded(gpu, params)
             }
             ctrl_ext3::CMD_CE_2A02 if gpu.ce == CeState::Invalidated => status::INVALID_STATE,
             ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {

@@ -5434,7 +5434,7 @@ Existing entries keep their original numbers.
 
 ## RM control translation
 
-### SD-3535: the engine partner list is answered for the graphics engine of a GV100 only
+### SD-3535: the engine partner list is answered for the graphics engine of a GV100 only (GP100: SD-5249)
 
 - **Stock:** 580.178.04 `0x20800147`, run offline for GV100, lists for any engine the other engines on its runlist that
   share the PBDMA of the runqueue (`kfifoGetEnginePartnerList_GM107`): `OK` also for copy engines, video engines and
