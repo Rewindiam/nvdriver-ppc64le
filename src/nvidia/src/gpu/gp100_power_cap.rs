@@ -26,6 +26,10 @@
 //!   over: no hunting between two rungs); up to the rung held without the cap: released;
 //! - the reading lost for `LOST_S` seconds: hold the ceiling (never raise) and warn once;
 //! - the cap cleared or set to the default: the ceiling released at once.
+//!
+//! Stock divergence SD-5469: stock keeps the cap inside the PMU firmware (the PMGR 0x29
+//! power policy); under our plan that firmware is halted (report 37 addendum B), so the cap
+//! is kept host-side here (see docs/STOCK_DIVERGENCES.md).
 
 /// Readings averaged (1 s apart): a clock move takes about 3 s, so with the window starting
 /// again at every rung change the governor acts at most every 5 s after the card arrived.
