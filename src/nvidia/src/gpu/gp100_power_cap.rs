@@ -27,6 +27,11 @@
 //! - the reading lost for `LOST_S` seconds: hold the ceiling (never raise) and warn once;
 //! - the cap cleared or set to the default: the ceiling released at once.
 //!
+//! Status: standalone. `Governor` has no caller outside this module's tests yet: nothing reads
+//! the board power, calls `tick` once a second, or applies `Governor::apply` to the application
+//! clock limit. Until that caller and sensor wiring land, no cap is enforced, and the rules
+//! above describe the governor's decisions only.
+//!
 //! Stock divergence SD-5469: stock keeps the cap inside the PMU firmware (the PMGR 0x29
 //! power policy); under our plan that firmware is halted (report 37 addendum B), so the cap
 //! is kept host-side here (see docs/STOCK_DIVERGENCES.md).
