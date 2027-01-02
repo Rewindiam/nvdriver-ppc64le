@@ -839,7 +839,14 @@ fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
 
 /// The PWR_DEVICE table (BIT 'P' slot 0x3c) as both the SET group and the copy-out
 /// region read it, so the two cannot disagree: `mask` = devices of type 1 or 2,
-/// `smask` / `top` = the inputs of the type-2 devices and the highest input index + 1.
+/// `smask` / `top` = a bit per PWR_CHRELATIONSHIP entry whose type byte is 1 and the
+/// highest such entry index + 1. These are entry indices, not the channels the entries
+/// name: [O] stock 580 super-surface on two Tesla P100-PCIE-16GB (surface 0x22de0) with
+/// VBIOS 86.00.41.00.06, whose chIdx values 3,4,5,2,1,2,0 at entries 0..6 give stock
+/// `smask` 0x7f and `top` 7 — channel marking would give 0x3f/6. The channels named by
+/// the entries are what `dependentChMask` (+0x20 of a type-2 slot) sums over. Synthetic
+/// tables without a relationship section approximate the same header from the type-2
+/// `(first, last)` entry-range endpoints.
 struct PwrDevices {
     t: usize,
     hs: usize,

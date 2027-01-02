@@ -40,7 +40,9 @@ fn group_index(class: u8) -> usize {
 /// What `emit` writes for the group of `class`, or `None` when it refuses the table.
 fn run(rom: &[u8], class: u8) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; GROUPS[group_index(class)].region as usize];
-    emit(&vbios(rom), group_index(class), &mut |at, b| buf[at as usize] = b)?;
+    emit(&vbios(rom), group_index(class), &mut |at, b| {
+        buf[at as usize] = b
+    })?;
     Some(buf)
 }
 
@@ -125,6 +127,57 @@ fn pwr_sensor_refuses_a_type_it_has_no_layout_for() {
     };
     assert!(run(&with(0x02), 0x27).is_some());
     assert!(run(&with(0x09), 0x27).is_none());
+}
+
+#[test]
+fn pwr_device_smasks_relationship_entries_not_the_channels_they_name() {
+    // [O] stock 580 super-surface on two Tesla P100-PCIE-16GB (surface 0x22de0): the
+    // sub-group header carries one bit per PWR_CHRELATIONSHIP entry whose type byte is 1
+    // and top = highest such entry index + 1. VBIOS 86.00.41.00.06 has chIdx 3,4,5,2,1,2,0
+    // at entries 0..6 and stock writes smask 0x7f, top 7. This table's chIdx values differ
+    // from the entry indices, so marking channels instead of entries would give a
+    // different header (and the dependentChMask sums would not match either).
+    // Table: v2.0, hs 6, es 22, n 4; ch0/ch1 type 2 over entry ranges [0,1] and [1,2];
+    // ch2/ch3 type 1; relationships: entry 0 -> ch 5 (+0x1000), entry 1 -> ch 2 (-0x1000),
+    // entry 2 empty (type 0).
+    let mut table = vec![0x20, 6, 22, 4, 6, 3];
+    let mut ch0 = vec![0u8; 22];
+    ch0[0] = 0x02;
+    ch0[14] = 0;
+    ch0[15] = 1;
+    let mut ch1 = vec![0u8; 22];
+    ch1[0] = 0x02;
+    ch1[14] = 1;
+    ch1[15] = 2;
+    let mut ch2 = vec![0u8; 22];
+    ch2[0] = 0x01;
+    let mut ch3 = vec![0u8; 22];
+    ch3[0] = 0x01;
+    table.extend_from_slice(&ch0);
+    table.extend_from_slice(&ch1);
+    table.extend_from_slice(&ch2);
+    table.extend_from_slice(&ch3);
+    // Relationships: (type, chIdx, weight FXP4.12 LE).
+    table.extend_from_slice(&[1, 5, 0x00, 0x10, 0x00, 0x00]);
+    table.extend_from_slice(&[1, 2, 0x00, 0xf0, 0xff, 0xff]);
+    table.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    let rom = image(1, &[(0x3c, 0x400)], &[(0x400, &table)]);
+    let buf = run(&rom, 0x28).expect("a PWR_DEVICE v2.0 table with relationships");
+    // Sub-group header at 0x30 + 32*0x150: type-1 entries 0 and 1 -> smask 0b11 (entry
+    // indices) and top 2; NOT 1<<5|1<<2 = 0x24 (the channels) and NOT top 6.
+    let sub = 0x30 + 32 * 0x150;
+    assert_eq!(u32_at(&buf, sub), 0x00ff_ff01);
+    assert_eq!(u32_at(&buf, sub + 8), 0b11);
+    assert_eq!(u32_at(&buf, sub + 4) & 0xffff, 2);
+    // Entry slots keep the VBIOS position and name the channel at +4.
+    assert_eq!(u32_at(&buf, sub + 0x10 + 4), 5);
+    assert_eq!(u32_at(&buf, sub + 0x10 + 8), 0x1000);
+    assert_eq!(u32_at(&buf, sub + 0x10 + 0x40 + 4), 2);
+    assert_eq!(u32_at(&buf, sub + 0x10 + 0x40 + 8), 0xffff_f000);
+    // The channels feed dependentChMask (+0x20): ch0 over entries [0,1] -> ch 5 and 2;
+    // ch1 over entries [1,2] -> ch 2 (entry 2 is empty, no bit).
+    assert_eq!(u32_at(&buf, 0x30 + 0x20), 0b10_0100);
+    assert_eq!(u32_at(&buf, 0x30 + 0x150 + 0x20), 0b100);
 }
 
 /// Oracle report: NV_RS_P100_ORACLE=<dir> holding card-*/prom.bin and card-*/surface0-*.bin
