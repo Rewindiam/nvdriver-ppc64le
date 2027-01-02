@@ -212,6 +212,28 @@ fn a_missing_reading_does_not_consume_the_wait() {
 }
 
 #[test]
+fn a_short_gap_keeps_the_window_of_four_good_readings() {
+    let mut governor = Governor::NEW;
+    // Four over-cap readings at TOP, then one gap: the window is not discarded.
+    assert!(run(&mut governor, 4, input(160_000, TOP)).is_empty());
+    let missing = Input {
+        reading_mw: None,
+        ..input(0, TOP)
+    };
+    assert!(run(&mut governor, 1, missing).is_empty());
+    // The fifth reading fills the window: the mean is over the cap and the step down follows.
+    assert_eq!(
+        governor.tick(input(160_000, TOP)),
+        Decision::Down {
+            from: TOP,
+            to: TOP - 1,
+            mean_mw: 160_000
+        }
+    );
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+}
+
+#[test]
 fn a_refused_move_still_steps_one_below_the_effective_ceiling() {
     let mut governor = Governor::NEW;
     run(&mut governor, WINDOW as u32, input(160_000, TOP));

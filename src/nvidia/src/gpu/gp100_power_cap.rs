@@ -180,8 +180,7 @@ impl Governor {
     }
 
     /// The move state the governor tracks only while readings flow: cleared whenever the
-    /// card is not settled at a rung, or a tick brought no reading (the governor cannot
-    /// track a move it did not see, and a stale wait must not act after the gap).
+    /// card is not settled at a rung (the governor cannot track a move it did not see).
     fn clear_move(&mut self) {
         self.held = NONE;
         self.waited_for = NONE;
@@ -220,13 +219,11 @@ impl Governor {
         }
         self.on_floor = on_floor;
         let Some(reading) = input.reading_mw else {
-            self.restart();
+            // A gap is not a reading: the window and the hold timer keep what they have, so a
+            // short gap does not discard the progress of the readings before it. A wait granted
+            // before the gap is not carried past it, so the next full window waits again.
+            self.waited_for = NONE;
             self.lost_s = self.lost_s.saturating_add(1);
-            // A tick without a reading cannot track moves: invalidate the move state (as the
-            // unsettled tick below does), so a completed wait or a stale held rung cannot
-            // survive the gap and let the next window act on a picture the governor never
-            // saw.
-            self.clear_move();
             if u32::from(self.lost_s) >= LOST_S && !self.lost_warned {
                 self.lost_warned = true;
                 return Decision::Lost {

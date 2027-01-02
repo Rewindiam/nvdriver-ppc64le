@@ -7991,4 +7991,4 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Stock's likely reason:** Guess: the PMU firmware holds sub-millisecond visibility of the power loop and enforces the cap without host round-trips. No GP100 source.
 - **Suspect it when:** Under a `-pl` cap below the default, `power.draw` stays above the cap for a full `WINDOW` after the card settled at one rung, or the ceiling steps while readings were lost (it must hold, never raise).
 - **Code:** `src/nvidia/src/gpu/gp100_power_cap.rs` (`Governor::tick`, comment `stock divergence SD-5469`).
-- **Status:** open.
+- **Status:** open. Standalone: `Governor` has no caller outside its tests yet. Nothing reads the board power, calls `tick` once a second, or applies `Governor::apply` to the application clock limit, so no cap is enforced until that caller and sensor wiring land.
