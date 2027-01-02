@@ -7595,17 +7595,12 @@ pub fn ce_all_caps_for_arch(
                 let cap: u16 = if arch[1] == 0 && active_nvlink_mask == 0 {
                     // GP100 PCIe (verified on 2x Tesla P100-PCIE-16GB stock 580.178.04, #286):
                     // CE0=0x0364 (SYSMEM_READ), CE1=0x0368 (SYSMEM_WRITE), CE2=0x0361 (GRCE),
-                    // no BL_SIZE_GT_64K (0x80) bit.
+                    // no BL_SIZE_GT_64K (0x80) bit. CE2 has no shared form: the mapping keeps a
+                    // GRCE word only for LCE0 and LCE1 (`GRCE_COUNT`), and stock reports 0x0361.
                     match lce {
                         0 => 0x0364,
                         1 => 0x0368,
-                        2 => {
-                            if mapping.grce_shared(2) {
-                                0x0363
-                            } else {
-                                0x0361
-                            }
-                        }
+                        2 => 0x0361,
                         _ => 0x0360,
                     }
                 } else if arch[1] != 0 {
