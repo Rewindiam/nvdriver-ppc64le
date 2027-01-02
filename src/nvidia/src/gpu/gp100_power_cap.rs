@@ -167,6 +167,14 @@ impl Governor {
         self.below_s = 0;
     }
 
+    /// The move state the governor tracks only while readings flow: cleared whenever the
+    /// card is not settled at a rung, or a tick brought no reading (the governor cannot
+    /// track a move it did not see, and a stale wait must not act after the gap).
+    fn clear_move(&mut self) {
+        self.held = NONE;
+        self.waited = false;
+    }
+
     fn mean(&self) -> u32 {
         let count = usize::from(self.count).max(1);
         let sum: u64 = self.window[..count].iter().map(|&mw| u64::from(mw)).sum();
@@ -193,6 +201,17 @@ impl Governor {
         let Some(reading) = input.reading_mw else {
             self.restart();
             self.lost_s = self.lost_s.saturating_add(1);
+            // A tick without a reading cannot track moves: invalidate the move state (as the
+            // unsettled tick below does), so a completed wait or a stale held rung cannot
+            // survive the gap and let the next window act on a picture the governor never
+            // saw. The floor warning belongs to one stay at the floor: reset it when the
+            // card has left the floor even without a reading (`apply` is pure and needs no
+            // reading; the ceiling it computes is the one the limit moves would use).
+            self.clear_move();
+            let effective = self.apply(input.free);
+            if input.held != input.floor && effective > input.floor {
+                self.floor_warned = false;
+            }
             if u32::from(self.lost_s) >= LOST_S && !self.lost_warned {
                 self.lost_warned = true;
                 return Decision::Lost {
@@ -207,8 +226,7 @@ impl Governor {
         // about the ceiling.
         if !input.settled || input.held < input.floor {
             self.restart();
-            self.held = NONE;
-            self.waited = false;
+            self.clear_move();
             return Decision::None;
         }
         let held = compact(input.held);

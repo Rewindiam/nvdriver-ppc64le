@@ -176,6 +176,41 @@ fn over_cap_waits_for_the_requested_move_before_stepping_again() {
 }
 
 #[test]
+fn a_missing_reading_does_not_consume_the_wait() {
+    let mut governor = Governor::NEW;
+    // Over cap at TOP: one full window steps the ceiling to TOP - 1.
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, input(160_000, TOP)),
+        [Decision::Down {
+            from: TOP,
+            to: TOP - 1,
+            mean_mw: 160_000
+        }]
+    );
+    // The card still holds TOP: one full window waits for the move to land.
+    assert!(run(&mut governor, WINDOW as u32, input(160_000, TOP)).is_empty());
+    // A reading gap: the wait belongs to the window before it, not to what follows.
+    let missing = Input {
+        reading_mw: None,
+        ..input(0, TOP)
+    };
+    assert!(run(&mut governor, 1, missing).is_empty());
+    // Readings return at TOP: the governor waits a full window again instead of
+    // treating the pre-gap wait as completed (a stale wait stepped down one
+    // window after the readings returned).
+    assert!(run(&mut governor, WINDOW as u32, input(160_000, TOP)).is_empty());
+    // The second full window at TOP is the refused move: one step below it.
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, input(160_000, TOP)),
+        [Decision::Down {
+            from: TOP - 1,
+            to: TOP - 2,
+            mean_mw: 160_000
+        }]
+    );
+}
+
+#[test]
 fn a_refused_move_still_steps_one_below_the_effective_ceiling() {
     let mut governor = Governor::NEW;
     run(&mut governor, WINDOW as u32, input(160_000, TOP));
@@ -244,6 +279,39 @@ fn the_floor_warning_resets_after_leaving_the_floor() {
         }
     )
     .is_empty());
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at_floor),
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+}
+
+#[test]
+fn leaving_the_floor_without_a_reading_resets_the_warning() {
+    let mut governor = Governor::NEW;
+    let at_floor = Input {
+        free: FLOOR,
+        ..input(200_000, FLOOR)
+    };
+    // Over cap at the floor: one warning for this stay.
+    assert_eq!(
+        run(&mut governor, WINDOW as u32, at_floor),
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    // The card leaves the floor while readings are missing: the warning belongs
+    // to the stay, so it resets even though no reading confirmed the departure.
+    let missing_away = Input {
+        reading_mw: None,
+        free: TOP,
+        ..input(0, FLOOR + 2)
+    };
+    assert!(run(&mut governor, 1, missing_away).is_empty());
+    // Back over the cap at the floor: the new stay warns again.
     assert_eq!(
         run(&mut governor, WINDOW as u32, at_floor),
         [Decision::Floor {
