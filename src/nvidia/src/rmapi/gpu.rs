@@ -16880,7 +16880,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         target_hw_space: Option<(u32, u64, u64)>,
     ) -> Result<Option<memory::Extent>, NvStatus> {
         // A pre-GSP native per-space root maps the three GR global buffers for the golden GR
-        // context; reserve their VAs from the client virtual allocations of this space.
+        // context; reserve their VAs from the client virtual allocations of this space
+        // (stock divergence SD-4006).
         let native_gr = if is_gsp_rm {
             memory::GrRanges::default()
         } else {
@@ -17949,7 +17950,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     // A sparse reservation can predate the native root. Clear its gaps while
-    // preserving the GR leaves, including when retrying the whole reservation.
+    // preserving the GR leaves, including when retrying the whole reservation
+    // (stock divergence SD-4006).
     #[inline(never)]
     fn clear_sparse_reservation(
         &mut self,

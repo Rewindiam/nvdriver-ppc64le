@@ -1534,6 +1534,27 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_open`), comment `stock divergence SD-3860`.
 - **Status:** open.
 
+### SD-4006: client maps and clears are kept off the GR global buffers of a native root
+
+- **Stock:** maps the global GR buffers into the channel's VA space with `kgrctxMapGlobalCtxBuffers_IMPL`
+  (`analysis/closed-driver-580/graphics.md` 3.7). Client ranges come from that space's VA heap (`gvaspaceAlloc`), where a
+  fixed request over a used block fails. `gvaspaceFree` unmaps the mappings of the freed block only
+  (`analysis/closed-driver-580/rmapi-memory-constructor-spec.md` 3.2, 3.3).
+- **nvdriver:** without GSP-RM, each native MMU v2 root maps the bundle, pagepool and attribute buffers at fixed
+  addresses (`0x1_0000_6000`, `0x1_0020_0000`, `0x1_0100_0000`) outside the VA heap. While the root exists, a fixed
+  client map over a mapped buffer, and a map or unmap that reaches the page table writers, fails with
+  INVALID_ARGUMENT. A fixed `0x50a0` reservation over one fails with INSUFFICIENT_RESOURCES. Freeing a sparse
+  reservation that contains one clears only the gaps around it.
+- **Why:** the golden GR context needs these translations, and the page table writers replace or clear an entry
+  without checking who owns it.
+- **Stock's likely reason:** guess: with the buffers in the VA heap, stock needs no separate check.
+- **Suspect it when:** a fixed map or an unmap near `0x1_0000_0000` fails with INVALID_ARGUMENT on a GPU without
+  GSP-RM, or GR buffer entries are still valid after a sparse reservation over them was freed.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`native_gr_reserved_extent`, `gr_reserved_overlap`),
+  `src/nvidia/src/rmapi/node.rs` (`map_memory_dma`), `src/nvidia/src/rmapi/gpu.rs` (`virtual_alloc_with_gr`,
+  `clear_sparse_reservation`), comment `stock divergence SD-4006`.
+- **Status:** open.
+
 ## UVM
 
 ### SD-4354: `PageMask::next_coalesced_run` bridges unset pages across contiguous runs for CPU unmaps (helper-only)

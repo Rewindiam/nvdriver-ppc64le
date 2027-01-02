@@ -2957,7 +2957,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // GR global buffers at fixed VAs for the golden GR context; a client map meeting
             // them would have its leaf PTEs replaced (the MMU writer does not check ownership)
             // and a later unmap would clear the golden translation. Checked before the VA
-            // record is taken, so a refusal leaves no `dma_mappings` entry to roll back.
+            // record is taken, so a refusal leaves no `dma_mappings` entry to roll back
+            // (stock divergence SD-4006).
             if map_len_aligned != 0
                 && engine
                     .native_gr_reserved(gpu, space_id)

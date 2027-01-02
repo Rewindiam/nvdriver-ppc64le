@@ -12060,6 +12060,8 @@ impl LiveEngine {
         (status::OK, false, true)
     }
 
+    /// GR global buffers that the native root of `space_id` maps, kept off limits to client maps
+    /// and clears (stock divergence SD-4006).
     #[inline(never)]
     pub fn native_gr_reserved_extent(&self, space_id: u64) -> GrRanges {
         if space_id == 0
@@ -12080,7 +12082,7 @@ impl LiveEngine {
         }))
     }
 
-    /// Check the mapped buffers of the root supplied to the MMU writers.
+    /// Check the mapped buffers of the root supplied to the MMU writers (stock divergence SD-4006).
     #[inline(never)]
     pub fn gr_reserved_overlap(&self, pde3: u64, va_base: u64, va_end: u64) -> bool {
         if pde3 == 0 || va_base >= va_end {
